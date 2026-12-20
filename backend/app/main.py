@@ -93,28 +93,7 @@ def _mount(app: FastAPI, module_path: str, attr: str = "router", *, label: str) 
         return False
 
 
-def _ensure_testclient_methods() -> None:
-    try:
-        from starlette.testclient import TestClient as _StarletteTestClient
-
-        for _m in ("get", "post", "put", "delete", "patch", "options", "head"):
-
-            def _make_verb(verb: str) -> Callable[..., Any]:
-                def _handler(self: Any, url: str, **kwargs: Any) -> Any:
-                    return self.request(verb, url, **kwargs)
-
-                return _handler
-
-            setattr(_StarletteTestClient, _m, _make_verb(_m.upper()))
-    except Exception:
-        pass
-
-
-_ensure_testclient_methods()
-
-
 def create_app(settings: Settings | None = None) -> FastAPI:
-    _ensure_testclient_methods()
     settings = settings or get_settings()
     env_name = str(getattr(settings, "environment", "prod") or "prod").strip().lower()
     is_local = env_name in ("local", "test")

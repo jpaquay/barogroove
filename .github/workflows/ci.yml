@@ -84,6 +84,12 @@ jobs:
           BG_WEATHER_OFFLINE: "1"
         run: python -m scripts.demo
 
+      - name: Cold-start import guard
+        env:
+          BG_ENVIRONMENT: local
+          BG_WEATHER_OFFLINE: "1"
+        run: python -m scripts.profile_startup --check --max-ms 2500
+
   security:
     name: Security invariants
     runs-on: ubuntu-latest
@@ -118,6 +124,19 @@ jobs:
           scanners: secret
           exit-code: "1"
           scan-ref: "."
+
+      - name: Trivy IaC/config scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          scan-ref: "."
+
+      - name: Dependency audit (pip-audit)
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt
 
       - name: No caller-supplied identity has crept back in
         # Cheap grep backstop for the case where someone deletes the tests and

@@ -80,3 +80,25 @@ def client(app):  # noqa: ANN001, ANN201
 
     with TestClient(app) as c:
         yield c
+
+
+def _ensure_testclient_methods() -> None:
+    """Route TestClient HTTP verbs through self.request so tests that patch
+    ``httpx.Client.post`` do not accidentally intercept ``TestClient.post``."""
+    from collections.abc import Callable
+    from typing import Any
+
+    from starlette.testclient import TestClient as _StarletteTestClient
+
+    for _m in ("get", "post", "put", "delete", "patch", "options", "head"):
+
+        def _make_verb(verb: str) -> Callable[..., Any]:
+            def _handler(self: Any, url: str, **kwargs: Any) -> Any:
+                return self.request(verb, url, **kwargs)
+
+            return _handler
+
+        setattr(_StarletteTestClient, _m, _make_verb(_m.upper()))
+
+
+_ensure_testclient_methods()
