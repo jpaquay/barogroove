@@ -124,164 +124,37 @@ While `tests/test_security_headers.py` and `tests/test_platform.py` perform fast
 ### 4.1 Prerequisites
 
 - Node.js 20+
-- Java 17+ (required by the Firestore Emulator)
-- Firebase CLI (`npm install -g firebase-tools` or `npx firebase-tools`)
+- Java 21+ (for `firebase-tools@14`) or Java 25+ (for latest `firebase-tools`, required by the Firestore Emulator)
+- Firebase CLI (`npm install -g firebase-tools` or `npx firebase-tools@14` on Java 21)
 
-### 4.2 Local Test Harness Setup
+### 4.2 Committed Test Harness (`firebase_cfg/rules-tests/`)
 
-Initialize a dedicated rules test workspace (e.g., `firebase_cfg/rules-tests/`):
+The repository includes an executable `@firebase/rules-unit-testing` suite powered by Node's built-in test runner (`node:test` + `node:assert/strict`) — no extra test-runner dependency required:
+
+- [`firebase_cfg/rules-tests/package.json`](../firebase_cfg/rules-tests/package.json) — ESM package declaring `@firebase/rules-unit-testing` and `firebase` devDependencies and `"test": "node --test firestore.rules.test.mjs"`.
+- [`firebase_cfg/rules-tests/firestore.rules.test.mjs`](../firebase_cfg/rules-tests/firestore.rules.test.mjs) — loads `firebase_cfg/firestore.rules` directly and verifies unauthenticated default deny, fallback catch-all deny, cross-tenant (`alice` vs `bob`) isolation, owner create/read/update/immutability rules, `users/{uid}/tokens/{provider}` and unknown-subcollection lockouts, explicit `forges` `public == true` read-only exemption, append-only `feedback` enum validation, and server-only write denials across `almanac`, `scrobbles`, `track_catalog`, `scrobble_summaries`, and `_healthcheck`.
+- [`firebase_cfg/rules-tests/README.md`](../firebase_cfg/rules-tests/README.md) — quick installation and execution guide.
+
+Install dependencies from the repository root:
 
 ```bash
-mkdir -p firebase_cfg/rules-tests && cd firebase_cfg/rules-tests
-npm init -y
-npm install --save-dev @firebase/rules-unit-testing firebase vitest
-```
-
-Create `firebase_cfg/rules-tests/firestore.rules.test.mjs`:
-
-```javascript
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, it } from "vitest";
-import {
-  assertFails,
-  assertSucceeds,
-  initializeTestEnvironment,
-} from "@firebase/rules-unit-testing";
-import {
-  deleteDoc,
-  doc,
-  getDoc,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from "firebase/firestore";
-
-const PROJECT_ID = "barogroove-project";
-let testEnv;
-
-beforeAll(async () => {
-  testEnv = await initializeTestEnvironment({
-    projectId: PROJECT_ID,
-    firestore: {
-      host: "127.0.0.1",
-      port: 8080,
-      rules: readFileSync(resolve("..", "firestore.rules"), "utf8"),
-    },
-  });
-});
-
-beforeEach(async () => {
-  await testEnv.clearFirestore();
-});
-
-afterAll(async () => {
-  await testEnv.cleanup();
-});
-
-describe("Barogroove firestore.rules", () => {
-  it("denies unauthenticated access to user profiles and unknown collections", async () => {
-    const anon = testEnv.unauthenticatedContext().firestore();
-    await assertFails(getDoc(doc(anon, "users/alice")));
-    await assertFails(getDoc(doc(anon, "unknown_collection/doc1")));
-    await assertFails(getDoc(doc(anon, "_healthcheck/probe")));
-  });
-
-  it("blocks all client access to users/{uid}/tokens/{provider}, even for the owner", async () => {
-    const alice = testEnv.authenticatedContext("alice").firestore();
-    await assertFails(getDoc(doc(alice, "users/alice/tokens/spotify")));
-    await assertFails(
-      setDoc(doc(alice, "users/alice/tokens/spotify"), { token: "forged" })
-    );
-  });
-
-  it("prevents cross-user reads and writes on users/{uid}", async () => {
-    await testEnv.withSecurityRulesDisabled(async (ctx) => {
-      await setDoc(doc(ctx.firestore(), "users/bob"), {
-        uid: "bob",
-        email: "bob@example.com",
-      });
-    });
-    const alice = testEnv.authenticatedContext("alice").firestore();
-    await assertFails(getDoc(doc(alice, "users/bob")));
-    await assertFails(updateDoc(doc(alice, "users/bob"), { display_name: "pwned" }));
-  });
-
-  it("enforces owner-only private forges and explicit public: true sharing", async () => {
-    await testEnv.withSecurityRulesDisabled(async (ctx) => {
-      await setDoc(doc(ctx.firestore(), "forges/private-1"), {
-        id: "private-1",
-        user_id: "bob",
-        title: "Private Set",
-        tracks: [],
-        public: false,
-      });
-      await setDoc(doc(ctx.firestore(), "forges/public-1"), {
-        id: "public-1",
-        user_id: "bob",
-        title: "Public Set",
-        tracks: [],
-        public: true,
-      });
-    });
-    const alice = testEnv.authenticatedContext("alice").firestore();
-    await assertFails(getDoc(doc(alice, "forges/private-1")));
-    await assertSucceeds(getDoc(doc(alice, "forges/public-1")));
-  });
-
-  it("enforces append-only feedback with strict signal enum", async () => {
-    const alice = testEnv.authenticatedContext("alice").firestore();
-    const ref = doc(alice, "feedback/fb-1");
-    await assertFails(
-      setDoc(ref, {
-        user_id: "alice",
-        playlist_id: "pl-1",
-        track_key: "artist::track",
-        signal: "invalid_signal",
-        created_at: serverTimestamp(),
-      })
-    );
-    await assertSucceeds(
-      setDoc(ref, {
-        user_id: "alice",
-        playlist_id: "pl-1",
-        track_key: "artist::track",
-        signal: "loved",
-        created_at: serverTimestamp(),
-      })
-    );
-    await assertFails(updateDoc(ref, { signal: "skipped" }));
-    await assertFails(deleteDoc(ref));
-  });
-
-  it("blocks client writes to backend-derived almanac/{uid} and scrobbles/{id}", async () => {
-    const alice = testEnv.authenticatedContext("alice").firestore();
-    await assertFails(
-      setDoc(doc(alice, "almanac/alice"), { user_id: "alice", delta: [] })
-    );
-    await assertFails(
-      setDoc(doc(alice, "scrobbles/s-1"), { user_id: "alice" })
-    );
-  });
-});
+npm --prefix firebase_cfg/rules-tests install
 ```
 
 ### 4.3 Running Against the Emulator
 
-Run from `firebase_cfg/` so Firebase picks up `firebase_cfg/firebase.json`:
+Run from the repository root using `firebase_cfg/firebase.json`:
 
 ```bash
-cd firebase_cfg
-firebase emulators:exec --only firestore --project barogroove-project \
-  "npm --prefix rules-tests exec vitest -- run"
+firebase emulators:exec --only firestore --config firebase_cfg/firebase.json "npm --prefix firebase_cfg/rules-tests test"
 ```
 
 ---
 
 ## 5. Automated Offline Verification
 
-Run the Python security-header and static rules audit suite locally (no emulator or network required):
+Run the Python security-header, static rules audit, and rules-harness structure suite locally (no emulator or network required):
 
 ```bash
-BG_ENVIRONMENT=local BG_WEATHER_OFFLINE=1 uv run --extra dev pytest -q tests/test_security_headers.py tests/test_platform.py
+BG_ENVIRONMENT=local BG_WEATHER_OFFLINE=1 uv run --extra dev pytest -q tests/test_security_headers.py tests/test_rules_harness_structure.py tests/test_platform.py
 ```
