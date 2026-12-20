@@ -4,18 +4,25 @@
 /// matching the Forge and Data Viz screens.
 library;
 
+import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:http/http.dart' as http;
 
+import '../api/auth_interceptor.dart';
 import '../api/client.dart';
 import '../api/models.dart';
 import '../app_theme.dart';
+import '../config.dart';
 import '../providers.dart';
+import '../widgets/bg_disclosure.dart';
 import 'shell.dart';
 import 'widgets/netdev_footer.dart';
+import 'widgets/nudge_heatmap.dart';
 
 /// What a KPI shows when the number behind it is not known yet.
 ///
@@ -37,7 +44,11 @@ enum _AlmanacMode {
 }
 
 class AlmanacScreen extends ConsumerStatefulWidget {
-  const AlmanacScreen({super.key});
+  const AlmanacScreen({super.key, this.initialNudgeDiff});
+
+  /// Optional preloaded personalization diff (used in tests). When omitted,
+  /// the screen fetches `GET /api/almanac/nudge-diff` on boot.
+  final NudgeDiffModel? initialNudgeDiff;
 
   @override
   ConsumerState<AlmanacScreen> createState() => _AlmanacScreenState();
@@ -49,15 +60,19 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
   bool _loadingHistory = true;
   bool _loadingScrobbles = true;
   bool _loadingCohort = false;
+  late bool _loadingNudgeDiff = widget.initialNudgeDiff == null;
   bool _syncing = false;
   bool _forgingFromScrobbles = false;
   bool _showCustomCohortInput = false;
   String? _error;
+  String? _nudgeDiffError;
 
   List<AlmanacEntry> _history = const <AlmanacEntry>[];
   Retrospective _retro = Retrospective.empty;
   ScrobbleSearchResponse _scrobbleData = ScrobbleSearchResponse.empty;
   PlaylistCohortResponse? _cohortResult;
+  late NudgeDiffModel _nudgeDiff =
+      widget.initialNudgeDiff ?? NudgeDiffModel.empty;
 
   String _searchQuery = '';
   String? _selectedTag;
@@ -110,6 +125,9 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
       _loadHistory();
       _loadScrobbles();
       _runCohortCheck('preset:chanson');
+      if (widget.initialNudgeDiff == null) {
+        unawaited(_loadNudgeDiff());
+      }
     });
   }
 
@@ -180,6 +198,45 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
         _cohortResult = res.valueOrNull!;
       }
     });
+  }
+
+  Future<void> _loadNudgeDiff() async {
+    if (mounted) {
+      setState(() {
+        _loadingNudgeDiff = true;
+        _nudgeDiffError = null;
+      });
+    }
+    try {
+      final Uri uri = BgConfig.resolve('/api/almanac/nudge-diff');
+      final Map<String, String> headers = await authHeaders();
+      final http.Response resp = await http
+          .get(uri, headers: headers)
+          .timeout(const Duration(seconds: 8));
+      if (!mounted) return;
+      if (resp.statusCode == 200) {
+        final Object? decoded = jsonDecode(resp.body);
+        if (decoded is Map<String, dynamic>) {
+          setState(() {
+            _nudgeDiff = NudgeDiffModel.fromJson(decoded);
+            _loadingNudgeDiff = false;
+            _nudgeDiffError = null;
+          });
+          return;
+        }
+      }
+      setState(() {
+        _loadingNudgeDiff = false;
+        _nudgeDiffError =
+            'Personalization matrix unavailable (HTTP ${resp.statusCode}).';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loadingNudgeDiff = false;
+        _nudgeDiffError = 'Could not reach the personalization backend.';
+      });
+    }
   }
 
   Future<void> _crossCheckForgedSet(AlmanacEntry entry) async {
@@ -441,6 +498,10 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
                   //    desktop; omitted in Cohort mode per UX_IA_SPEC.md §3.3
                   //    to keep Rung-0 within ≤1.25 screen heights on 390x844).
                   _buildSummaryDisclosure(context, colors, text),
+                  if (_mode == _AlmanacMode.forged) ...<Widget>[
+                    const SizedBox(height: BgSpace.sm),
+                    _buildPersonalizationDisclosure(context),
+                  ],
                   const SizedBox(height: BgSpace.lg),
 
                   // 4. Active Mode Content
@@ -462,6 +523,35 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPersonalizationDisclosure(BuildContext context) {
+    final String trailing = _loadingNudgeDiff
+        ? 'Loading…'
+        : _nudgeDiffError != null
+            ? 'Unavailable'
+            : _nudgeDiff.hasSufficientSamples
+                ? '${_nudgeDiff.sampleCount} samples · '
+                    '${(_nudgeDiff.confidence * 100).round()}% conf'
+                : '${_nudgeDiff.sampleCount}/${_nudgeDiff.minSamples} signals';
+
+    return Semantics(
+      container: true,
+      label: 'Personalization matrix disclosure',
+      child: BgDisclosure(
+        key: const ValueKey<String>('almanac-nudge-disclosure'),
+        label: 'Your Sky vs. Base Physics',
+        trailingLabel: trailing,
+        initiallyExpanded: BgBreak.disclosureDefaultOpen(context),
+        bodyPadding: const EdgeInsets.only(top: BgSpace.sm, bottom: BgSpace.sm),
+        builder: (BuildContext context) => NudgeHeatmapCard(
+          diff: _nudgeDiff,
+          isLoading: _loadingNudgeDiff,
+          errorMessage: _nudgeDiffError,
+          onRetry: _loadNudgeDiff,
         ),
       ),
     );
@@ -714,6 +804,7 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
                 _loadHistory();
                 _loadScrobbles();
                 _runCohortCheck(_cohortInputController.text);
+                unawaited(_loadNudgeDiff());
               },
               icon: const Icon(Icons.refresh_rounded, size: 20),
             ),

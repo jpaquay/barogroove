@@ -2199,3 +2199,216 @@ class TelemetrySummaryModel {
     );
   }
 }
+
+// ===========================================================================
+// Personalization Nudge Diff (`GET /api/almanac/nudge-diff`)
+// ===========================================================================
+
+/// One ranked divergence cell between base sky-to-sonic physics and the user's
+/// ridge-regression nudge.
+class NudgeDivergenceModel {
+  const NudgeDivergenceModel({
+    required this.skyDim,
+    required this.sonicDim,
+    required this.baseValue,
+    required this.delta,
+    required this.effectiveValue,
+    required this.direction,
+    required this.summary,
+  });
+
+  final String skyDim;
+  final String sonicDim;
+  final double baseValue;
+  final double delta;
+  final double effectiveValue;
+
+  /// One of `amplified`, `dampened`, `reversed`, `introduced`.
+  final String direction;
+  final String summary;
+
+  factory NudgeDivergenceModel.fromJson(JsonMap json) => NudgeDivergenceModel(
+        skyDim: asStringOrNull(json['sky_dim']) ?? '',
+        sonicDim: asStringOrNull(json['sonic_dim']) ?? '',
+        baseValue: asDoubleOrNull(json['base_value']) ?? 0.0,
+        delta: asDoubleOrNull(json['delta']) ?? 0.0,
+        effectiveValue: asDoubleOrNull(json['effective_value']) ?? 0.0,
+        direction: asStringOrNull(json['direction']) ?? 'amplified',
+        summary: asStringOrNull(json['summary']) ?? '',
+      );
+}
+
+/// Structured "Your Sky vs. Base Physics" 9×7 matrix diff from
+/// `GET /api/almanac/nudge-diff`.
+class NudgeDiffModel {
+  const NudgeDiffModel({
+    required this.title,
+    required this.active,
+    required this.matrixVersion,
+    required this.skyDims,
+    required this.sonicDims,
+    required this.sampleCount,
+    required this.minSamples,
+    required this.samplesUntilActive,
+    required this.r2,
+    required this.meanR2,
+    required this.confidence,
+    required this.maxAbsDelta,
+    required this.baseMatrix,
+    required this.deltaMatrix,
+    required this.effectiveMatrix,
+    required this.divergences,
+    required this.summaryLines,
+    this.userId,
+    this.updatedAt,
+  });
+
+  /// Canonical 9 sky dimensions matching `backend/app/sonic/matrix.py`.
+  static const List<String> defaultSkyDims = <String>[
+    'pressure_trend_6h',
+    'pressure_norm_deviation',
+    'temp_norm_deviation',
+    'sun_elevation',
+    'golden_hour_proximity',
+    'gust_variance',
+    'cloud_depth',
+    'precip_intensity',
+    'daylight_delta',
+  ];
+
+  /// Canonical 7 sonic dimensions matching `backend/app/sonic/matrix.py`.
+  static const List<String> defaultSonicDims = <String>[
+    'valence',
+    'energy',
+    'tempo',
+    'acousticness',
+    'density',
+    'grit',
+    'spatiality',
+  ];
+
+  static const int defaultMinSamples = 12;
+
+  final String? userId;
+  final String title;
+  final bool active;
+  final String matrixVersion;
+  final List<String> skyDims;
+  final List<String> sonicDims;
+  final int sampleCount;
+  final int minSamples;
+  final int samplesUntilActive;
+  final List<double> r2;
+  final double meanR2;
+  final double confidence;
+  final double maxAbsDelta;
+  final String? updatedAt;
+  final List<List<double>> baseMatrix;
+  final List<List<double>> deltaMatrix;
+  final List<List<double>> effectiveMatrix;
+  final List<NudgeDivergenceModel> divergences;
+  final List<String> summaryLines;
+
+  /// True only once the backend has fitted a non-empty personal nudge with at
+  /// least [minSamples] feedback signals.
+  bool get hasSufficientSamples => active && sampleCount >= minSamples;
+
+  /// Remaining feedback signals required before personalization activates.
+  int get remainingSamples {
+    if (hasSufficientSamples) return 0;
+    if (samplesUntilActive > 0) return samplesUntilActive;
+    final int diff = minSamples - sampleCount;
+    return diff > 0 ? diff : 0;
+  }
+
+  /// Progress fraction in `[0.0, 1.0]` toward [minSamples].
+  double get progressFraction {
+    if (minSamples <= 0) return 1.0;
+    return (sampleCount / minSamples).clamp(0.0, 1.0);
+  }
+
+  /// Human-readable confidence tier for the badge.
+  String get confidenceTier {
+    if (!hasSufficientSamples || confidence <= 0.0) return 'Calibrating';
+    if (confidence >= 0.70) return 'High';
+    if (confidence >= 0.35) return 'Moderate';
+    return 'Emerging';
+  }
+
+  static const NudgeDiffModel empty = NudgeDiffModel(
+    title: 'Your Sky vs. Base Physics',
+    active: false,
+    matrixVersion: '',
+    skyDims: defaultSkyDims,
+    sonicDims: defaultSonicDims,
+    sampleCount: 0,
+    minSamples: defaultMinSamples,
+    samplesUntilActive: defaultMinSamples,
+    r2: <double>[],
+    meanR2: 0.0,
+    confidence: 0.0,
+    maxAbsDelta: 0.0,
+    baseMatrix: <List<double>>[],
+    deltaMatrix: <List<double>>[],
+    effectiveMatrix: <List<double>>[],
+    divergences: <NudgeDivergenceModel>[],
+    summaryLines: <String>[],
+  );
+
+  static List<double> _parseDoubleList(Object? raw) {
+    final List<Object?>? list = asJsonList(raw);
+    if (list == null) return const <double>[];
+    return <double>[
+      for (final Object? item in list) asDoubleOrNull(item) ?? 0.0,
+    ];
+  }
+
+  static List<List<double>> _parseMatrix(Object? raw) {
+    final List<Object?>? rows = asJsonList(raw);
+    if (rows == null) return const <List<double>>[];
+    return <List<double>>[
+      for (final Object? row in rows) _parseDoubleList(row),
+    ];
+  }
+
+  factory NudgeDiffModel.fromJson(JsonMap json) {
+    final int minSamples =
+        (asDoubleOrNull(json['min_samples']) ?? defaultMinSamples).round();
+    final int sampleCount =
+        (asDoubleOrNull(json['sample_count']) ?? 0).round();
+    final bool active = asBoolOrNull(json['active']) ?? false;
+    final int defaultRemaining =
+        active ? 0 : (minSamples - sampleCount).clamp(0, minSamples);
+    final List<String> parsedSky = asStringList(json['sky_dims']);
+    final List<String> parsedSonic = asStringList(json['sonic_dims']);
+
+    return NudgeDiffModel(
+      userId: asStringOrNull(json['user_id']),
+      title: asStringOrNull(json['title']) ?? 'Your Sky vs. Base Physics',
+      active: active,
+      matrixVersion: asStringOrNull(json['matrix_version']) ?? '',
+      skyDims: parsedSky.isNotEmpty ? parsedSky : defaultSkyDims,
+      sonicDims: parsedSonic.isNotEmpty ? parsedSonic : defaultSonicDims,
+      sampleCount: sampleCount,
+      minSamples: minSamples > 0 ? minSamples : defaultMinSamples,
+      samplesUntilActive:
+          (asDoubleOrNull(json['samples_until_active']) ?? defaultRemaining)
+              .round(),
+      r2: _parseDoubleList(json['r2']),
+      meanR2: asDoubleOrNull(json['mean_r2']) ?? 0.0,
+      confidence: asDoubleOrNull(json['confidence']) ?? 0.0,
+      maxAbsDelta: asDoubleOrNull(json['max_abs_delta']) ?? 0.0,
+      updatedAt: asStringOrNull(json['updated_at']),
+      baseMatrix: _parseMatrix(json['base_matrix']),
+      deltaMatrix: _parseMatrix(json['delta_matrix']),
+      effectiveMatrix: _parseMatrix(json['effective_matrix']),
+      divergences: <NudgeDivergenceModel>[
+        for (final Object? item
+            in asJsonList(json['divergences']) ?? const <Object?>[])
+          if (asJsonMap(item) case final JsonMap m)
+            NudgeDivergenceModel.fromJson(m),
+      ],
+      summaryLines: asStringList(json['summary_lines']),
+    );
+  }
+}

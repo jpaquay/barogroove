@@ -51,12 +51,21 @@ import 'dataviz/dataviz_tokens.dart';
 export 'dataviz/dataviz_models.dart';
 
 class DataVizScreen extends ConsumerStatefulWidget {
-  const DataVizScreen({super.key, this.conversation});
+  const DataVizScreen({
+    super.key,
+    this.conversation,
+    this.initialDashboard,
+  });
 
   /// Injectable for tests, and the second half of the overlay seam: pass a
   /// `DataVizConversation` built with a different `DataVizQnaTransport` and
   /// every question on this screen goes there instead.
   final DataVizConversation? conversation;
+
+  /// Optional preloaded dashboard snapshot (used in tests). When omitted, the
+  /// screen starts at [DataVizDashboardModel.empty] and fetches
+  /// `GET /api/dataviz/dashboard`.
+  final DataVizDashboardModel? initialDashboard;
 
   @override
   ConsumerState<DataVizScreen> createState() => _DataVizScreenState();
@@ -134,7 +143,12 @@ class _DataVizScreenState extends ConsumerState<DataVizScreen> {
       },
     );
 
-    unawaited(_fetchDashboard());
+    if (widget.initialDashboard != null) {
+      _dashboard = widget.initialDashboard!;
+      _dashboardLoading = false;
+    } else {
+      unawaited(_fetchDashboard());
+    }
     unawaited(_conversation.loadStarters());
   }
 
@@ -313,6 +327,15 @@ class _DataVizScreenState extends ConsumerState<DataVizScreen> {
                           _DashboardUnavailableNotice(onRetry: _fetchDashboard),
                           const SizedBox(height: BgSpace.lg),
                         ],
+                        if (!_dashboardLoading &&
+                            _dashboard.pressureVsBpm.isNotEmpty) ...<Widget>[
+                          _EmpiricalPressureSummaryStrip(
+                            points: _dashboard.pressureVsBpm,
+                            pressureSensitivityIndex: _dashboard
+                                .summaryStats.pressureSensitivityIndex,
+                          ),
+                          const SizedBox(height: BgSpace.md),
+                        ],
                         // Isolate standing chart canvases in a RepaintBoundary
                         // so typing/dictating in the question field does not
                         // force chart repaints.
@@ -389,6 +412,100 @@ class _DataVizScreenState extends ConsumerState<DataVizScreen> {
           onTogglePin: () => _conversation.togglePin(turn),
           onAskFollowUp: _prefill,
           onWiden: _submit,
+        ),
+      ),
+    );
+  }
+}
+
+/// Compact empirical barometric correlation strip shown only when
+/// `GET /api/dataviz/dashboard` returns real historical `pressure_vs_bpm`
+/// points. Never rendered when pressure data is absent.
+class _EmpiricalPressureSummaryStrip extends StatelessWidget {
+  const _EmpiricalPressureSummaryStrip({
+    required this.points,
+    required this.pressureSensitivityIndex,
+  });
+
+  final List<PressureVsBpmModel> points;
+  final double? pressureSensitivityIndex;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme colors = theme.colorScheme;
+    final BgColors bg = theme.bg;
+
+    double minHpa = points.first.pressureHpa;
+    double maxHpa = points.first.pressureHpa;
+    int minBpm = points.first.bpm;
+    int maxBpm = points.first.bpm;
+    for (final PressureVsBpmModel pt in points) {
+      if (pt.pressureHpa < minHpa) minHpa = pt.pressureHpa;
+      if (pt.pressureHpa > maxHpa) maxHpa = pt.pressureHpa;
+      if (pt.bpm < minBpm) minBpm = pt.bpm;
+      if (pt.bpm > maxBpm) maxBpm = pt.bpm;
+    }
+
+    final String psiText = pressureSensitivityIndex == null
+        ? 'PSI $kDvNoValue'
+        : 'PSI ${(pressureSensitivityIndex! * 100).round()}% CORR '
+            '(|r|=${pressureSensitivityIndex!.toStringAsFixed(2)})';
+
+    return RepaintBoundary(
+      child: Semantics(
+        container: true,
+        label:
+            'Empirical pressure versus tempo correlation summary: ${points.length} plays, $psiText',
+        child: Container(
+          key: const ValueKey<String>('dataviz-empirical-pressure-strip'),
+          padding: const EdgeInsets.symmetric(
+            horizontal: BgSpace.md,
+            vertical: BgSpace.sm,
+          ),
+          decoration: BoxDecoration(
+            color: colors.surface,
+            borderRadius: BgSpace.brSm,
+            border: Border.all(color: bg.hairline),
+          ),
+          child: Wrap(
+            spacing: BgSpace.md,
+            runSpacing: BgSpace.xs,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(
+                    Icons.compass_calibration_outlined,
+                    size: 16,
+                    color: bg.statusOk,
+                  ),
+                  const SizedBox(width: BgSpace.xs),
+                  Text(
+                    psiText,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: bg.statusOk,
+                    ),
+                  ),
+                ],
+              ),
+              Text(
+                '${points.length} correlated plays',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+              Text(
+                '${minHpa.toStringAsFixed(0)}–${maxHpa.toStringAsFixed(0)} hPa · '
+                '$minBpm–$maxBpm BPM',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

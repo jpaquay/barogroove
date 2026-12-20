@@ -55,8 +55,45 @@ enum BgDestination {
   final IconData selectedIcon;
 }
 
+/// Resolves a PWA shortcut `?screen=<name>` query parameter to a
+/// [BgDestination], sanitizing unknown, empty, or malformed values to
+/// [BgDestination.forge].
+BgDestination resolveScreenDestination(String? rawScreen) {
+  final String normalized = (rawScreen ?? '').trim().toLowerCase();
+  return switch (normalized) {
+    'forge' || 'home' => BgDestination.forge,
+    'set' || 'playlist' => BgDestination.playlist,
+    'almanac' => BgDestination.almanac,
+    'dataviz' || 'data_viz' || 'data-viz' => BgDestination.dataViz,
+    'settings' => BgDestination.settings,
+    _ => BgDestination.forge,
+  };
+}
+
+/// Reads `screen` from [uri] (defaulting to [Uri.base]) so PWA `manifest.json`
+/// shortcuts (`/?screen=forge`, `/?screen=almanac`, `/?screen=dataviz`) open
+/// the matching destination on initial boot.
+BgDestination destinationFromUri([Uri? uri]) {
+  final Uri target = uri ?? Uri.base;
+  return resolveScreenDestination(target.queryParameters['screen']);
+}
+
 class AppShell extends ConsumerStatefulWidget {
-  const AppShell({super.key});
+  const AppShell({
+    super.key,
+    this.initialUri,
+    this.initialDestination,
+    this.destinationsOverride,
+  });
+
+  /// Optional URI override (primarily for tests); defaults to [Uri.base].
+  final Uri? initialUri;
+
+  /// Optional explicit initial destination override.
+  final BgDestination? initialDestination;
+
+  /// Optional destination widgets override for isolated shell widget tests.
+  final List<Widget>? destinationsOverride;
 
   /// Nearest shell, so a descendant can navigate without a router.
   static AppShellState? of(BuildContext context) =>
@@ -67,7 +104,16 @@ class AppShell extends ConsumerStatefulWidget {
 }
 
 class AppShellState extends ConsumerState<AppShell> {
-  BgDestination _current = BgDestination.forge;
+  late BgDestination _current;
+
+  BgDestination get currentDestination => _current;
+
+  @override
+  void initState() {
+    super.initState();
+    _current =
+        widget.initialDestination ?? destinationFromUri(widget.initialUri);
+  }
 
   /// Lets a screen push the user to another destination — the forge screen
   /// jumps to the set after a successful forge.
@@ -175,13 +221,17 @@ class AppShellState extends ConsumerState<AppShell> {
                               // playback uninterrupted.
                               child: IndexedStack(
                                 index: _current.index,
-                                children: const <Widget>[
-                                  HomeScreen(),
-                                  PlaylistScreen(),
-                                  AlmanacScreen(),
-                                  DataVizScreen(),
-                                  SettingsScreen(),
-                                ],
+                                children: widget.destinationsOverride != null &&
+                                        widget.destinationsOverride!.length ==
+                                            BgDestination.values.length
+                                    ? widget.destinationsOverride!
+                                    : const <Widget>[
+                                        HomeScreen(),
+                                        PlaylistScreen(),
+                                        AlmanacScreen(),
+                                        DataVizScreen(),
+                                        SettingsScreen(),
+                                      ],
                               ),
                             ),
                           ),
