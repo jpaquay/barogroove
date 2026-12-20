@@ -691,6 +691,18 @@ class ForgeRequest(BaseModel):
         None, description="Manual 6h pressure derivative override in hPa/6h (-6 to +6)."
     )
     custom_target_bpm: float | None = Field(None, description="Manual target BPM override (60 to 165).")
+    duration_min: int | None = Field(
+        None,
+        ge=15,
+        le=180,
+        description="Optional target listening window in minutes (15..180). Dynamically sizes track count.",
+    )
+    front_eta_min: int | None = Field(
+        None,
+        ge=0,
+        le=180,
+        description="Optional minutes until incoming weather front or sunset peak (0..180).",
+    )
 
     @model_validator(mode="before")
     @classmethod

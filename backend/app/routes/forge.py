@@ -24,7 +24,7 @@ Both paths run the same ``_prepare_request`` / ``_execute_forge`` pair.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
@@ -187,6 +187,8 @@ async def forge(
 async def forge_demo(
     length: int = 18,
     theme_id: str | None = None,
+    duration_min: Annotated[int | None, Query(ge=15, le=180)] = None,
+    front_eta_min: Annotated[int | None, Query(ge=0, le=180)] = None,
     response: Response = None,  # type: ignore[assignment]
     user_id: str | None = Depends(current_user_id),
 ) -> ForgeResult:
@@ -201,6 +203,8 @@ async def forge_demo(
         theme_id=theme_id,
         genre_id="any",
         length=max(4, min(60, length)),
+        duration_min=duration_min,
+        front_eta_min=front_eta_min,
         sink="m3u",
         seed=DEMO_SEED,
     )

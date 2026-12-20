@@ -88,7 +88,21 @@ ARC_TUNING: dict[str, float] = {
     "continuity_intensity_tolerance": 0.12,
     # Maximum number of deterministic 2-opt passes over interior slots.
     "continuity_max_passes": 8.0,
+    # Bounds for timed front peak anchoring: clamp(front_eta_min / duration_min, 0.12, 0.90).
+    "timed_peak_min": 0.12,
+    "timed_peak_max": 0.90,
 }
+
+PEAK_FRACTION_MIN: float = 0.12
+PEAK_FRACTION_MAX: float = 0.90
+
+
+def compute_peak_fraction(front_eta_min: float, duration_min: float) -> float:
+    """Anchor peak fraction for a timed front: ``clamp(front_eta_min / duration_min, 0.12, 0.90)``."""
+    if duration_min <= 0:
+        return PEAK_FRACTION_MIN
+    return clamp(front_eta_min / duration_min, PEAK_FRACTION_MIN, PEAK_FRACTION_MAX)
+
 
 # What "intensity" means when ranking a record against the curve.
 # Valence is deliberately absent: a devastating slow song is not a low point in
@@ -172,12 +186,23 @@ def _sky(sky: SkyVector, dim: str, default: float) -> float:
     return default
 
 
-def sample_curve(shape: ArcShape, n: int, *, peak_shift: float = 0.0) -> list[float]:
+def sample_curve(
+    shape: ArcShape,
+    n: int,
+    *,
+    peak_shift: float = 0.0,
+    target_peak_fraction: float | None = None,
+) -> list[float]:
     """Sample the shape at ``n`` evenly spaced positions.
 
     ``peak_shift`` slides every interior control point by that fraction,
     keeping the endpoints pinned. That is how golden hour bends a shape it did
     not win.
+
+    When ``target_peak_fraction`` is supplied, a monotonic piecewise-linear
+    domain warp pins the shape's peak control point directly onto
+    ``clamp(target_peak_fraction, 0.12, 0.90)`` while preserving endpoints and
+    all interior ordering.
     """
     if n <= 0:
         return []
@@ -185,7 +210,24 @@ def sample_curve(shape: ArcShape, n: int, *, peak_shift: float = 0.0) -> list[fl
         return [shape.control_points[0][1]]
 
     points = list(shape.control_points)
-    if peak_shift:
+    anchored_frac: float | None = None
+    if target_peak_fraction is not None:
+        anchored_frac = clamp(target_peak_fraction, PEAK_FRACTION_MIN, PEAK_FRACTION_MAX)
+        src_peak = shape.peak_at
+        if 0.0 < src_peak < 1.0:
+            warped: list[tuple[float, float]] = []
+            for pos, val in points:
+                if pos <= 0.0:
+                    wpos = 0.0
+                elif pos >= 1.0:
+                    wpos = 1.0
+                elif pos <= src_peak:
+                    wpos = (pos / src_peak) * anchored_frac
+                else:
+                    wpos = anchored_frac + ((pos - src_peak) / (1.0 - src_peak)) * (1.0 - anchored_frac)
+                warped.append((wpos, val))
+            points = warped
+    elif peak_shift:
         shifted: list[tuple[float, float]] = []
         for pos, val in points:
             if 0.0 < pos < 1.0:
@@ -210,6 +252,13 @@ def sample_curve(shape: ArcShape, n: int, *, peak_shift: float = 0.0) -> list[fl
                 break
         else:  # pragma: no cover - control points always span [0,1]
             out.append(points[-1][1])
+
+    if anchored_frac is not None and n >= 3:
+        anchor_i = max(1, min(n - 2, round(anchored_frac * (n - 1))))
+        peak_val = max(v for _, v in shape.control_points)
+        if out[anchor_i] < peak_val:
+            out[anchor_i] = peak_val
+
     return out
 
 
@@ -476,6 +525,7 @@ def shape_playlist(
     *,
     sky: SkyVector,
     index: Mapping[str, SonicVector] | None = None,
+    target_peak_fraction: float | None = None,
 ) -> tuple[list[ScoredTrack], ArcShape, str]:
     """Order and label the selected tracks. Returns (tracks, shape, reason)."""
     tracks = list(chosen)
@@ -484,7 +534,10 @@ def shape_playlist(
         return [], shape, reason
 
     n = len(tracks)
-    curve = sample_curve(shape, n, peak_shift=peak_shift_for(sky, shape))
+    if target_peak_fraction is not None:
+        curve = sample_curve(shape, n, target_peak_fraction=target_peak_fraction)
+    else:
+        curve = sample_curve(shape, n, peak_shift=peak_shift_for(sky, shape))
 
     # ASSIGNMENT.
     # Sorting both sides and pairing them in order is not a heuristic: for a
@@ -514,14 +567,44 @@ def shape_playlist(
     )
 
 
-def describe_arc(shape: ArcShape, tracks: Sequence[ScoredTrack]) -> list[str]:
+def describe_arc(
+    shape: ArcShape,
+    tracks: Sequence[ScoredTrack],
+    *,
+    target_peak_fraction: float | None = None,
+    front_eta_min: int | None = None,
+    duration_min: int | None = None,
+    event_label: str | None = None,
+) -> list[str]:
     """Human-readable arc notes, for the rationale and the demo footer."""
     if not tracks:
         return []
     n = len(tracks)
-    curve = sample_curve(shape, n)
+    curve = sample_curve(shape, n, target_peak_fraction=target_peak_fraction)
     peak_i = max(range(n), key=lambda i: curve[i])
-    return [
+    notes = [
         f"Arc: {shape.name.lower()} \u2014 {shape.description}",
         f"Peak at track {peak_i + 1} of {n}.",
     ]
+    if target_peak_fraction is not None:
+        clamped = clamp(target_peak_fraction, PEAK_FRACTION_MIN, PEAK_FRACTION_MAX)
+        label = event_label or "incoming front"
+        if front_eta_min is not None and duration_min is not None:
+            notes.append(
+                f"Timed alignment: {duration_min} min set peaking at +{front_eta_min} min "
+                f"({clamped * 100:.0f}% of arc, track {peak_i + 1} of {n}) for {label}."
+            )
+        elif front_eta_min is not None:
+            notes.append(
+                f"Timed alignment: peak anchored at +{front_eta_min} min "
+                f"({clamped * 100:.0f}% of arc, track {peak_i + 1} of {n}) for {label}."
+            )
+        else:
+            notes.append(
+                f"Timed alignment: peak anchored at {clamped * 100:.0f}% of arc "
+                f"(track {peak_i + 1} of {n}) for {label}."
+            )
+    elif duration_min is not None:
+        total_min = sum(t.track.duration_ms or 0 for t in tracks) / 60_000.0
+        notes.append(f"Timed setlist: {total_min:.1f} min across {n} tracks (target {duration_min} min).")
+    return notes

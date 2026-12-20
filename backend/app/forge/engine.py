@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import time
 import uuid
 from collections.abc import Sequence
@@ -49,13 +50,14 @@ from ..contracts import (
     SonicVector,
     TasteVector,
     Theme,
+    WeatherWindow,
     clamp,
     normalise,
 )
 from ..errors import DegradationLedger, ThemeNotFound
 from ..identity import ANONYMOUS_USER_ID
 from ..sinks.registry import write_playlist
-from ..sky.extract import extract_sky_vector
+from ..sky.extract import extract_forecast_lookahead, extract_sky_vector
 from ..sonic.corridors import get_corridor
 from ..sonic.matrix import apply_transfer, explain_transfer
 from ..sonic.rationale import build_rationale, short_headline
@@ -80,6 +82,219 @@ ENGINE_TUNING: dict[str, float] = {
     # clean one.
     "confidence_per_degradation": 0.12,
 }
+
+#: Fallback track duration (3m45s) when a candidate omits ``duration_ms``.
+DEFAULT_TRACK_DURATION_MS: int = 225_000
+#: Target tolerance for timed setlists (±5% of requested duration).
+DURATION_TOLERANCE_FRAC: float = 0.05
+
+
+def _track_duration_ms(st: ScoredTrack) -> int:
+    dur = st.track.duration_ms
+    return int(dur) if dur is not None and dur > 0 else DEFAULT_TRACK_DURATION_MS
+
+
+def _fit_tracks_to_duration(
+    diverse: Sequence[ScoredTrack],
+    *,
+    target_ms: int,
+    min_tracks: int = 3,
+) -> list[ScoredTrack]:
+    """Select/trim a diverse sequence so cumulative duration lands within ±5% (or closest achievable)."""
+    items = list(diverse)
+    if not items:
+        return []
+    floor_n = min(min_tracks, len(items))
+    tol_ms = target_ms * DURATION_TOLERANCE_FRAC
+
+    # Step 1: Greedy prefix in diversity-ranked order.
+    selected_idx: list[int] = []
+    total_ms = 0
+    for idx, st in enumerate(items):
+        d = _track_duration_ms(st)
+        if len(selected_idx) < floor_n:
+            selected_idx.append(idx)
+            total_ms += d
+            continue
+        if total_ms + d <= target_ms:
+            selected_idx.append(idx)
+            total_ms += d
+        else:
+            # Keep the next track if overshooting is closer to target_ms than undershooting.
+            if abs((total_ms + d) - target_ms) < abs(total_ms - target_ms):
+                selected_idx.append(idx)
+                total_ms += d
+            break
+
+    # Step 2: Bounded deterministic local refinement if outside ±5% tolerance.
+    selected_set = set(selected_idx)
+    unused_idx = [i for i in range(len(items)) if i not in selected_set]
+    for _ in range(6):
+        err = abs(total_ms - target_ms)
+        if err <= tol_ms:
+            break
+        best_err = err
+        best_action: tuple[str, int, int] | None = None
+
+        if total_ms < target_ms:
+            # Try adding one unused track.
+            for u in unused_idx:
+                cand_err = abs((total_ms + _track_duration_ms(items[u])) - target_ms)
+                if cand_err + 1e-6 < best_err:
+                    best_err = cand_err
+                    best_action = ("add", -1, u)
+        elif len(selected_idx) > floor_n:
+            # Try dropping one selected track (preferring lower-ranked tracks at the tail).
+            for pos in range(len(selected_idx) - 1, -1, -1):
+                s = selected_idx[pos]
+                cand_err = abs((total_ms - _track_duration_ms(items[s])) - target_ms)
+                if cand_err + 1e-6 < best_err:
+                    best_err = cand_err
+                    best_action = ("drop", pos, -1)
+
+        # Try 1-for-1 swap between a selected track (tail-first) and an unused track.
+        for pos in range(len(selected_idx) - 1, -1, -1):
+            s = selected_idx[pos]
+            ds = _track_duration_ms(items[s])
+            for u in unused_idx:
+                du = _track_duration_ms(items[u])
+                cand_err = abs((total_ms - ds + du) - target_ms)
+                if cand_err + 1e-6 < best_err:
+                    best_err = cand_err
+                    best_action = ("swap", pos, u)
+
+        if best_action is None:
+            break
+
+        kind, pos, u = best_action
+        if kind == "add":
+            selected_idx.append(u)
+            unused_idx.remove(u)
+            total_ms += _track_duration_ms(items[u])
+        elif kind == "drop":
+            dropped = selected_idx.pop(pos)
+            unused_idx.append(dropped)
+            total_ms -= _track_duration_ms(items[dropped])
+        else:  # swap
+            old = selected_idx[pos]
+            selected_idx[pos] = u
+            unused_idx.remove(u)
+            unused_idx.append(old)
+            total_ms = total_ms - _track_duration_ms(items[old]) + _track_duration_ms(items[u])
+
+    return [items[i] for i in selected_idx]
+
+
+def _as_utc_dt(dt: datetime) -> datetime:
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _derive_front_eta_min(
+    window: WeatherWindow | None,
+    at: datetime,
+    duration_min: int,
+) -> tuple[int | None, str | None]:
+    """Derive ``front_eta_min`` from ``extract_forecast_lookahead`` (or sunset within window)."""
+    if window is None:
+        return None, None
+
+    ref = _as_utc_dt(at)
+    try:
+        lookahead = extract_forecast_lookahead(window, at=ref)
+    except Exception:  # noqa: BLE001
+        return None, None
+
+    future_rows = sorted(
+        (obs for obs in (window.history or []) if _as_utc_dt(obs.time) > ref),
+        key=lambda o: _as_utc_dt(o.time),
+    )
+    near_rows = [o for o in future_rows if 0.0 < (_as_utc_dt(o.time) - ref).total_seconds() / 60.0 <= 180.0]
+
+    if lookahead.classification == "front_approaching":
+        now_precip = float(getattr(window.now, "precipitation", 0.0) or 0.0)
+        if near_rows:
+            if now_precip < 0.1:
+                for obs in near_rows:
+                    if float(obs.precipitation or 0.0) >= 0.1:
+                        eta = int(round((_as_utc_dt(obs.time) - ref).total_seconds() / 60.0))
+                        return max(0, min(180, eta)), "incoming rain band"
+            else:
+                wet = [o for o in near_rows if float(o.precipitation or 0.0) > 0.0]
+                if wet:
+                    peak_obs = max(wet, key=lambda o: float(o.precipitation or 0.0))
+                    eta = int(round((_as_utc_dt(peak_obs.time) - ref).total_seconds() / 60.0))
+                    return max(0, min(180, eta)), "rain band peak"
+
+            # No rain onset in near rows — anchor to steepest pressure drop hour.
+            prev_p = getattr(window.now, "pressure", None)
+            best_drop = 0.0
+            best_obs = near_rows[0]
+            for obs in near_rows:
+                p = obs.pressure
+                if p is not None and prev_p is not None:
+                    drop = prev_p - p
+                    if drop > best_drop:
+                        best_drop = drop
+                        best_obs = obs
+                if p is not None:
+                    prev_p = p
+            eta = int(round((_as_utc_dt(best_obs.time) - ref).total_seconds() / 60.0))
+            return max(0, min(180, eta)), "incoming front"
+
+        if lookahead.horizon_hours > 0:
+            return min(180, lookahead.horizon_hours * 60), "incoming front"
+
+    elif lookahead.classification == "clearing_ridge":
+        if near_rows:
+            prev_p = getattr(window.now, "pressure", None)
+            best_rise = 0.0
+            best_obs = near_rows[0]
+            for obs in near_rows:
+                p = obs.pressure
+                if p is not None and prev_p is not None:
+                    rise = p - prev_p
+                    if rise > best_rise:
+                        best_rise = rise
+                        best_obs = obs
+                if p is not None:
+                    prev_p = p
+            eta = int(round((_as_utc_dt(best_obs.time) - ref).total_seconds() / 60.0))
+            return max(0, min(180, eta)), "clearing ridge"
+        if lookahead.horizon_hours > 0:
+            return min(180, lookahead.horizon_hours * 60), "clearing ridge"
+
+    # Steady glass: check if sunset falls inside the listening window.
+    sunset = getattr(window, "sunset", None)
+    if sunset is not None:
+        delta_min = (_as_utc_dt(sunset) - ref).total_seconds() / 60.0
+        if 0.0 < delta_min <= float(duration_min):
+            return int(round(delta_min)), "sunset"
+
+    return None, None
+
+
+def _with_timed_headline(
+    rationale: Rationale,
+    *,
+    duration_min: int | None,
+    front_eta_min: int | None,
+    event_label: str | None,
+) -> Rationale:
+    """Append a concise timed-alignment suffix to ``rationale.headline`` when active."""
+    if duration_min is None and front_eta_min is None:
+        return rationale
+    if duration_min is not None and front_eta_min is not None:
+        suffix = f"{duration_min}m set, peak at +{front_eta_min}m ({event_label or 'front'})"
+    elif duration_min is not None:
+        suffix = f"{duration_min}m timed set"
+    else:
+        suffix = f"peak at +{front_eta_min}m ({event_label or 'front'})"
+    new_headline = f"{rationale.headline} · {suffix}"
+    copier = getattr(rationale, "model_copy", None)
+    if callable(copier):
+        with contextlib.suppress(Exception):
+            return copier(update={"headline": new_headline})
+    return rationale
 
 
 # ---------------------------------------------------------------------------
@@ -141,16 +356,18 @@ def _playlist_id(request: ForgeRequest, theme_id: str, genre_id: str, sky: SkyVe
     """
     if request.seed is None:
         return f"bg_{uuid.uuid4().hex[:12]}"
-    payload = "|".join(
-        [
-            str(request.seed),
-            theme_id,
-            genre_id,
-            f"{request.coordinates.latitude:.4f},{request.coordinates.longitude:.4f}",
-            str(request.length),
-            ",".join(f"{v:.4f}" for v in sky.as_array()),
-        ]
-    )
+    parts = [
+        str(request.seed),
+        theme_id,
+        genre_id,
+        f"{request.coordinates.latitude:.4f},{request.coordinates.longitude:.4f}",
+        str(request.length),
+        ",".join(f"{v:.4f}" for v in sky.as_array()),
+    ]
+    if request.duration_min is not None or request.front_eta_min is not None:
+        parts.append(f"dur={request.duration_min}")
+        parts.append(f"eta={request.front_eta_min}")
+    payload = "|".join(parts)
     return f"bg_{hashlib.sha1(payload.encode('utf-8')).hexdigest()[:12]}"
 
 
@@ -255,24 +472,30 @@ class PlaylistForge:
 
     # -- stages ---------------------------------------------------------
 
-    async def _read_sky(self, request: ForgeRequest, at: datetime, ledger: DegradationLedger) -> SkyVector:
+    async def _read_sky_and_window(
+        self, request: ForgeRequest, at: datetime, ledger: DegradationLedger
+    ) -> tuple[SkyVector, WeatherWindow | None]:
         if self._weather is None:
             ledger.note("weather", "no weather source configured; neutral sky")
-            return _neutral_sky(request.coordinates, at)
+            return _neutral_sky(request.coordinates, at), None
         try:
             window = await self._weather.window(request.coordinates, at)
         except Exception as exc:  # noqa: BLE001
             ledger.note("weather", f"{type(exc).__name__}: {exc}; neutral sky")
-            return _neutral_sky(request.coordinates, at)
+            return _neutral_sky(request.coordinates, at), None
 
         try:
             sky = extract_sky_vector(window, at=at, ledger=ledger)
         except Exception as exc:  # noqa: BLE001
             ledger.note("sky", f"extraction failed ({exc}); neutral sky")
-            return _neutral_sky(request.coordinates, at)
+            return _neutral_sky(request.coordinates, at), window
 
         if sky.stale:
             ledger.note("weather", "observation is stale")
+        return sky, window
+
+    async def _read_sky(self, request: ForgeRequest, at: datetime, ledger: DegradationLedger) -> SkyVector:
+        sky, _window = await self._read_sky_and_window(request, at, ledger)
         return sky
 
     def _apply_atmospheric_overrides(
@@ -418,9 +641,15 @@ class PlaylistForge:
             ledger.note("candidates", "no oracle configured; empty pool")
             return []
         configured = float(getattr(self._settings, "candidate_pool_size", 400) or 400)
+        effective_length = request.length
+        if request.duration_min is not None:
+            est_tracks = max(
+                4, min(60, round((request.duration_min * 60_000) / DEFAULT_TRACK_DURATION_MS) + 6)
+            )
+            effective_length = max(effective_length, est_tracks)
         wanted = max(
             ENGINE_TUNING["pool_floor"],
-            request.length * ENGINE_TUNING["pool_per_track"],
+            effective_length * ENGINE_TUNING["pool_per_track"],
         )
         limit = int(min(configured, wanted))
         try:
@@ -509,10 +738,24 @@ class PlaylistForge:
             scored = adjusted
 
         cap = int(getattr(self._settings, "max_tracks_per_artist", 2) or 2)
+        if request.duration_min is not None:
+            target_ms = request.duration_min * 60_000
+            known_durs = [
+                st.track.duration_ms for st in scored if st.track.duration_ms and st.track.duration_ms > 0
+            ]
+            avg_ms = sum(known_durs) / len(known_durs) if known_durs else float(DEFAULT_TRACK_DURATION_MS)
+            avg_ms = clamp(avg_ms, 60_000.0, 600_000.0)
+            k_select = min(
+                len(scored), max(4, min(90, math.ceil(target_ms / max(60_000.0, avg_ms * 0.7)) + 8))
+            )
+        else:
+            target_ms = None
+            k_select = request.length
+
         try:
-            return diversity_mod.select(
+            chosen = diversity_mod.select(
                 scored,
-                k=request.length,
+                k=k_select,
                 index=diversity_mod.vector_index(pool),
                 theme=theme,
                 max_per_artist=cap,
@@ -531,9 +774,13 @@ class PlaylistForge:
                 seen.add(st.track.key)
                 per_artist[artist] = per_artist.get(artist, 0) + 1
                 out.append(st)
-                if len(out) >= request.length:
+                if len(out) >= k_select:
                     break
-            return out
+            chosen = out
+
+        if target_ms is not None:
+            return _fit_tracks_to_duration(chosen, target_ms=target_ms, min_tracks=3)
+        return chosen
 
     def _shape(
         self,
@@ -542,12 +789,26 @@ class PlaylistForge:
         sky: SkyVector,
         pool: Sequence[Candidate],
         ledger: DegradationLedger,
+        target_peak_fraction: float | None = None,
+        front_eta_min: int | None = None,
+        duration_min: int | None = None,
+        event_label: str | None = None,
     ) -> tuple[list[ScoredTrack], str]:
         try:
             ordered, shape, reason = arc_mod.shape_playlist(
-                chosen, sky=sky, index=diversity_mod.vector_index(pool)
+                chosen,
+                sky=sky,
+                index=diversity_mod.vector_index(pool),
+                target_peak_fraction=target_peak_fraction,
             )
-            notes = arc_mod.describe_arc(shape, ordered)
+            notes = arc_mod.describe_arc(
+                shape,
+                ordered,
+                target_peak_fraction=target_peak_fraction,
+                front_eta_min=front_eta_min,
+                duration_min=duration_min,
+                event_label=event_label,
+            )
             return ordered, " ".join([reason, *notes])
         except Exception as exc:  # noqa: BLE001
             ledger.note("arc", f"arc shaping failed ({exc}); score order retained")
@@ -660,7 +921,7 @@ class PlaylistForge:
         ledger = DegradationLedger()
         at = _now(request)
 
-        sky = await self._read_sky(request, at, ledger)
+        sky, weather_window = await self._read_sky_and_window(request, at, ledger)
         sky, cursor_notes = self._apply_atmospheric_overrides(sky, request)
         theme = self._resolve_theme(request, sky, ledger)
         corridor = self._resolve_corridor(request, ledger)
@@ -689,7 +950,37 @@ class PlaylistForge:
             request=request,
             ledger=ledger,
         )
-        ordered, arc_note = self._shape(chosen, sky=sky, pool=pool, ledger=ledger)
+        resolved_front_eta_min: int | None = None
+        event_label: str | None = None
+        if request.front_eta_min is not None:
+            resolved_front_eta_min = request.front_eta_min
+            event_label = "incoming front"
+        elif request.duration_min is not None:
+            resolved_front_eta_min, event_label = _derive_front_eta_min(
+                weather_window, at, request.duration_min
+            )
+
+        target_peak_fraction: float | None = None
+        if resolved_front_eta_min is not None:
+            ref_duration_min = (
+                float(request.duration_min)
+                if request.duration_min is not None
+                else max(1.0, sum(_track_duration_ms(t) for t in chosen) / 60_000.0)
+            )
+            target_peak_fraction = arc_mod.compute_peak_fraction(
+                float(resolved_front_eta_min), ref_duration_min
+            )
+
+        ordered, arc_note = self._shape(
+            chosen,
+            sky=sky,
+            pool=pool,
+            ledger=ledger,
+            target_peak_fraction=target_peak_fraction,
+            front_eta_min=resolved_front_eta_min,
+            duration_min=request.duration_min,
+            event_label=event_label,
+        )
         ordered = _stamp_estimates(ordered, pool)
 
         if not ordered:
@@ -707,6 +998,13 @@ class PlaylistForge:
             ledger=ledger,
             nudge=nudge,
         )
+        if request.duration_min is not None or resolved_front_eta_min is not None:
+            rationale = _with_timed_headline(
+                rationale,
+                duration_min=request.duration_min,
+                front_eta_min=resolved_front_eta_min,
+                event_label=event_label,
+            )
 
         loc_label = getattr(request.coordinates, "label", None) or "your sky"
         base_tagline = (theme.tagline or theme.description or "").strip()
