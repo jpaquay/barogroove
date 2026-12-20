@@ -799,9 +799,19 @@ class ActionRequest(BaseModel):
                 "dataModel": inner.get("dataModel"),
             }
         out = dict(data)
+        if "action" in out and isinstance(out["action"], dict):
+            inner = out["action"]
+            act = inner.get("name") or inner.get("action") or inner.get("actionId") or ""
+            out = {
+                **out,
+                "action": act,
+                "surfaceId": out.get("surfaceId") or inner.get("surfaceId"),
+                "context": out.get("context") or inner.get("context") or inner.get("payload") or {},
+                "args": out.get("args") or inner.get("args") or inner.get("parameters") or {},
+            }
         if "actionId" in out and "action" not in out:
             out["action"] = out["actionId"]
-        if "action" in out and out["action"] in aliases:
+        if isinstance(out.get("action"), str) and out["action"] in aliases:
             out["action"] = aliases[out["action"]]
         if "payload" in out and "context" not in out:
             out["context"] = out["payload"]

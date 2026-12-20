@@ -999,3 +999,32 @@ class TestWave1BSecurityAndTelemetryHardening:
                 headers={"Authorization": "Bearer distinct-user-token"},
             )
             assert r_other.status_code == 200
+
+
+class TestSurfacesActionDictEnvelope:
+    def test_dict_action_envelope_unwraps_and_enforces_prod_auth(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        from backend.app.config import Settings, get_settings
+        from backend.app.main import create_app
+
+        monkeypatch.setenv("BG_ENVIRONMENT", "prod")
+        get_settings.cache_clear()
+        try:
+            app = create_app(Settings(environment="prod", weather_offline=True))
+            with TestClient(app) as client:
+                resp = client.post(
+                    "/api/surfaces/action",
+                    json={"action": {"name": "showTelemetry"}},
+                )
+                assert resp.status_code == 401
+
+                empty = client.post(
+                    "/api/surfaces/action",
+                    json={"action": {"nested": "x"}},
+                )
+                assert empty.status_code == 404
+        finally:
+            get_settings.cache_clear()
