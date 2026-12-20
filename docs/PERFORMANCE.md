@@ -67,6 +67,12 @@ As multi-user scrobble history grows beyond the initial ~160k-row cohort, full-t
 | **Phase 3 (Scale)** | Materialized View `mv_user_hourly_circadian` + `mv_user_artist_totals` | Incremental MV clustered by `user_id` | 24h circadian heatmap, Top Artists rank, Playlist Cohort matching | **> 98%** (< 250 KB per query) |
 | **Phase 4 (Enrichment)** | Scheduled summary table `user_pressure_bpm_rollups` refreshed daily via BigQuery Scheduled Queries | Partition by `month`, cluster by `user_id` | Barometric Pressure vs. BPM scatter & Pressure Sensitivity Index (`|r|`) | Eliminates repeated weather-join scans |
 
+### Materialized Summary DDL & Opt-In Query Router
+
+- **Idempotent DDL**: [`deploy/bigquery/materialized_summaries.sql`](../deploy/bigquery/materialized_summaries.sql) defines all four summary artifacts against scrubbed `barogroove-project.barogroove_analytics`, clustered by `user_id` (with `user_pressure_bpm_rollups` monthly-partitioned via `DATE_TRUNC(month_start, MONTH)`), 60-minute incremental MV refresh options, and a daily `03:00 UTC` Scheduled Query `MERGE` template.
+- **Opt-In Router (`BG_BQ_USE_MATERIALIZED_VIEWS`)**: [`backend/app/almanac/bq_summaries.py`](../backend/app/almanac/bq_summaries.py) is disabled by default (`false`, returning `None` so existing query behavior is unchanged). When enabled (`1`/`true`/`yes`/`on`), it builds strictly parameterized `NAMED` queries (`@user_id`, optional `@weather_theme`, `@since_date`, `@limit`) with `useQueryCache: true` and `maximumBytesBilled <= 100_000_000` (100 MB cap). Wired lazily through `backend.app.almanac.data_qna.maybe_build_summary_query()` to preserve zero heavy-SDK cold imports.
+- **Offline Verification**: [`tests/test_bq_summaries_and_bench.py`](../tests/test_bq_summaries_and_bench.py) enforces DDL hygiene, scrubbed project IDs, opt-in routing, SQL-injection resistance, and cold-import isolation.
+
 ---
 
 ## 3. Flutter Web Skwasm & Brotli Benchmark Plan
@@ -95,3 +101,18 @@ The Flutter Web client (`frontend/`) is served behind Cloud Run / Firebase Hosti
    - **Target**: `p95 <= 16.6 ms` (60 fps) with zero Skwasm shader-compilation jank spikes > 50 ms.
 4. **Header & Fallback Verification**:
    - Verify `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: credentialless` (or `require-corp`) are compatible with third-party OAuth popups (Spotify / Last.fm / Firebase Auth) before enabling multi-threaded Skwasm in production; confirm automatic fallback to CanvasKit when `SharedArrayBuffer` / WasmGC is unavailable.
+
+### Running the Offline Web Bundle Benchmark
+
+[`scripts/benchmark_web_bundle.py`](../scripts/benchmark_web_bundle.py) reports raw, Gzip-6, and Brotli-11 transfer sizes (JSON + Markdown) against the `>= 25%` Skwasm + Brotli reduction budget. It makes zero network calls and skips live Brotli-11 compression gracefully (`None`) when the optional `brotli` package and `.br` sidecars are absent:
+
+```bash
+# Offline deterministic synthetic CanvasKit + Skwasm manifest (CI mode)
+BG_ENVIRONMENT=local BG_WEATHER_OFFLINE=1 uv run python -m scripts.benchmark_web_bundle --fixture
+
+# Analyze a real Flutter Web build output directory
+BG_ENVIRONMENT=local BG_WEATHER_OFFLINE=1 uv run python -m scripts.benchmark_web_bundle --build-dir frontend/build/web
+
+# JSON-only output (optional --strict fails if target budget is not met)
+BG_ENVIRONMENT=local BG_WEATHER_OFFLINE=1 uv run python -m scripts.benchmark_web_bundle --fixture --format json
+```

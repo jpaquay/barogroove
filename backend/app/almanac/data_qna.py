@@ -106,6 +106,32 @@ def build_bq_query_config(
     return body
 
 
+def maybe_build_summary_query(
+    question: str,
+    *,
+    user_id: str,
+    weather_theme: str | None = None,
+    since_date: str | None = None,
+    limit: int | None = None,
+    max_bytes_billed: int | None = None,
+) -> dict[str, Any] | None:
+    """Optionally route a Data QnA question to a BigQuery materialized summary.
+
+    Returns ``None`` unless ``BG_BQ_USE_MATERIALIZED_VIEWS`` is enabled so default
+    behavior and cold-start lazy imports remain unchanged.
+    """
+    from .bq_summaries import build_data_qna_summary_query
+
+    return build_data_qna_summary_query(
+        question,
+        user_id=user_id,
+        weather_theme=weather_theme,
+        since_date=since_date,
+        limit=limit,
+        max_bytes_billed=max_bytes_billed,
+    )
+
+
 DATA_CHAT_ENDPOINT = (
     f"https://geminidataanalytics.googleapis.com/v1beta/projects/{GCP_PROJECT_ID}/locations/global:chat"
 )
