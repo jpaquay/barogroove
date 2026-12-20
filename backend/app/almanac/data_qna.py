@@ -29,6 +29,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from ..gcp_auth import get_gcp_adc_token, reset_gcp_token_cache
 from . import seed_corpus
 from .scrobbles import (
     _ensure_catalog_and_indexes,
@@ -183,16 +184,6 @@ _QNA_CACHE_STATS = {
     "local_fallback_calls": 0,
 }
 
-# Thread-safe GCP Access Token Cache (50-minute TTL; tokens live 60m)
-_TOKEN_LOCK = threading.RLock()
-_TOKEN_TTL_SECONDS = 3000.0
-_TOKEN_CACHE: dict[str, Any] = {
-    "token": None,
-    "ts": 0.0,
-    "auth_fn_id": None,
-    "test_id": None,
-}
-
 # Cosy BaroGroove Color Palette for On-Demand Charts
 CHART_COLORS = [
     "#FFB74D",  # Warm Amber (Solar High)
@@ -336,12 +327,44 @@ class DataQnAStatusResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def _normalize_question_key(question: str) -> str:
+def _legacy_seed_question_key(question: str) -> str:
+    """Question-only key matching the pre-warmed read-only single-turn seed corpus."""
     cleaned = re.sub(r"\s+", " ", question.strip().lower())
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
 
 
-def _get_cached_qna(key: str) -> tuple[dict[str, Any] | None, str]:
+def _normalize_question_key(
+    question: str,
+    history: list[dict[str, str]] | None = None,
+    preferred_chart_type: str = "auto",
+) -> str:
+    """Compute a deterministic cache key incorporating question, multi-turn history, and chart type."""
+    cleaned = re.sub(r"\s+", " ", question.strip().lower())
+    chart = (preferred_chart_type or "auto").strip().lower() or "auto"
+    hist_items: list[dict[str, str]] = []
+    for msg in (history or [])[-6:]:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "user")).strip().lower()
+        content = re.sub(r"\s+", " ", str(msg.get("content", "")).strip().lower())
+        if content:
+            hist_items.append({"role": role, "content": content})
+    hist_hash = (
+        hashlib.sha256(
+            json.dumps(hist_items, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+        if hist_items
+        else "nohist"
+    )
+    payload = f"{cleaned}\x00chart={chart}\x00hist={hist_hash}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _get_cached_qna(
+    key: str,
+    *,
+    seed_fallback_key: str | None = None,
+) -> tuple[dict[str, Any] | None, str]:
     with _QNA_CACHE_LOCK:
         cached_mem = _QNA_MEM_CACHE.get(key)
         if cached_mem is not None:
@@ -351,6 +374,10 @@ def _get_cached_qna(key: str) -> tuple[dict[str, Any] | None, str]:
     # Runtime cache first, then the shipped seed. A regenerated answer shadows
     # the seeded one without overwriting it.
     disk_path = seed_corpus.readable_path(_QNA_CACHE_SUBDIR, f"{key}.json")
+    if disk_path is None and seed_fallback_key:
+        candidate = _QNA_SEED_DIR / f"{seed_fallback_key}.json"
+        if candidate.is_file():
+            disk_path = candidate
     if disk_path is not None:
         try:
             payload = json.loads(disk_path.read_text(encoding="utf-8"))
@@ -582,59 +609,22 @@ def _summarize_chart_title(question: str, label_col: str, value_col: str) -> str
 
 
 def _invalidate_gcp_token() -> None:
-    """Invalidates the cached GCP access token on auth failure or test monkeypatch."""
-    with _TOKEN_LOCK:
-        _TOKEN_CACHE["token"] = None
-        _TOKEN_CACHE["ts"] = 0.0
-        _TOKEN_CACHE["auth_fn_id"] = None
-        _TOKEN_CACHE["test_id"] = None
+    """Invalidates the shared cached GCP access token on auth failure or test monkeypatch."""
+    reset_gcp_token_cache()
 
 
 def _get_gcp_token() -> str | None:
-    """Acquires and caches a GCP access token (50m TTL), preferring ADC & Metadata before gcloud."""
+    """Acquires and caches a GCP access token via shared gcp_auth, preferring ADC & Metadata before gcloud."""
     if os.environ.get("BG_WEATHER_OFFLINE") == "1":
         return None
 
-    import google.auth
-    import google.auth.transport.requests
-
-    current_auth_fn_id = id(google.auth.default)
-    current_test_id = os.environ.get("PYTEST_CURRENT_TEST")
-    now = time.time()
-
-    with _TOKEN_LOCK:
-        cached_tok = _TOKEN_CACHE.get("token")
-        cached_ts = float(_TOKEN_CACHE.get("ts") or 0.0)
-        if (
-            cached_tok
-            and (now - cached_ts < _TOKEN_TTL_SECONDS)
-            and _TOKEN_CACHE.get("auth_fn_id") == current_auth_fn_id
-            and _TOKEN_CACHE.get("test_id") == current_test_id
-        ):
-            return str(cached_tok)
-
-    # 1. Preferred: google.auth.default() (ADC / Workload Identity / test monkeypatch hook)
-    adc_err: Exception | None = None
-    try:
-        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        if creds is not None:
-            if not getattr(creds, "valid", False) or not getattr(creds, "token", None):
-                creds.refresh(google.auth.transport.requests.Request())
-            tok = str(getattr(creds, "token", "") or "").strip()
-            if tok:
-                with _TOKEN_LOCK:
-                    _TOKEN_CACHE["token"] = tok
-                    _TOKEN_CACHE["ts"] = now
-                    _TOKEN_CACHE["auth_fn_id"] = current_auth_fn_id
-                    _TOKEN_CACHE["test_id"] = current_test_id
-                return tok
-    except Exception as exc:
-        adc_err = exc
+    # 1. Preferred: shared cached Application Default Credentials (backend/app/gcp_auth.py)
+    tok, _ = get_gcp_adc_token()
+    if tok:
+        return tok
 
     # Under pytest, do not fall through to live metadata server or gcloud CLI subprocesses
-    if current_test_id is not None:
-        if adc_err is not None:
-            raise adc_err
+    if os.environ.get("PYTEST_CURRENT_TEST") is not None:
         return None
 
     # 2. Cloud Run / GCE Metadata Server
@@ -646,43 +636,28 @@ def _get_gcp_token() -> str | None:
             )
             with urllib.request.urlopen(meta_req, timeout=1.5) as resp:
                 tok_data = json.loads(resp.read().decode("utf-8"))
-            tok = str(tok_data.get("access_token") or "").strip()
-            if tok:
-                with _TOKEN_LOCK:
-                    _TOKEN_CACHE["token"] = tok
-                    _TOKEN_CACHE["ts"] = now
-                    _TOKEN_CACHE["auth_fn_id"] = current_auth_fn_id
-                    _TOKEN_CACHE["test_id"] = current_test_id
-                return tok
+            meta_tok = str(tok_data.get("access_token") or "").strip()
+            if meta_tok:
+                return meta_tok
         except Exception:
             pass
 
-    # 3. Last-resort workstation fallback: gcloud CLI
-    for cmd in (
-        ["gcloud", "auth", "print-access-token"],
-        ["gcloud", "auth", "print-access-token"],
-    ):
+    # 3. Last-resort workstation fallback: single gcloud CLI invocation (never on Cloud Run)
+    if not os.environ.get("K_SERVICE"):
         try:
             res = subprocess.run(
-                cmd,
+                ["gcloud", "auth", "print-access-token"],
                 capture_output=True,
                 text=True,
                 timeout=3.0,
                 check=True,
             )
-            tok = (res.stdout or "").strip()
-            if tok:
-                with _TOKEN_LOCK:
-                    _TOKEN_CACHE["token"] = tok
-                    _TOKEN_CACHE["ts"] = now
-                    _TOKEN_CACHE["auth_fn_id"] = current_auth_fn_id
-                    _TOKEN_CACHE["test_id"] = current_test_id
-                return tok
+            cli_tok = (res.stdout or "").strip()
+            if cli_tok:
+                return cli_tok
         except Exception:
-            continue
+            pass
 
-    if adc_err is not None:
-        raise adc_err
     return None
 
 
@@ -1109,13 +1084,19 @@ def _local_olap_qna_synthesizer(question: str) -> dict[str, Any]:
 def ask_data_qna(req: DataQnARequest) -> DataQnAResponse:
     """Executes a conversational BigQuery Data QnA turn with Two-Tier Cache and On-Demand Graphing."""
     t0 = time.perf_counter()
-    cache_key = _normalize_question_key(req.question)
+    cache_key = _normalize_question_key(
+        req.question,
+        history=req.history,
+        preferred_chart_type=req.preferred_chart_type,
+    )
 
     raw_result: dict[str, Any] | None = None
     cache_status = "MISS"
 
     if not req.force_refresh:
-        raw_result, cache_status = _get_cached_qna(cache_key)
+        # Only single-turn requests (empty history) may fall back to pre-warmed read-only seed files.
+        seed_key = _legacy_seed_question_key(req.question) if not req.history else None
+        raw_result, cache_status = _get_cached_qna(cache_key, seed_fallback_key=seed_key)
 
     if raw_result is None:
         try:

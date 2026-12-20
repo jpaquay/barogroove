@@ -247,3 +247,47 @@ def test_atmospheric_cursors_console_forge_overrides() -> None:
     notes_joined = " ".join(playlist["rationale"]["sonic_moves"])
     assert "Atmospheric Console" in notes_joined
     assert "128 BPM" in notes_joined
+
+
+def test_dataviz_pressure_vs_bpm_from_weather_enriched_scrobbles() -> None:
+    """When ScrobbleEntry rows carry pressure_msl, real scatter points and Pearson |r| are computed."""
+    from backend.app.almanac.scrobbles import ScrobbleEntry
+    from backend.app.dataviz.engine import (
+        _build_pressure_vs_bpm_points,
+        _compute_pressure_sensitivity_index,
+    )
+
+    enriched = [
+        ScrobbleEntry(
+            id="s1",
+            title="Track Low",
+            artist="Artist A",
+            weather_theme="storm_front",
+            bpm_estimate=85,
+            energy_estimate=0.42,
+            pressure_msl=992.0,
+        ),
+        ScrobbleEntry(
+            id="s2",
+            title="Track Mid",
+            artist="Artist B",
+            weather_theme="petrichor",
+            bpm_estimate=105,
+            energy_estimate=0.58,
+            pressure_msl=1012.0,
+        ),
+        ScrobbleEntry(
+            id="s3",
+            title="Track High",
+            artist="Artist C",
+            weather_theme="golden_hour",
+            bpm_estimate=125,
+            energy_estimate=0.76,
+            pressure_msl=1032.0,
+        ),
+    ]
+    pts = _build_pressure_vs_bpm_points(enriched)
+    assert len(pts) == 3
+    assert [p.pressure_hpa for p in pts] == [992.0, 1012.0, 1032.0]
+    assert _compute_pressure_sensitivity_index(pts) == 1.0
+    assert _compute_pressure_sensitivity_index(pts[:2]) is None

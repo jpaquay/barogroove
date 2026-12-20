@@ -38,3 +38,23 @@ def test_advisor_live_turn_executes_forge_and_teleports() -> None:
     assert data["forge_result"] is not None
     assert len(data["forge_result"]["playlist"]["tracks"]) == 18
     assert len(data["spoken_summary"]) > 15
+
+
+def test_advisor_genres_aligned_with_canonical_corridors() -> None:
+    from backend.app.advisor.engine import _VALID_GENRES, _semantic_fallback_plan
+    from backend.app.sky.geocaches import STREET_ART_GEOCACHES
+    from backend.app.sonic.corridors import CORRIDORS
+
+    assert "post-rock" not in _VALID_GENRES
+    assert set(_VALID_GENRES) == set(CORRIDORS)
+
+    plan = _semantic_fallback_plan(
+        prompt="Forge a Mogwai crescendo shoegaze set in Reykjavik",
+        geocaches=list(STREET_ART_GEOCACHES),
+        scrobbles=[],
+        current_geocache_id=None,
+        current_theme_id=None,
+        current_genre_id=None,
+    )
+    assert plan["genre_id"] in CORRIDORS
+    assert plan["genre_id"] == "shoegaze"

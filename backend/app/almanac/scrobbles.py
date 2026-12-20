@@ -36,6 +36,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from ..contracts import THEME_IDS, resolve_theme_id
+from ..gcp_auth import get_gcp_adc_token, reset_gcp_token_cache
 from . import seed_corpus
 
 logger = logging.getLogger(__name__)
@@ -121,6 +123,10 @@ class ScrobbleEntry(BaseModel):
     play_count: int = 1
     last_played_at: datetime | str | None = None
     spotify_uri: str | None = None
+    pressure_msl: float | None = None
+    pressure_trend_6h: float | None = None
+    temperature_2m: float | None = None
+    precipitation: float | None = None
 
     @property
     def track_key(self) -> str:
@@ -206,7 +212,7 @@ class PlaylistTrackMatch(BaseModel):
     first_played_year: int | None = None
     last_played_year: int | None = None
     peak_year: int | None = None
-    weather_theme: str = "warm_front_haze"
+    weather_theme: str = "petrichor"
     bpm_estimate: int = 102
     energy_estimate: float = 0.54
     track_key: str
@@ -233,6 +239,8 @@ class PlaylistCohortResponse(BaseModel):
     yearly_cohort_graph: dict[str, int]
     hourly_cohort_graph: dict[str, int]
     track_matches: list[PlaylistTrackMatch]
+    degraded: bool = False
+    warnings: list[str] = Field(default_factory=list)
     query_engine: str = "BigQuery OLAP Cohort Engine + Two-Tier Cache"
     cache_status: str = "MEMORY_HIT"
     bytes_billed: int = 0
@@ -356,16 +364,7 @@ _SUMMARY_LOCK = threading.RLock()
 _CATALOG_LOCK = threading.RLock()
 _BQ_CACHE_LOCK = threading.RLock()
 
-_TOKEN_TTL_SECONDS = 3000.0  # 50 minutes (GCP OAuth2 access tokens expire at 60m)
-_TOKEN_FAIL_BACKOFF_SECONDS = 30.0
-
 # In-memory caches & telemetry counters
-_TOKEN_CACHE: dict[str, Any] = {
-    "token": None,
-    "ts": 0.0,
-    "failed_ts": 0.0,
-    "auth_fn_id": None,
-}
 _LASTFM_KEY_CACHE: dict[str, Any] = {"key": None, "ts": 0.0}
 _SUMMARY_CACHE: dict[str, Any] = {"data": None, "ts": 0.0}
 _CATALOG_DICTS_CACHE: list[dict[str, Any]] = []
@@ -461,14 +460,66 @@ _COHORT_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _THEME_COLORS: dict[str, str] = {
-    "warm_front_haze": "#F59E0B",
     "petrichor": "#0EA5E9",
-    "steady_drizzle": "#6366F1",
-    "golden_hour_ridge": "#EC4899",
-    "clearing_isobar": "#10B981",
-    "high_altitude_thermal": "#8B5CF6",
-    "thunderhead": "#EF4444",
+    "golden_hour": "#F59E0B",
+    "nordic_fog": "#6366F1",
+    "storm_front": "#EF4444",
+    "heatwave_cruise": "#EC4899",
+    "blue_hour": "#3B82F6",
+    "first_frost": "#10B981",
+    "sirocco": "#D97706",
 }
+
+_LEGACY_CORPUS_THEME_MAP: dict[str, str] = {
+    "warm_front_haze": "golden_hour",
+    "steady_drizzle": "nordic_fog",
+    "golden_hour_ridge": "golden_hour",
+    "clearing_isobar": "first_frost",
+    "high_altitude_thermal": "heatwave_cruise",
+    "thunderhead": "storm_front",
+    "high_pressure_glass": "first_frost",
+    "clearing_ridge": "first_frost",
+    "late_dusk": "blue_hour",
+    "crisp_frost": "first_frost",
+}
+
+_SPOTIFY_ALLOWED_HOSTS: frozenset[str] = frozenset({"open.spotify.com", "play.spotify.com", "spotify.com"})
+_LASTFM_ALLOWED_HOSTS: frozenset[str] = frozenset({"last.fm", "www.last.fm"})
+
+
+def _canonicalize_theme_id(theme_id: str | None, default: str = "petrichor") -> str:
+    """Resolve any canonical or legacy corpus theme ID into one of the 8 canonical THEME_IDS."""
+    raw = (theme_id or "").strip().lower()
+    if not raw:
+        return default
+    resolved = resolve_theme_id(raw)
+    if resolved is not None:
+        return resolved
+    return _LEGACY_CORPUS_THEME_MAP.get(raw, default)
+
+
+def _is_spotify_url(raw: str) -> bool:
+    """Validate Spotify HTTP(S) URLs via strict urlparse hostname allowlist."""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme in ("http", "https") and host in _SPOTIFY_ALLOWED_HOSTS
+
+
+def _is_lastfm_url(raw: str) -> bool:
+    """Validate Last.fm HTTP(S) music URLs via strict urlparse hostname allowlist."""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme in ("http", "https")
+        and host in _LASTFM_ALLOWED_HOSTS
+        and parsed.path.startswith("/music/")
+    )
 
 
 def _norm(s: str) -> str:
@@ -476,60 +527,18 @@ def _norm(s: str) -> str:
 
 
 def _invalidate_gcp_token() -> None:
-    """Invalidates the cached GCP access token on auth error or test reset."""
-    with _TOKEN_LOCK:
-        _TOKEN_CACHE["token"] = None
-        _TOKEN_CACHE["ts"] = 0.0
-        _TOKEN_CACHE["failed_ts"] = 0.0
-        _TOKEN_CACHE["auth_fn_id"] = None
+    """Invalidates the shared cached GCP access token on auth error or test reset."""
+    reset_gcp_token_cache()
 
 
 def _get_gcp_token() -> str | None:
     if os.environ.get("BG_WEATHER_OFFLINE") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
         return None
-    now = time.time()
 
-    current_auth_fn_id: int | None = None
-    try:
-        import google.auth
-
-        current_auth_fn_id = id(google.auth.default)
-    except Exception:
-        pass
-
-    with _TOKEN_LOCK:
-        cached_tok = _TOKEN_CACHE.get("token")
-        cached_ts = float(_TOKEN_CACHE.get("ts") or 0.0)
-        cached_fn_id = _TOKEN_CACHE.get("auth_fn_id")
-        if (
-            cached_tok
-            and (now - cached_ts < _TOKEN_TTL_SECONDS)
-            and (cached_fn_id is None or cached_fn_id == current_auth_fn_id)
-        ):
-            return str(cached_tok)
-        failed_ts = float(_TOKEN_CACHE.get("failed_ts") or 0.0)
-        if failed_ts and (now - failed_ts < _TOKEN_FAIL_BACKOFF_SECONDS):
-            return str(cached_tok) if cached_tok else None
-
-    # 1. Preferred: google.auth.default() (Application Default Credentials)
-    try:
-        import google.auth
-        import google.auth.transport.requests
-
-        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        if creds is not None:
-            if not getattr(creds, "valid", False) or not getattr(creds, "token", None):
-                creds.refresh(google.auth.transport.requests.Request())
-            tok = str(getattr(creds, "token", "") or "").strip()
-            if tok:
-                with _TOKEN_LOCK:
-                    _TOKEN_CACHE["token"] = tok
-                    _TOKEN_CACHE["ts"] = now
-                    _TOKEN_CACHE["failed_ts"] = 0.0
-                    _TOKEN_CACHE["auth_fn_id"] = id(google.auth.default)
-                return tok
-    except Exception:
-        pass
+    # 1. Preferred: shared cached Application Default Credentials (backend/app/gcp_auth.py)
+    tok, _ = get_gcp_adc_token()
+    if tok:
+        return tok
 
     # 2. Cloud Run / GCE Metadata Server (zero external dependencies)
     if os.environ.get("K_SERVICE") or os.environ.get("GOOGLE_CLOUD_PROJECT"):
@@ -540,14 +549,9 @@ def _get_gcp_token() -> str | None:
             )
             with urllib.request.urlopen(meta_req, timeout=2.0) as resp:
                 tok_data = json.loads(resp.read().decode("utf-8"))
-            tok = str(tok_data.get("access_token") or "").strip()
-            if tok:
-                with _TOKEN_LOCK:
-                    _TOKEN_CACHE["token"] = tok
-                    _TOKEN_CACHE["ts"] = now
-                    _TOKEN_CACHE["failed_ts"] = 0.0
-                    _TOKEN_CACHE["auth_fn_id"] = current_auth_fn_id
-                return tok
+            meta_tok = str(tok_data.get("access_token") or "").strip()
+            if meta_tok:
+                return meta_tok
         except Exception:
             pass
 
@@ -560,25 +564,18 @@ def _get_gcp_token() -> str | None:
     )
     for cmd in [] if os.environ.get("K_SERVICE") else gcloud_cmds:
         try:
-            tok = subprocess.check_output(
+            cli_tok = subprocess.check_output(
                 cmd,
                 text=True,
                 timeout=3.0,
                 stderr=subprocess.DEVNULL,
             ).strip()
-            if tok:
-                with _TOKEN_LOCK:
-                    _TOKEN_CACHE["token"] = tok
-                    _TOKEN_CACHE["ts"] = now
-                    _TOKEN_CACHE["failed_ts"] = 0.0
-                    _TOKEN_CACHE["auth_fn_id"] = current_auth_fn_id
-                return tok
+            if cli_tok:
+                return cli_tok
         except Exception:
             continue
 
-    with _TOKEN_LOCK:
-        _TOKEN_CACHE["failed_ts"] = now
-        return _TOKEN_CACHE.get("token")
+    return None
 
 
 def _fs_val(node: dict[str, Any] | None) -> Any:
@@ -790,14 +787,7 @@ def _ensure_catalog_and_indexes() -> list[dict[str, Any]]:
             _ARTIST_PLAYS_INDEX = artist_plays
 
         if not _CATALOG_DICTS_CACHE:
-            themes_cycle = [
-                "warm_front_haze",
-                "petrichor",
-                "clearing_ridge",
-                "storm_front",
-                "late_dusk",
-                "crisp_frost",
-            ]
+            themes_cycle = list(THEME_IDS)
             idx_counter = 0
             for _preset_key, preset_data in _COHORT_PRESETS.items():
                 for artist, title in preset_data.get("tracks", []):
@@ -805,11 +795,7 @@ def _ensure_catalog_and_indexes() -> list[dict[str, Any]]:
                     tnorm = _norm(title)
                     if (anorm, tnorm) in norm_index:
                         continue
-                    theme_assigned = (
-                        "warm_front_haze"
-                        if idx_counter < 12
-                        else themes_cycle[idx_counter % len(themes_cycle)]
-                    )
+                    theme_assigned = themes_cycle[idx_counter % len(themes_cycle)]
                     pc = max(120 - idx_counter * 3, 18)
                     row = {
                         "catalog_id": f"offline_{idx_counter}",
@@ -837,6 +823,15 @@ def _ensure_catalog_and_indexes() -> list[dict[str, Any]]:
         return _CATALOG_DICTS_CACHE
 
 
+def _opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _dict_to_entry(d: dict[str, Any]) -> ScrobbleEntry:
     return ScrobbleEntry(
         id=str(d.get("catalog_id") or d.get("id") or ""),
@@ -852,6 +847,10 @@ def _dict_to_entry(d: dict[str, Any]) -> ScrobbleEntry:
         play_count=int(d.get("play_count") or d.get("scrobble_count") or 1),
         last_played_at=d.get("last_played_at") or datetime.now(UTC),
         spotify_uri=d.get("spotify_uri"),
+        pressure_msl=_opt_float(d.get("pressure_msl") if "pressure_msl" in d else d.get("pressure_hpa")),
+        pressure_trend_6h=_opt_float(d.get("pressure_trend_6h")),
+        temperature_2m=_opt_float(d.get("temperature_2m")),
+        precipitation=_opt_float(d.get("precipitation")),
     )
 
 
@@ -1056,43 +1055,14 @@ def get_15year_analytics() -> ScrobbleAnalytics:
             {"tag": "indie-pop", "count": 8320},
         ]
         weather_affinity = summary.get("weather_affinity") or [
-            {
-                "theme_id": "warm_front_haze",
-                "label": "Warm Front Haze & Analog Drift",
-                "percentage": 24.5,
-                "plays": 39375,
-            },
-            {"theme_id": "petrichor", "label": "Petrichor & Rain Front", "percentage": 19.8, "plays": 31822},
-            {
-                "theme_id": "steady_drizzle",
-                "label": "Steady Drizzle & Velvet Mist",
-                "percentage": 16.4,
-                "plays": 26357,
-            },
-            {
-                "theme_id": "golden_hour_ridge",
-                "label": "Golden Hour Ridge & Twilight",
-                "percentage": 13.2,
-                "plays": 21214,
-            },
-            {
-                "theme_id": "clearing_isobar",
-                "label": "Clearing Isobar & Horizon Breeze",
-                "percentage": 11.1,
-                "plays": 17840,
-            },
-            {
-                "theme_id": "high_altitude_thermal",
-                "label": "High Altitude Thermal & Night",
-                "percentage": 9.0,
-                "plays": 14465,
-            },
-            {
-                "theme_id": "thunderhead",
-                "label": "Thunderhead & Low Pressure Front",
-                "percentage": 6.0,
-                "plays": 9644,
-            },
+            {"theme_id": "golden_hour", "label": "Golden Hour", "percentage": 24.5, "plays": 39375},
+            {"theme_id": "petrichor", "label": "Petrichor", "percentage": 19.8, "plays": 31822},
+            {"theme_id": "nordic_fog", "label": "Nordic Fog", "percentage": 16.4, "plays": 26357},
+            {"theme_id": "blue_hour", "label": "Blue Hour", "percentage": 13.2, "plays": 21214},
+            {"theme_id": "first_frost", "label": "First Frost", "percentage": 11.1, "plays": 17840},
+            {"theme_id": "heatwave_cruise", "label": "Heatwave Cruise", "percentage": 9.0, "plays": 14465},
+            {"theme_id": "storm_front", "label": "Storm Front", "percentage": 4.0, "plays": 6429},
+            {"theme_id": "sirocco", "label": "Sirocco", "percentage": 2.0, "plays": 3215},
         ]
         yearly_raw = summary.get("yearly_counts") or {}
         yearly_counts = {str(k): int(v) for k, v in yearly_raw.items()}
@@ -1135,31 +1105,14 @@ def get_15year_analytics() -> ScrobbleAnalytics:
             {"tag": "classic-rock", "count": 14210},
         ],
         weather_affinity=[
-            {
-                "theme_id": "warm_front_haze",
-                "label": "Warm Front Haze & Analog Drift",
-                "percentage": 24.5,
-                "plays": 39375,
-            },
-            {"theme_id": "petrichor", "label": "Petrichor & Rain Front", "percentage": 19.8, "plays": 31822},
-            {
-                "theme_id": "steady_drizzle",
-                "label": "Steady Drizzle & Velvet Mist",
-                "percentage": 16.4,
-                "plays": 26357,
-            },
-            {
-                "theme_id": "golden_hour_ridge",
-                "label": "Golden Hour Ridge & Twilight",
-                "percentage": 13.2,
-                "plays": 21214,
-            },
-            {
-                "theme_id": "clearing_isobar",
-                "label": "Clearing Isobar & Horizon Breeze",
-                "percentage": 11.1,
-                "plays": 17840,
-            },
+            {"theme_id": "golden_hour", "label": "Golden Hour", "percentage": 24.5, "plays": 39375},
+            {"theme_id": "petrichor", "label": "Petrichor", "percentage": 19.8, "plays": 31822},
+            {"theme_id": "nordic_fog", "label": "Nordic Fog", "percentage": 16.4, "plays": 26357},
+            {"theme_id": "blue_hour", "label": "Blue Hour", "percentage": 13.2, "plays": 21214},
+            {"theme_id": "first_frost", "label": "First Frost", "percentage": 11.1, "plays": 17840},
+            {"theme_id": "heatwave_cruise", "label": "Heatwave Cruise", "percentage": 9.0, "plays": 14465},
+            {"theme_id": "storm_front", "label": "Storm Front", "percentage": 4.0, "plays": 6429},
+            {"theme_id": "sirocco", "label": "Sirocco", "percentage": 2.0, "plays": 3215},
         ],
     )
 
@@ -1419,26 +1372,55 @@ def query_complex_analytics(
 
 def _resolve_input_tracks(
     input_text: str, custom_title: str | None = None
-) -> tuple[str, str, list[tuple[str, str]]]:
-    """Resolves any pasted playlist/song link, ID, preset, or text into (title, source_type, [(artist, title)])."""
+) -> tuple[str, str, list[tuple[str, str]], bool, list[str]]:
+    """Resolves a pasted playlist/song link, ID, preset, or text into
+    ``(title, source_type, [(artist, title)], degraded, warnings)``.
+
+    Never silently substitutes fake preset tracks (e.g. ``preset:chanson`` or
+    ``Stromae - Formidable``) when a Spotify URL cannot be resolved; returns
+    ``degraded=True`` with an explicit warning instead.
+    """
     raw = (input_text or "").strip()
     if not raw:
-        raw = "preset:chanson"
+        return (
+            custom_title or "Empty Cohort Input",
+            "Degraded Input",
+            [],
+            True,
+            [
+                "No playlist URL, preset ID, or 'Artist - Track' lines were provided. "
+                "Paste tracks or choose an explicit preset (e.g. preset:chanson)."
+            ],
+        )
 
-    # 1. Preset check
+    # 1. Explicit curated preset check
     if raw in _COHORT_PRESETS:
         preset = _COHORT_PRESETS[raw]
         return (
             custom_title or preset["title"],
             preset["source_type"],
             list(preset["tracks"]),
+            False,
+            [],
         )
 
-    # 2. Spotify Playlist or Track URL / URI (strict allowlist regex to prevent SSRF / URL injection)
+    # 2. Spotify Playlist/Track/Album URL or URI (strict urlparse hostname + regex validation)
     spotify_match = _SPOTIFY_URI_RE.match(raw) or _SPOTIFY_URL_RE.match(raw)
-    if spotify_match or "spotify.com" in raw or raw.startswith("spotify:"):
-        is_playlist = (spotify_match.group(1) == "playlist") if spotify_match else ("playlist" in raw)
-        is_track = (spotify_match.group(1) == "track") if spotify_match else ("track" in raw)
+    is_valid_spotify_url = _is_spotify_url(raw)
+    if spotify_match or is_valid_spotify_url or raw.startswith("spotify:"):
+        parsed_url = urllib.parse.urlparse(raw) if is_valid_spotify_url else None
+        path_lower = (parsed_url.path if parsed_url else "").lower()
+        is_playlist = (
+            (spotify_match.group(1) == "playlist")
+            if spotify_match
+            else ("/playlist/" in path_lower or raw.startswith("spotify:playlist:"))
+        )
+        is_track = (
+            (spotify_match.group(1) == "track")
+            if spotify_match
+            else ("/track/" in path_lower or raw.startswith("spotify:track:"))
+        )
+
         # Try Spotify oEmbed API (no auth required) ONLY for strictly validated Spotify IDs
         oembed_title = None
         if spotify_match and os.environ.get("BG_WEATHER_OFFLINE") != "1":
@@ -1454,9 +1436,7 @@ def _resolve_input_tracks(
                 pass
 
         if is_track:
-            # Extract track or match against catalog
             catalog = _ensure_catalog_and_indexes()
-            # Check if spotify_uri matches in catalog
             matched = [
                 (r["artist"], r["title"])
                 for r in catalog
@@ -1469,9 +1449,17 @@ def _resolve_input_tracks(
                 t_parts = oembed_title.split(" - ", 1)
                 track_name, artist_name = t_parts[0].strip(), t_parts[1].strip()
             else:
-                artist_name, track_name = "Stromae", "Formidable"
+                return (
+                    custom_title or oembed_title or "Unresolved Spotify Track Link",
+                    "Spotify Track Link (Degraded)",
+                    [],
+                    True,
+                    [
+                        "Could not resolve Spotify track metadata from the local catalog or Spotify oEmbed "
+                        "(offline mode or unavailable ID). Paste 'Artist - Track' text for an exact cohort cross-check."
+                    ],
+                )
 
-            # Add the target track plus top catalog tracks by the same artist for cohort context
             anorm = _norm(artist_name)
             artist_tracks = [
                 (r["artist"], r["title"])
@@ -1483,36 +1471,40 @@ def _resolve_input_tracks(
                 custom_title or f"Spotify Track & Artist Cohort: {artist_name} — {track_name}",
                 "Spotify Track Link",
                 tracks_out,
+                False,
+                [],
             )
 
         if is_playlist:
-            # For playlist URLs, return curated representative tracks or match oembed title keywords
             title_resolved = custom_title or oembed_title or "Spotify Playlist Cohort Cross-Check"
-            low_title = title_resolved.lower()
-            if "trip" in low_title or "chill" in low_title or "night" in low_title:
-                return (
-                    title_resolved,
-                    "Spotify Playlist Link",
-                    list(_COHORT_PRESETS["preset:triphop"]["tracks"]),
-                )
-            if "rock" in low_title or "70" in low_title or "classic" in low_title:
-                return (
-                    title_resolved,
-                    "Spotify Playlist Link",
-                    list(_COHORT_PRESETS["preset:golden70s"]["tracks"]),
-                )
-            if "reggae" in low_title or "dub" in low_title:
-                return (
-                    title_resolved,
-                    "Spotify Playlist Link",
-                    list(_COHORT_PRESETS["preset:reggaedub"]["tracks"]),
-                )
-            return title_resolved, "Spotify Playlist Link", list(_COHORT_PRESETS["preset:chanson"]["tracks"])
+            return (
+                title_resolved,
+                "Spotify Playlist Link (Degraded)",
+                [],
+                True,
+                [
+                    "Spotify playlist tracklists cannot be fetched without Spotify Web API authorization. "
+                    "Paste 'Artist - Track' lines or choose an explicit curated preset (e.g. preset:chanson) "
+                    "instead of synthetic placeholder tracks."
+                ],
+            )
 
-    # 3. Last.fm URL
-    if "last.fm/music/" in raw:
+        return (
+            custom_title or oembed_title or "Unsupported Spotify Resource",
+            "Spotify Link (Degraded)",
+            [],
+            True,
+            [
+                "Unsupported or malformed Spotify URI/URL. Provide a valid Spotify track/playlist link "
+                "or paste 'Artist - Track' lines directly."
+            ],
+        )
+
+    # 3. Last.fm URL (strict urlparse hostname validation)
+    if _is_lastfm_url(raw):
         try:
-            path_part = raw.split("last.fm/music/", 1)[1]
+            parsed_lfm = urllib.parse.urlparse(raw)
+            path_part = parsed_lfm.path[len("/music/") :]
             segments = [urllib.parse.unquote_plus(s) for s in path_part.split("/") if s and s != "_"]
             if len(segments) >= 2:
                 artist_name, track_name = segments[0], segments[-1]
@@ -1527,6 +1519,8 @@ def _resolve_input_tracks(
                     custom_title or f"Last.fm Track Cohort: {artist_name} — {track_name}",
                     "Last.fm Track Link",
                     [(artist_name, track_name)] + related,
+                    False,
+                    [],
                 )
             elif len(segments) == 1:
                 artist_name = segments[0]
@@ -1534,14 +1528,39 @@ def _resolve_input_tracks(
                 anorm = _norm(artist_name)
                 artist_tracks = [(r["artist"], r["title"]) for r in catalog if r["_anorm"] == anorm][:12]
                 if not artist_tracks:
-                    artist_tracks = [(artist_name, "Top Track 1"), (artist_name, "Top Track 2")]
+                    return (
+                        custom_title or f"Last.fm Artist Cohort: {artist_name}",
+                        "Last.fm Artist Link (Degraded)",
+                        [],
+                        True,
+                        [
+                            f"No tracks for '{artist_name}' were found in the local catalog. "
+                            "Paste 'Artist - Track' lines for an exact cross-check."
+                        ],
+                    )
                 return (
                     custom_title or f"Last.fm Artist Cohort: {artist_name}",
                     "Last.fm Artist Link",
                     artist_tracks,
+                    False,
+                    [],
                 )
         except Exception:
             pass
+
+    # Reject arbitrary non-allowlisted HTTP(S) URLs honestly rather than misparsing them as track titles
+    parsed_any = urllib.parse.urlparse(raw)
+    if parsed_any.scheme in ("http", "https") and parsed_any.netloc and "\n" not in raw:
+        return (
+            custom_title or "Unsupported URL Host",
+            "Unsupported URL (Degraded)",
+            [],
+            True,
+            [
+                f"Host '{parsed_any.hostname or ''}' is not an allowlisted Spotify or Last.fm domain. "
+                "Paste a valid Spotify/Last.fm URL or 'Artist - Track' lines."
+            ],
+        )
 
     # 4. Multi-line Tracklist or Single Song / Artist Search Query
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
@@ -1571,9 +1590,11 @@ def _resolve_input_tracks(
 
     if not parsed_tracks:
         return (
-            custom_title or "Chanson Française & Poetic Acoustic Cohort",
-            "Curated Cohort Preset",
-            list(_COHORT_PRESETS["preset:chanson"]["tracks"]),
+            custom_title or "Empty Tracklist",
+            "Degraded Input",
+            [],
+            True,
+            ["No parseable track entries were found in the input."],
         )
 
     title_out = custom_title or (
@@ -1582,7 +1603,7 @@ def _resolve_input_tracks(
         else f"Song Cohort Analysis: {parsed_tracks[0][0]} — {parsed_tracks[0][1]}"
     )
     source_type = "Custom Tracklist" if len(lines) > 1 else "Single Song / Artist Search"
-    return title_out, source_type, parsed_tracks[:30]
+    return title_out, source_type, parsed_tracks[:30], False, []
 
 
 def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortResponse:
@@ -1590,7 +1611,9 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
     t0 = time.perf_counter()
     _ensure_catalog_and_indexes()
 
-    playlist_title, source_type, raw_tracks = _resolve_input_tracks(req.input_text, req.playlist_title)
+    playlist_title, source_type, raw_tracks, degraded, warnings = _resolve_input_tracks(
+        req.input_text, req.playlist_title
+    )
 
     track_matches: list[PlaylistTrackMatch] = []
     exact_count = 0
@@ -1614,10 +1637,9 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
             exact_count += 1
             scrobble_cnt = int(exact_entry.get("_play_count") or exact_entry.get("scrobble_count") or 1)
             total_historical_plays += scrobble_cnt
-            wtheme = str(exact_entry.get("weather_theme") or "warm_front_haze")
+            wtheme = _canonicalize_theme_id(exact_entry.get("weather_theme"), default="golden_hour")
             bpm = int(exact_entry.get("bpm_estimate") or 102)
             energy = float(exact_entry.get("energy_estimate") or 0.54)
-            # Determine first/last year from artist yearly index or metadata
             ayears = sorted([int(y) for y in (_ARTIST_YEARLY_INDEX.get(anorm) or {}) if y.isdigit()])
             first_yr = ayears[0] if ayears else 2013
             last_yr = ayears[-1] if ayears else 2026
@@ -1630,9 +1652,9 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
             status = "ARTIST_FAMILIAR_NEW_TRACK"
             familiar_count += 1
             scrobble_cnt = 0
-            # Estimate sonic DNA from artist's other tracks in catalog
             artist_rows = [r for r in _CATALOG_DICTS_CACHE if r["_anorm"] == anorm]
-            wtheme = str(artist_rows[0].get("weather_theme", "petrichor")) if artist_rows else "petrichor"
+            raw_theme = artist_rows[0].get("weather_theme") if artist_rows else None
+            wtheme = _canonicalize_theme_id(raw_theme, default="petrichor")
             bpm = int(artist_rows[0].get("bpm_estimate", 105)) if artist_rows else 105
             energy = float(artist_rows[0].get("energy_estimate", 0.56)) if artist_rows else 0.56
             ayears = sorted([int(y) for y in (_ARTIST_YEARLY_INDEX.get(anorm) or {}) if y.isdigit()])
@@ -1647,7 +1669,7 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
             status = "NEW_DISCOVERY"
             discovery_count += 1
             scrobble_cnt = 0
-            wtheme = "clearing_isobar"
+            wtheme = "blue_hour"
             bpm = 110
             energy = 0.60
             first_yr = None
@@ -1679,10 +1701,12 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
 
     total_tracks = max(len(track_matches), 1)
     total_artist_cohort_plays = sum(_ARTIST_PLAYS_INDEX.get(a, 0) for a in featured_artists_norm)
-    cohort_overlap_pct = round(((exact_count + familiar_count * 0.5) / total_tracks) * 100.0, 1)
+    cohort_overlap_pct = (
+        round(((exact_count + familiar_count * 0.5) / total_tracks) * 100.0, 1) if track_matches else 0.0
+    )
 
     # Query BigQuery OLAP (with Two-Tier Cache) for exact yearly & hourly cohort distribution
-    cache_status = "MEMORY_HIT"
+    cache_status = "DEGRADED_NO_TRACKS" if not track_matches else "MEMORY_HIT"
     bytes_billed = 0
     cost_usd = 0.0
     yearly_cohort_graph: dict[str, int] = {str(y): 0 for y in range(2012, 2027)}
@@ -1742,7 +1766,7 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
         f"{peak_yr_tuple[0]} ({peak_yr_tuple[1]} plays)" if peak_yr_tuple[1] > 0 else "Discovery Horizon"
     )
 
-    dominant_theme = max(theme_counts.items(), key=lambda kv: kv[1], default=("warm_front_haze", 1))[0]
+    dominant_theme = max(theme_counts.items(), key=lambda kv: kv[1], default=("petrichor", 1))[0]
 
     # Build Cohort Overlap Pie Slices
     cohort_pie_slices = [
@@ -1750,21 +1774,21 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
             category="exact_cohort_match",
             label="Exact Track in Your 15-Yr History",
             count=exact_count,
-            percentage=round((exact_count / total_tracks) * 100.0, 1),
+            percentage=round((exact_count / total_tracks) * 100.0, 1) if track_matches else 0.0,
             color_hex="#10B981",  # Emerald green
         ),
         CohortPieSlice(
             category="familiar_artist_discovery",
             label="Familiar Artist • Unheard Track",
             count=familiar_count,
-            percentage=round((familiar_count / total_tracks) * 100.0, 1),
+            percentage=round((familiar_count / total_tracks) * 100.0, 1) if track_matches else 0.0,
             color_hex="#F59E0B",  # Amber gold
         ),
         CohortPieSlice(
             category="new_artist_discovery",
             label="Brand New Artist Discovery",
             count=discovery_count,
-            percentage=round((discovery_count / total_tracks) * 100.0, 1),
+            percentage=round((discovery_count / total_tracks) * 100.0, 1) if track_matches else 0.0,
             color_hex="#0EA5E9",  # Electric cyan
         ),
     ]
@@ -1795,13 +1819,15 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
         total_artist_cohort_plays=total_artist_cohort_plays,
         peak_nostalgia_year=peak_nostalgia_year,
         dominant_weather_theme=dominant_theme,
-        avg_bpm=round(bpm_sum / total_tracks, 1),
-        avg_energy=round(energy_sum / total_tracks, 2),
+        avg_bpm=round(bpm_sum / total_tracks, 1) if track_matches else 0.0,
+        avg_energy=round(energy_sum / total_tracks, 2) if track_matches else 0.0,
         cohort_pie_slices=cohort_pie_slices,
         weather_pie_slices=weather_pie_slices,
         yearly_cohort_graph=yearly_cohort_graph,
         hourly_cohort_graph=hourly_cohort_graph,
         track_matches=track_matches,
+        degraded=degraded,
+        warnings=warnings,
         query_engine=f"BigQuery OLAP Cohort Engine ({cache_status})",
         cache_status=cache_status,
         bytes_billed=bytes_billed,
@@ -1892,33 +1918,25 @@ def _to_fs_val(val: Any) -> dict[str, Any]:
 
 
 def _sonic_dna_for_track(artist: str, track: str) -> dict[str, Any]:
-    """Deterministic BaroGroove Sonic DNA for newly synced Last.fm tracks."""
+    """Deterministic BaroGroove Sonic DNA for newly synced Last.fm tracks (canonical 8 themes)."""
     anorm = _norm(artist)
     tnorm = _norm(track)
     h_int = int(hashlib.sha1(f"{anorm}::{tnorm}".encode()).hexdigest()[:8], 16)
     a_low = artist.lower()
     if any(k in a_low for k in ("brassens", "gainsbourg", "brel", "nougaro", "barbara", "renaud", "stromae")):
-        theme = ["warm_front_haze", "petrichor", "high_pressure_glass"][h_int % 3]
+        theme = ["golden_hour", "petrichor", "first_frost"][h_int % 3]
         bpm = 84 + (h_int % 26)
         energy = round(0.38 + ((h_int % 22) / 100.0), 2)
         tags = ["chanson-francaise", "poetic-acoustic", "analog-warmth", "storytelling"]
     elif any(
         k in a_low for k in ("chinese man", "massive attack", "portishead", "air", "bonobo", "wax tailor")
     ):
-        theme = ["steady_drizzle", "low_pressure_front", "petrichor"][h_int % 3]
+        theme = ["nordic_fog", "storm_front", "petrichor"][h_int % 3]
         bpm = 90 + (h_int % 38)
         energy = round(0.55 + ((h_int % 28) / 100.0), 2)
         tags = ["trip-hop", "downtempo-groove", "vinyl-crackle", "nocturnal"]
     else:
-        themes = [
-            "petrichor",
-            "low_pressure_front",
-            "steady_drizzle",
-            "high_pressure_glass",
-            "warm_front_haze",
-            "clearing_isobar",
-            "golden_hour_ridge",
-        ]
+        themes = list(THEME_IDS)
         theme = themes[h_int % len(themes)]
         bpm = 82 + (h_int % 48)
         energy = round(0.40 + ((h_int % 40) / 100.0), 2)

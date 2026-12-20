@@ -30,6 +30,7 @@ from backend.app.contracts import (
     ForgeResult,
     resolve_theme_id,
 )
+from backend.app.gcp_auth import get_gcp_adc_token
 from backend.app.gemini_client import (
     ADVISOR_RESPONSE_SCHEMA,
     GEMINI_FAST_MODEL_DEFAULT,
@@ -46,7 +47,7 @@ from backend.app.sky.geocaches import (
     get_geocache,
     pick_random_geocache,
 )
-from backend.app.sonic.corridors import get_corridor
+from backend.app.sonic.corridors import CORRIDORS, get_corridor, list_corridors
 from backend.app.sonic.themes import THEMES
 
 logger = logging.getLogger(__name__)
@@ -202,38 +203,28 @@ class AdvisorSuggestionItem(BaseModel):
 #: stops is this module **originating** one.
 _VALID_THEMES: dict[str, str] = {theme.id: f"{theme.name} ({theme.tagline})" for theme in THEMES.values()}
 
+#: Canonical genre corridors derived directly from ``sonic.corridors.CORRIDORS``
+#: so the advisor never advertises or emits an invalid genre ID (such as the
+#: non-existent ``post-rock`` corridor).
 _VALID_GENRES: dict[str, str] = {
-    "any": "All Corridors (balanced atmospheric curation)",
-    "trip-hop": "Trip-Hop & Bristol Sound",
-    "dub-techno": "Dub Techno & Deep Chords",
-    "ambient": "Ambient & Drone Landscapes",
-    "post-rock": "Post-Rock & Cinematic Crescendos",
-    "shoegaze": "Shoegaze & Dream Pop",
-    "jazz": "Spiritual Jazz & Late-Night Horns",
-    "krautrock": "Krautrock & Motorik Pulse",
-    "idm": "IDM & Glitch Electronica",
+    corridor.id: (
+        "All Corridors (balanced atmospheric curation)"
+        if corridor.id == "any"
+        else f"{corridor.name} ({corridor.description.split('.')[0]})"
+    )
+    for corridor in list_corridors()
 }
 
 
 def _get_vertex_token() -> tuple[str | None, str]:
-    """Retrieve a Google Cloud bearer token and project ID via Application Default Credentials."""
+    """Retrieve a Google Cloud bearer token and project ID via shared cached ADC."""
     project_id = (
         os.environ.get("BG_GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "barogroove-project"
     )
     if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("BG_WEATHER_OFFLINE") == "1":
         return None, project_id
-    try:
-        import google.auth
-        import google.auth.transport.requests
-
-        creds, detected_project = google.auth.default(
-            scopes=["https://www.googleapis.com/auth/cloud-platform"]
-        )
-        creds.refresh(google.auth.transport.requests.Request())
-        return creds.token, detected_project or project_id
-    except Exception as exc:
-        logger.debug("Vertex AI ADC token unavailable (%s); using semantic fallback", exc)
-        return None, project_id
+    token, detected_project = get_gcp_adc_token()
+    return token, detected_project or project_id
 
 
 def _build_system_instruction(
@@ -394,25 +385,43 @@ def _semantic_fallback_plan(
     elif any(w in p_lower for w in ["twilight", "blue hour", "dusk", "sunset", "drift"]):
         chosen_theme = "blue_hour"
 
-    # 3. Match Genre
+    # 3. Match Genre (canonical IDs from CORRIDORS only)
     chosen_genre = current_genre_id or "any"
     if any(w in p_lower for w in ["trip-hop", "trip hop", "bristol", "massive attack", "portishead"]):
         chosen_genre = "trip-hop"
     elif any(w in p_lower for w in ["dub techno", "dub", "basic channel", "chord"]):
         chosen_genre = "dub-techno"
-    elif any(w in p_lower for w in ["ambient", "drone", "eno", "sleep", "calm"]):
+    elif any(w in p_lower for w in ["ambient", "eno", "sleep", "calm"]):
         chosen_genre = "ambient"
-    elif any(w in p_lower for w in ["post-rock", "post rock", "mogwai", "crescendo"]):
-        chosen_genre = "post-rock"
-    elif any(w in p_lower for w in ["shoegaze", "dream pop", "mbv", "slowdive"]):
+    elif any(w in p_lower for w in ["drone", "minimalism"]):
+        chosen_genre = "drone"
+    elif any(w in p_lower for w in ["post-punk", "post punk", "coldwave", "new wave"]):
+        chosen_genre = "post-punk"
+    elif any(w in p_lower for w in ["shoegaze", "dream pop", "mbv", "slowdive", "crescendo", "mogwai"]):
         chosen_genre = "shoegaze"
     elif any(w in p_lower for w in ["jazz", "noir", "saxophone", "miles"]):
-        chosen_genre = "jazz"
+        chosen_genre = "spiritual-jazz"
     elif any(w in p_lower for w in ["krautrock", "motorik", "neu", "synth"]):
         chosen_genre = "krautrock"
-    elif any(w in p_lower for w in ["idm", "glitch", "aphex", "boards of canada", "autechre"]):
-        chosen_genre = "idm"
+    elif any(w in p_lower for w in ["idm", "glitch", "aphex", "boards of canada", "autechre", "electronica"]):
+        chosen_genre = "electronica"
+    elif any(w in p_lower for w in ["folk", "acoustic", "singer-songwriter"]):
+        chosen_genre = "folk"
+    elif any(w in p_lower for w in ["soul", "funk", "motown"]):
+        chosen_genre = "soul"
+    elif any(w in p_lower for w in ["slowcore", "sadcore"]):
+        chosen_genre = "slowcore"
+    elif any(w in p_lower for w in ["desert blues", "tuareg"]):
+        chosen_genre = "desert-blues"
+    elif any(w in p_lower for w in ["classical", "piano", "neoclassical"]):
+        chosen_genre = "modern-composition"
+    elif any(w in p_lower for w in ["hip-hop", "hip hop", "boom bap"]):
+        chosen_genre = "hip-hop"
+    elif any(w in p_lower for w in ["indie rock", "indie"]):
+        chosen_genre = "indie-rock"
     chosen_genre = get_corridor(chosen_genre).id
+    if chosen_genre not in CORRIDORS:
+        chosen_genre = "any"
 
     # 4. Match Scrobbles from Almanac
     matched_scrobble_ids: list[str] = []
@@ -528,14 +537,14 @@ def get_advisor_suggestions(user_id: str = "demo") -> list[AdvisorSuggestionItem
         AdvisorSuggestionItem(
             id="reykjavik_storm_ambient",
             title=f"Reykjavík • {reykjavik.local_time_label() if reykjavik else 'UTC+0'}",
-            prompt="Teleport to Reykjavík Wall Poetry and forge a brooding Low Pressure Storm Front ambient & post-rock set from my Almanac.",
+            prompt="Teleport to Reykjavík Wall Poetry and forge a brooding Storm Front ambient & shoegaze set from my Almanac.",
             geocache_id="reykjavik_wall_poetry",
             badge="🎙️ Sub-Arctic Storm Front",
         ),
         AdvisorSuggestionItem(
             id="berlin_dub_techno",
             title=f"Berlin • {berlin.local_time_label() if berlin else 'UTC+1'}",
-            prompt="Teleport to East Side Gallery in Berlin and forge a hypnotic Midnight Thermal Dub Techno daylist.",
+            prompt="Teleport to East Side Gallery in Berlin and forge a hypnotic Heatwave Cruise Dub Techno daylist.",
             geocache_id="east_side_gallery_berlin",
             badge="🎙️ Spree River Dub Techno",
         ),

@@ -40,12 +40,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
 
+from backend.app.almanac import seed_corpus
 from backend.app.almanac.scrobbles import ScrobbleEntry, search_scrobbles
+from backend.app.gcp_auth import get_gcp_adc_token
 from backend.app.gemini_client import (
     DATAVIZ_QNA_RESPONSE_SCHEMA,
     GEMINI_DEEP_MODEL_DEFAULT,
@@ -90,14 +94,14 @@ class SummaryStats(BaseModel):
         default=None,
         description="Top sonic corridor / genre tag, or null when unknown.",
     )
-    # Was a hardcoded coefficient, emitted on every response and rendered as
-    # "84% CORR" in the KPI ribbon. Nothing measured it.
+    # Computed from real weather-backfilled scrobbles via Pearson |r| when
+    # pressure_msl readings exist; stays null when no pressure is recorded.
     pressure_sensitivity_index: float | None = Field(
         default=None,
         description=(
-            "Correlation between barometric shift and tempo selection. Always "
-            "null: no pressure reading is recorded against a scrobble anywhere "
-            "in this system, so there is nothing to correlate."
+            "Pearson correlation magnitude |r| (0.0 to 1.0) between barometric "
+            "pressure (hPa) and track tempo (BPM) across weather-enriched plays, "
+            "or null when fewer than 3 pressure-tagged scrobbles exist."
         ),
     )
 
@@ -334,24 +338,14 @@ _DEFAULT_CURATED_SCROBBLES: list[MatchingScrobbleItem] = [
 
 
 def _get_vertex_token() -> tuple[str | None, str]:
-    """Retrieve a Google Cloud bearer token and project ID via Application Default Credentials."""
+    """Retrieve a Google Cloud bearer token and project ID via shared cached ADC."""
     project_id = (
         os.environ.get("BG_GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "barogroove-project"
     )
     if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("BG_WEATHER_OFFLINE") == "1":
         return None, project_id
-    try:
-        import google.auth
-        import google.auth.transport.requests
-
-        creds, detected_project = google.auth.default(
-            scopes=["https://www.googleapis.com/auth/cloud-platform"]
-        )
-        creds.refresh(google.auth.transport.requests.Request())
-        return creds.token, detected_project or project_id
-    except Exception as exc:
-        logger.debug("Vertex AI ADC token unavailable (%s); using deterministic DataViz fallback", exc)
-        return None, project_id
+    token, detected_project = get_gcp_adc_token()
+    return token, detected_project or project_id
 
 
 def _catalog_theme_stats() -> dict[str, dict[str, Any]]:
@@ -402,28 +396,114 @@ def _catalog_theme_stats() -> dict[str, dict[str, Any]]:
     return out
 
 
-def _build_pressure_vs_bpm_points(scrobbles: list[ScrobbleEntry]) -> list[PressureVsBpmPoint]:
-    """Always empty. Nothing in this system records a pressure reading per play.
+def _load_runtime_weather_backfill(limit: int = 60) -> list[PressureVsBpmPoint]:
+    """Read real pressure-vs-BPM points from runtime-cached weather backfill JSONL if present."""
+    path: Path = seed_corpus.RUNTIME_CACHE_DIR / "scrobbles_weather.jsonl"
+    if not path.is_file():
+        return []
+    points: list[PressureVsBpmPoint] = []
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                raw_p = row.get("pressure_msl")
+                if raw_p is None:
+                    raw_p = row.get("pressure_hpa")
+                if raw_p is None or isinstance(raw_p, bool):
+                    continue
+                try:
+                    p_hpa = float(raw_p)
+                    bpm = int(row.get("bpm_estimate") or 0)
+                    energy = float(row.get("energy_estimate") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if not (850.0 <= p_hpa <= 1085.0) or bpm <= 0:
+                    continue
+                points.append(
+                    PressureVsBpmPoint(
+                        pressure_hpa=round(p_hpa, 1),
+                        bpm=bpm,
+                        energy=round(max(0.0, min(1.0, energy)), 2),
+                        track_title=str(row.get("title") or row.get("track") or "Unknown Track"),
+                        artist=str(row.get("artist") or "Unknown Artist"),
+                        theme_id=str(row.get("weather_theme") or "petrichor"),
+                    )
+                )
+                if len(points) >= limit:
+                    break
+    except Exception:  # noqa: BLE001 - corrupt runtime cache degrades to empty, never 500
+        logger.debug("Runtime weather backfill unreadable; pressure_vs_bpm omitted", exc_info=True)
+        return []
+    points.sort(key=lambda pt: pt.pressure_hpa)
+    return points
 
-    This used to return 18 points from a ``baseline_templates`` table of
-    invented ``(pressure, bpm, energy, title, artist, theme)`` tuples. Real
-    scrobbles overwrote the title and artist of the first ``len(scrobbles)``
-    rows and nothing else -- the pressure, the BPM and the energy stayed
-    invented even for those -- and every remaining row shipped whole. So the
-    templates were not a shape for real data to fill. They were the data, and
-    the scrobbles were a veneer on top of it.
 
-    To fill this chart honestly the corpus would have to carry the barometric
-    pressure observed at each play. It does not: neither ``track_catalog.jsonl``
-    nor ``summary_cache.json`` has a pressure field, and no join anywhere
-    reconstructs one. An axis labelled hPa therefore cannot be populated, and
-    the renderer says so instead of drawing a plausible curve.
+def _build_pressure_vs_bpm_points(
+    scrobbles: list[ScrobbleEntry],
+    *,
+    limit: int = 60,
+) -> list[PressureVsBpmPoint]:
+    """Build real barometric pressure vs BPM points when weather columns exist.
 
-    The signature keeps ``scrobbles`` so the call site reads the same and so
-    this docstring sits where the padding used to.
+    Returns ``[]`` whenever no scrobble carries a recorded ``pressure_msl``
+    reading and no runtime weather backfill file exists — never fabricates or
+    pads placeholder pressure readings.
     """
-    del scrobbles
-    return []
+    points: list[PressureVsBpmPoint] = []
+    for s in scrobbles:
+        p_hpa = getattr(s, "pressure_msl", None)
+        if p_hpa is None or isinstance(p_hpa, bool):
+            continue
+        try:
+            p_val = float(p_hpa)
+            bpm = int(s.bpm_estimate)
+            energy = float(s.energy_estimate)
+        except (TypeError, ValueError):
+            continue
+        if not (850.0 <= p_val <= 1085.0) or bpm <= 0:
+            continue
+        points.append(
+            PressureVsBpmPoint(
+                pressure_hpa=round(p_val, 1),
+                bpm=bpm,
+                energy=round(max(0.0, min(1.0, energy)), 2),
+                track_title=s.title,
+                artist=s.artist,
+                theme_id=s.weather_theme,
+            )
+        )
+        if len(points) >= limit:
+            break
+
+    if points:
+        points.sort(key=lambda pt: pt.pressure_hpa)
+        return points
+
+    return _load_runtime_weather_backfill(limit=limit)
+
+
+def _compute_pressure_sensitivity_index(points: list[PressureVsBpmPoint]) -> float | None:
+    """Compute real Pearson correlation magnitude ``|r|`` in ``[0.0, 1.0]`` between pressure and BPM.
+
+    Returns ``None`` when fewer than 3 pressure-tagged points exist or variance is zero.
+    """
+    if len(points) < 3:
+        return None
+    xs = [float(p.pressure_hpa) for p in points]
+    ys = [float(p.bpm) for p in points]
+    n = len(xs)
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    cov = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True))
+    var_x = sum((x - mean_x) ** 2 for x in xs)
+    var_y = sum((y - mean_y) ** 2 for y in ys)
+    denom = math.sqrt(var_x * var_y)
+    if denom <= 0.0:
+        return None
+    r = max(-1.0, min(1.0, cov / denom))
+    return round(abs(r), 3)
 
 
 def _build_weather_affinity(analytics: Any) -> list[WeatherAffinityItem]:
@@ -738,19 +818,38 @@ def _deterministic_qna_fallback(
 
     if any(k in q_lower for k in ["1005", "pressure", "hpa", "baromet", "drop", "storm", "falling"]):
         section = "pressure_vs_bpm"
-        badge = "No pressure readings"
-        answer = (
-            "I cannot answer that from your almanac. No barometric pressure is "
-            "recorded against any play in this corpus, so there is nothing to "
-            "set your tempo against — a pressure-versus-BPM figure would be a "
-            "guess, not a reading. Weather themes are recorded per track, so a "
-            "question about your themes I can answer."
-        )
-        spoken = (
-            "There is no barometric pressure recorded against your plays, so I "
-            "have nothing to correlate tempo with. Ask me about your weather "
-            "themes instead."
-        )
+        if dashboard.pressure_vs_bpm:
+            pts = dashboard.pressure_vs_bpm
+            low_p = min(pts, key=lambda p: p.pressure_hpa)
+            high_p = max(pts, key=lambda p: p.pressure_hpa)
+            mean_bpm = round(sum(p.bpm for p in pts) / len(pts), 1)
+            psi = stats.pressure_sensitivity_index
+            psi_str = f"{int(round(psi * 100))}% correlation" if psi is not None else "insufficient variance"
+            badge = f"{len(pts)} readings • {mean_bpm} BPM"
+            answer = (
+                f"Across {len(pts)} weather-backfilled plays spanning {low_p.pressure_hpa} hPa to "
+                f"{high_p.pressure_hpa} hPa, your average tempo is {mean_bpm} BPM "
+                f"(Pressure Sensitivity Index: {psi_str}). "
+                f"Lowest-pressure play: {low_p.artist} — {low_p.track_title} at {low_p.bpm} BPM."
+            )
+            spoken = (
+                f"Across {len(pts)} pressure-tagged plays from {low_p.pressure_hpa} to "
+                f"{high_p.pressure_hpa} hectopascals, your mean tempo is {mean_bpm} BPM."
+            )
+        else:
+            badge = "No pressure readings"
+            answer = (
+                "I cannot answer that from your almanac. No barometric pressure is "
+                "recorded against any play in this corpus, so there is nothing to "
+                "set your tempo against — a pressure-versus-BPM figure would be a "
+                "guess, not a reading. Weather themes are recorded per track, so a "
+                "question about your themes I can answer."
+            )
+            spoken = (
+                "There is no barometric pressure recorded against your plays, so I "
+                "have nothing to correlate tempo with. Ask me about your weather "
+                "themes instead."
+            )
         followups = [
             "Which weather theme do I listen to most?",
             "What hour of the day do I listen most?",
@@ -905,6 +1004,8 @@ class DataVizEngine:
 
         total = int(getattr(analytics, "total_scrobbles", 0) or 0)
         bpm = float(getattr(analytics, "avg_bpm", 0.0) or 0.0)
+        pressure_points = _build_pressure_vs_bpm_points(scrobbles)
+        pressure_sensitivity = _compute_pressure_sensitivity_index(pressure_points)
 
         summary = SummaryStats(
             total_scrobbles_analyzed=total if total > 0 else None,
@@ -912,14 +1013,13 @@ class DataVizEngine:
             # The leading row of the real breakdown, not a favourite.
             dominant_weather_theme=affinity[0].theme_id if affinity else None,
             dominant_genre=top_genre,
-            # No pressure reading is recorded against a play, so there is
-            # nothing to correlate. See the field description.
-            pressure_sensitivity_index=None,
+            # Computed from real pressure_msl readings when backfilled, else null.
+            pressure_sensitivity_index=pressure_sensitivity,
         )
 
         return DataVizDashboardResponse(
             summary_stats=summary,
-            pressure_vs_bpm=_build_pressure_vs_bpm_points(scrobbles),
+            pressure_vs_bpm=pressure_points,
             weather_affinity_breakdown=affinity,
             hourly_solar_heatmap=_build_hourly_solar_heatmap(),
             decade_sonic_dna=_build_decade_sonic_dna(),
