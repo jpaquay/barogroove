@@ -78,6 +78,72 @@ BgDestination destinationFromUri([Uri? uri]) {
   return resolveScreenDestination(target.queryParameters['screen']);
 }
 
+/// Resolves a deep-link `?scenario=<name>` query parameter to a canonical
+/// backend scenario ID, sanitising unknown, empty, or malformed values to
+/// `null`.
+String? resolveScenarioFromQuery(String? rawScenario) {
+  final String normalized = (rawScenario ?? '').trim().toLowerCase();
+  return switch (normalized) {
+    'falling' || 'front_collapse' || 'front-collapse' => 'front_collapse',
+    'rising' || 'ridge_building' || 'ridge-building' => 'ridge_building',
+    'steady' || 'flat_grey' || 'flat-grey' => 'flat_grey',
+    'heatwave_evening' || 'heatwave-evening' => 'heatwave_evening',
+    'first_frost' || 'first-frost' => 'first_frost',
+    _ => null,
+  };
+}
+
+/// Reads and sanitises `scenario` from [uri] (defaulting to [Uri.base]) so
+/// deep links such as `/?screen=forge&scenario=falling` pre-select the
+/// matching barometric scenario on boot.
+String? scenarioFromUri([Uri? uri]) {
+  final Uri target = uri ?? Uri.base;
+  return resolveScenarioFromQuery(target.queryParameters['scenario']);
+}
+
+/// Stable widget keys for playback clarity & accessibility elements in
+/// [AppShell].
+class ShellPlaybackKeys {
+  const ShellPlaybackKeys._();
+
+  static const Key miniPlayerBar = Key('shell.miniPlayer.bar');
+  static const Key availabilityBadge = Key('shell.miniPlayer.availability');
+  static const Key shortcutHint = Key('shell.miniPlayer.shortcutHint');
+  static const Key openDeckButton = Key('shell.miniPlayer.openDeck');
+}
+
+/// Honest playback availability derived strictly from the forged [Playlist].
+enum PlaybackAvailability {
+  spotifyReady('Spotify ready', 'Full Spotify track or playlist link available'),
+  previewOnly('Preview only', 'No Spotify URI — 30s audio preview only'),
+  unavailable('No playable tracks', 'This forged set contains no playable tracks');
+
+  const PlaybackAvailability(this.label, this.description);
+
+  final String label;
+  final String description;
+}
+
+/// Derives [PlaybackAvailability] from [playlist] without fabricating links.
+PlaybackAvailability resolvePlaybackAvailability(Playlist playlist) {
+  if (playlist.tracks.isEmpty) {
+    return PlaybackAvailability.unavailable;
+  }
+  final String? extUrl = playlist.sink.externalUrl;
+  final bool hasSpotifyPlaylist =
+      extUrl != null && extUrl.contains('open.spotify.com/');
+  final bool hasSpotifyTrack = playlist.tracks.any((ScoredTrack st) {
+    final String? uri = st.track.spotifyUri;
+    return uri != null &&
+        (uri.startsWith('spotify:track:') ||
+            uri.contains('open.spotify.com/track/'));
+  });
+  if (hasSpotifyPlaylist || hasSpotifyTrack) {
+    return PlaybackAvailability.spotifyReady;
+  }
+  return PlaybackAvailability.previewOnly;
+}
+
 class AppShell extends ConsumerStatefulWidget {
   const AppShell({
     super.key,
@@ -105,14 +171,23 @@ class AppShell extends ConsumerStatefulWidget {
 
 class AppShellState extends ConsumerState<AppShell> {
   late BgDestination _current;
+  String? _initialScenario;
 
   BgDestination get currentDestination => _current;
+  String? get initialScenario => _initialScenario;
 
   @override
   void initState() {
     super.initState();
     _current =
         widget.initialDestination ?? destinationFromUri(widget.initialUri);
+    _initialScenario = scenarioFromUri(widget.initialUri);
+    if (_initialScenario != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ref.read(forgeSelectionProvider.notifier).setScenario(_initialScenario);
+      });
+    }
   }
 
   /// Lets a screen push the user to another destination — the forge screen
@@ -318,7 +393,7 @@ class AppShellState extends ConsumerState<AppShell> {
 
 /// The only thing besides the assistant bubble allowed to float above the tab
 /// bar. Flat fill, one hairline rule, no elevation and no accent-alpha glow.
-class _FloatingMiniPlayerBar extends StatelessWidget {
+class _FloatingMiniPlayerBar extends ConsumerWidget {
   const _FloatingMiniPlayerBar({
     required this.forge,
     required this.onOpenSet,
@@ -327,71 +402,191 @@ class _FloatingMiniPlayerBar extends StatelessWidget {
   final ForgeResult forge;
   final VoidCallback onOpenSet;
 
-  @override
-  Widget build(BuildContext context) {
-    final BgColors bg = Theme.of(context).bg;
-    final int trackCount = forge.playlist.tracks.length;
-    final bool narrow =
-        MediaQuery.sizeOf(context).width < BgBreak.narrowPhone;
+  void _scrubTrack(WidgetRef ref, int delta) {
+    final List<ScoredTrack> tracks = forge.playlist.tracks;
+    if (tracks.isEmpty) return;
+    final ActivePlayerTrack? current = ref.read(activePlayerTrackProvider);
+    final int currentIndex = current?.index ?? 0;
+    final int nextIndex = (currentIndex + delta).clamp(0, tracks.length - 1);
+    final ScoredTrack next = tracks[nextIndex];
+    ref.read(activePlayerTrackProvider.notifier).state = ActivePlayerTrack(
+      title: next.track.title,
+      artist: next.track.artist,
+      album: next.track.album,
+      spotifyUri: next.track.spotifyUri,
+      lastfmUrl: next.track.lastfmUrl,
+      playlistExternalUrl: forge.playlist.sink.externalUrl,
+      index: nextIndex,
+      total: tracks.length,
+    );
+  }
 
-    return Material(
-      color: bg.surfaceRaised,
-      child: InkWell(
-        onTap: onOpenSet,
-        child: Container(
-          height: BgSpace.miniPlayerHeight,
-          padding: const EdgeInsets.symmetric(horizontal: BgSpace.lg),
-          decoration: BoxDecoration(
-            border: Border(top: BorderSide(color: bg.hairline)),
-          ),
-          child: Row(
-            children: <Widget>[
-              Container(
-                width: 36,
-                height: 36,
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final BgColors bg = Theme.of(context).bg;
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final int trackCount = forge.playlist.tracks.length;
+    final double width = MediaQuery.sizeOf(context).width;
+    final bool narrow = width < BgBreak.compact;
+    final PlaybackAvailability availability =
+        resolvePlaybackAvailability(forge.playlist);
+
+    final Color badgeTone = switch (availability) {
+      PlaybackAvailability.spotifyReady => colors.primary,
+      PlaybackAvailability.previewOnly => bg.statusWarn,
+      PlaybackAvailability.unavailable => bg.inkTertiary,
+    };
+    final IconData badgeIcon = switch (availability) {
+      PlaybackAvailability.spotifyReady => Icons.verified_outlined,
+      PlaybackAvailability.previewOnly => Icons.info_outline,
+      PlaybackAvailability.unavailable => Icons.block_outlined,
+    };
+
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.space): onOpenSet,
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
+            _scrubTrack(ref, -1),
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+            _scrubTrack(ref, 1),
+      },
+      child: Focus(
+        child: Semantics(
+          container: true,
+          label: 'Mini player for ${forge.playlist.title}, '
+              '${availability.label}.',
+          hint: 'Press Space to open deck or Left and Right arrows to scrub.',
+          child: Material(
+            key: ShellPlaybackKeys.miniPlayerBar,
+            color: bg.surfaceRaised,
+            child: InkWell(
+              onTap: onOpenSet,
+              child: Container(
+                constraints: const BoxConstraints(
+                  minHeight: BgSpace.miniPlayerHeight,
+                ),
+                padding: EdgeInsets.symmetric(
+                  horizontal: narrow ? BgSpace.md : BgSpace.lg,
+                  vertical: BgSpace.xs,
+                ),
                 decoration: BoxDecoration(
-                  color: bg.surfaceSunken,
-                  borderRadius: BgSpace.brSm,
-                  border: Border.all(color: bg.hairline),
+                  border: Border(top: BorderSide(color: bg.hairline)),
                 ),
-                child: Icon(
-                  Icons.graphic_eq_rounded,
-                  color: bg.inkSecondary,
-                  size: BgIcon.inline,
-                ),
-              ),
-              const SizedBox(width: BgSpace.md),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
+                child: Row(
                   children: <Widget>[
-                    Text(
-                      forge.playlist.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: BgText.action(context),
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: bg.surfaceSunken,
+                        borderRadius: BgSpace.brSm,
+                        border: Border.all(color: bg.hairline),
+                      ),
+                      child: Icon(
+                        Icons.graphic_eq_rounded,
+                        color: bg.inkSecondary,
+                        size: BgIcon.inline,
+                      ),
                     ),
-                    Text(
-                      narrow
-                          ? '$trackCount tracks'
-                          : '$trackCount-Track Daylist · Active in Player Deck',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: BgText.meta(context),
+                    const SizedBox(width: BgSpace.sm),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            forge.playlist.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: BgText.action(context),
+                          ),
+                          const SizedBox(height: BgSpace.xxs),
+                          Wrap(
+                            spacing: BgSpace.xs,
+                            runSpacing: BgSpace.xxs,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: <Widget>[
+                              Text(
+                                narrow
+                                    ? '$trackCount tracks'
+                                    : '$trackCount-Track Daylist',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: BgText.meta(context),
+                              ),
+                              Tooltip(
+                                message: availability.description,
+                                child: Semantics(
+                                  label:
+                                      'Playback status: ${availability.label}. ${availability.description}',
+                                  child: Container(
+                                    key: ShellPlaybackKeys.availabilityBadge,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: BgSpace.xs + 2,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: bg.surfaceSunken,
+                                      borderRadius: BgSpace.brSm,
+                                      border: Border.all(color: bg.hairline),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        Icon(
+                                          badgeIcon,
+                                          size: 12,
+                                          color: badgeTone,
+                                        ),
+                                        const SizedBox(width: BgSpace.xs),
+                                        Text(
+                                          availability.label,
+                                          style: BgText.meta(context)?.copyWith(
+                                            color: badgeTone,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              Tooltip(
+                                message:
+                                    'Keyboard shortcuts: Space opens deck, Left/Right arrows scrub tracks',
+                                child: Text(
+                                  narrow
+                                      ? 'Space · ←/→'
+                                      : 'Space: deck · ←/→: scrub',
+                                  key: ShellPlaybackKeys.shortcutHint,
+                                  style: BgText.meta(context),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: BgSpace.sm),
+                    Semantics(
+                      button: true,
+                      label: 'Open player deck for ${forge.playlist.title}',
+                      child: OutlinedButton(
+                        key: ShellPlaybackKeys.openDeckButton,
+                        onPressed: onOpenSet,
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: narrow ? BgSpace.sm : BgSpace.md,
+                          ),
+                        ),
+                        child: Text(narrow ? 'DECK' : 'OPEN DECK'),
+                      ),
                     ),
                   ],
                 ),
               ),
-              const SizedBox(width: BgSpace.sm),
-              OutlinedButton(
-                onPressed: onOpenSet,
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('OPEN DECK'),
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -479,25 +674,29 @@ class _HealthPip extends ConsumerWidget {
     List<String> details,
     HealthStatus? healthStatus,
   ) {
-    return Tooltip(
-      message: label,
-      child: InkWell(
-        borderRadius: BgSpace.br,
-        onTap: () => _showHealthSheet(
-          context,
-          label: label,
-          details: details,
-          telemetry: healthStatus?.telemetry,
-        ),
-        // 40×40 target around an 8 px dot.
-        child: SizedBox(
-          width: 40,
-          height: 40,
-          child: Center(
-            child: Container(
-              width: BgIcon.dot,
-              height: BgIcon.dot,
-              decoration: BoxDecoration(color: tone, shape: BoxShape.circle),
+    return Semantics(
+      button: true,
+      label: label,
+      child: Tooltip(
+        message: label,
+        child: InkWell(
+          borderRadius: BgSpace.br,
+          onTap: () => _showHealthSheet(
+            context,
+            label: label,
+            details: details,
+            telemetry: healthStatus?.telemetry,
+          ),
+          // 48×48 mobile touch target around an 8 px dot.
+          child: SizedBox(
+            width: 48,
+            height: 48,
+            child: Center(
+              child: Container(
+                width: BgIcon.dot,
+                height: BgIcon.dot,
+                decoration: BoxDecoration(color: tone, shape: BoxShape.circle),
+              ),
             ),
           ),
         ),

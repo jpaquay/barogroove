@@ -16,6 +16,7 @@ import 'package:http/http.dart' as http;
 import '../../../a2ui/messages.dart';
 import '../../../api/auth_interceptor.dart';
 import '../../../api/client.dart';
+import '../../../api/models.dart';
 import '../../../config.dart';
 import '../../../providers.dart';
 
@@ -40,6 +41,8 @@ class SkySimulationRequest {
     this.title,
     this.headline,
     this.pressureSeries,
+    this.durationMin,
+    this.frontEtaMin,
   });
 
   /// Normalised 6h barometric trend in `[-1.0, 1.0]` (`hPa / 12.0`).
@@ -63,6 +66,12 @@ class SkySimulationRequest {
   final String? title;
   final String? headline;
   final List<double>? pressureSeries;
+
+  /// Optional timed setlist listening window in minutes (`15..180`).
+  final int? durationMin;
+
+  /// Optional minutes until incoming weather front or sunset peak (`0..180`).
+  final int? frontEtaMin;
 
   /// Converts a signed hPa/6h slider reading (`-12..+12 hPa`) into the
   /// normalised `[-1.0, 1.0]` `pressure_trend_6h` contract value.
@@ -100,6 +109,18 @@ class SkySimulationRequest {
     }
     if (locationLabel != null && locationLabel!.trim().isNotEmpty) {
       map['location_label'] = locationLabel!.trim();
+    }
+    if (durationMin != null) {
+      map['duration_min'] = durationMin!.clamp(
+        TimedSetlistConfig.minDurationMin,
+        TimedSetlistConfig.maxDurationMin,
+      );
+    }
+    if (frontEtaMin != null) {
+      map['front_eta_min'] = frontEtaMin!.clamp(
+        TimedSetlistConfig.minFrontEtaMin,
+        TimedSetlistConfig.maxFrontEtaMin,
+      );
     }
     if (includePostcardFields) {
       if (title != null && title!.trim().isNotEmpty) {
@@ -617,6 +638,148 @@ final FutureProvider<SkyForecastResult?> skyForecastProvider =
     lat: selection.lat,
     lon: selection.lon,
     geocacheId: selection.geocacheId,
+    scenario: selection.scenario,
   );
   return res.valueOrNull;
 });
+
+// ===========================================================================
+// Timed Setlist Alignment (duration_min & front_eta_min)
+// ===========================================================================
+
+/// Immutable configuration for timed setlist alignment (`duration_min` 15..180
+/// and `front_eta_min` 0..180), mirroring `backend/app/contracts.py` and
+/// `backend/app/forge/arc.py`.
+@immutable
+class TimedSetlistConfig {
+  const TimedSetlistConfig({
+    this.enabled = false,
+    this.durationMin = defaultDurationMin,
+    this.frontEtaMin = defaultFrontEtaMin,
+  });
+
+  static const int minDurationMin = 15;
+  static const int maxDurationMin = 180;
+  static const int defaultDurationMin = 60;
+
+  static const int minFrontEtaMin = 0;
+  static const int maxFrontEtaMin = 180;
+  static const int defaultFrontEtaMin = 35;
+
+  /// Matches `PEAK_FRACTION_MIN` / `PEAK_FRACTION_MAX` in
+  /// `backend/app/forge/arc.py`.
+  static const double peakFractionMin = 0.12;
+  static const double peakFractionMax = 0.90;
+
+  /// Whether timed setlist fields are active and forwarded in forge payloads.
+  final bool enabled;
+
+  /// Target listening window in minutes (`15..180`).
+  final int durationMin;
+
+  /// Minutes until incoming weather front or sunset peak (`0..180`).
+  final int frontEtaMin;
+
+  int get clampedDurationMin =>
+      durationMin.clamp(minDurationMin, maxDurationMin);
+
+  int get clampedFrontEtaMin =>
+      frontEtaMin.clamp(minFrontEtaMin, maxFrontEtaMin);
+
+  /// Anchored peak position along the setlist arc in `[0.12, 0.90]`.
+  double get peakFraction => (clampedFrontEtaMin / clampedDurationMin)
+      .clamp(peakFractionMin, peakFractionMax);
+
+  /// Minute along the setlist where the anchored arc reaches its peak.
+  int get peakMinute =>
+      (peakFraction * clampedDurationMin).round().clamp(0, clampedDurationMin);
+
+  int? get effectiveDurationMin => enabled ? clampedDurationMin : null;
+  int? get effectiveFrontEtaMin => enabled ? clampedFrontEtaMin : null;
+
+  /// JSON fragment merged into `POST /api/forge` or `POST /api/forge/jobs`
+  /// request payloads when timed alignment is enabled.
+  JsonMap toForgeJsonPatch() {
+    if (!enabled) return const <String, Object?>{};
+    return <String, Object?>{
+      'duration_min': clampedDurationMin,
+      'front_eta_min': clampedFrontEtaMin,
+    };
+  }
+
+  TimedSetlistConfig copyWith({
+    bool? enabled,
+    int? durationMin,
+    int? frontEtaMin,
+  }) {
+    return TimedSetlistConfig(
+      enabled: enabled ?? this.enabled,
+      durationMin:
+          (durationMin ?? this.durationMin).clamp(minDurationMin, maxDurationMin),
+      frontEtaMin:
+          (frontEtaMin ?? this.frontEtaMin).clamp(minFrontEtaMin, maxFrontEtaMin),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is TimedSetlistConfig &&
+        other.enabled == enabled &&
+        other.clampedDurationMin == clampedDurationMin &&
+        other.clampedFrontEtaMin == clampedFrontEtaMin;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(enabled, clampedDurationMin, clampedFrontEtaMin);
+}
+
+/// Builds a `POST /api/forge` JSON payload combining [base] with active timed
+/// setlist parameters (`duration_min`, `front_eta_min`).
+JsonMap buildTimedForgeRequestJson(
+  ForgeRequest base,
+  TimedSetlistConfig timed,
+) {
+  return <String, Object?>{
+    ...base.toJson(),
+    ...timed.toForgeJsonPatch(),
+  };
+}
+
+/// Convenience extension to attach [TimedSetlistConfig] to any [ForgeRequest].
+extension TimedForgeRequestBuilder on ForgeRequest {
+  JsonMap toTimedJson(TimedSetlistConfig timed) =>
+      buildTimedForgeRequestJson(this, timed);
+}
+
+class TimedSetlistNotifier extends StateNotifier<TimedSetlistConfig> {
+  TimedSetlistNotifier() : super(const TimedSetlistConfig());
+
+  void setEnabled(bool enabled) {
+    state = state.copyWith(enabled: enabled);
+  }
+
+  void setDurationMin(int minutes) {
+    state = state.copyWith(
+      enabled: true,
+      durationMin: minutes,
+    );
+  }
+
+  void setFrontEtaMin(int minutes) {
+    state = state.copyWith(
+      enabled: true,
+      frontEtaMin: minutes,
+    );
+  }
+
+  void reset() {
+    state = const TimedSetlistConfig();
+  }
+}
+
+final StateNotifierProvider<TimedSetlistNotifier, TimedSetlistConfig>
+    timedSetlistConfigProvider =
+    StateNotifierProvider<TimedSetlistNotifier, TimedSetlistConfig>(
+  (Ref ref) => TimedSetlistNotifier(),
+);
