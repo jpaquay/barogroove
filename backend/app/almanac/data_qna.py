@@ -42,9 +42,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 GCP_PROJECT_ID = (
-    os.environ.get("BG_GCP_PROJECT")
-    or os.environ.get("GOOGLE_CLOUD_PROJECT")
-    or "barogroove-project"
+    os.environ.get("BG_GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "barogroove-project"
 )
 BQ_DATASET_ID = os.environ.get("BAROGROOVE_BQ_DATASET", "barogroove_analytics")
 BQ_SCROBBLES_TABLE = "scrobbles"

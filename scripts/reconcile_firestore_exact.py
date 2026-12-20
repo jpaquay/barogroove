@@ -32,7 +32,9 @@ logging.basicConfig(
 )
 log = logging.getLogger("reconcile_firestore")
 
-PROJECT_ID = os.environ.get("BG_GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "barogroove-project"
+PROJECT_ID = (
+    os.environ.get("BG_GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "barogroove-project"
+)
 CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache/scrobbles/bigquery"
 
 

@@ -487,9 +487,7 @@ class TestProdAppSurfaceAndCloudBuildManifestRendering:
 class TestAdversarialAppSecRegressionSuite:
     """Regression coverage for IAP JWT verification, OAuth XSS/redirect, A2UI telemetry, MCP IDOR, and prompt sanitization."""
 
-    def test_configure_provider_rejects_unverified_iap_headers(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_configure_provider_rejects_unverified_iap_headers(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from fastapi.testclient import TestClient
 
         from backend.app.config import reload_settings
@@ -540,15 +538,15 @@ class TestAdversarialAppSecRegressionSuite:
             assert blocked.status_code == 403
 
     def test_oauth_complete_html_escapes_js_and_pins_postmessage_origin(self) -> None:
-        resp = pairing._render_oauth_complete_html("Spotify", 'evil"</script><script>alert(1)</script>\\', "spotify")
+        resp = pairing._render_oauth_complete_html(
+            "Spotify", 'evil"</script><script>alert(1)</script>\\', "spotify"
+        )
         body = resp.body.decode("utf-8")
         assert '", "*")' not in body
         assert "window.location.origin" in body
         assert "</script><script>alert(1)</script>" not in body
 
-    def test_spotify_start_rejects_arbitrary_redirect_uri(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_spotify_start_rejects_arbitrary_redirect_uri(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from fastapi.testclient import TestClient
 
         from backend.app.config import reload_settings
@@ -565,9 +563,7 @@ class TestAdversarialAppSecRegressionSuite:
             assert res.status_code == 400
             assert res.json()["error"] == "invalid_redirect_uri"
 
-    def test_a2ui_telemetry_surface_requires_auth_in_prod(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_a2ui_telemetry_surface_requires_auth_in_prod(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from fastapi.testclient import TestClient
 
         from backend.app.config import reload_settings

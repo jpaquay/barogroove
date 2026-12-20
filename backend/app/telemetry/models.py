@@ -197,7 +197,11 @@ class TrajectoryRecord(TelemetryBaseModel):
         if not self.gcp_trace and self.trace_id:
             import os
 
-            proj = os.environ.get("BG_GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "barogroove-project"
+            proj = (
+                os.environ.get("BG_GCP_PROJECT")
+                or os.environ.get("GOOGLE_CLOUD_PROJECT")
+                or "barogroove-project"
+            )
             self.gcp_trace = f"projects/{proj}/traces/{self.trace_id}"
         return self
 

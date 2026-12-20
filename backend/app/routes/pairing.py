@@ -700,14 +700,18 @@ def _external_base_url(request: Request) -> str:
     if not settings.is_local:
         return canonical
 
-    raw_proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "http").split(",")[0].strip().lower()
+    raw_proto = (
+        (request.headers.get("X-Forwarded-Proto") or request.url.scheme or "http")
+        .split(",")[0]
+        .strip()
+        .lower()
+    )
     proto = raw_proto if raw_proto in ("http", "https") else "http"
     raw_host = (
-        request.headers.get("X-Forwarded-Host")
-        or request.headers.get("Host")
-        or request.url.netloc
-        or ""
-    ).split(",")[0].strip()
+        (request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or request.url.netloc or "")
+        .split(",")[0]
+        .strip()
+    )
     if not raw_host:
         return canonical
 

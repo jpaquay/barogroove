@@ -130,7 +130,9 @@ def test_vertex_endpoint_builder_supports_global_and_regional() -> None:
         global_url
         == "https://aiplatform.googleapis.com/v1/projects/barogroove-project/locations/global/publishers/google/models/gemini-4-neon:generateContent"
     )
-    regional_url = build_vertex_generate_content_url("barogroove-project", "gemini-4-hydrogen", "europe-west1")
+    regional_url = build_vertex_generate_content_url(
+        "barogroove-project", "gemini-4-hydrogen", "europe-west1"
+    )
     assert (
         regional_url
         == "https://europe-west1-aiplatform.googleapis.com/v1/projects/barogroove-project/locations/europe-west1/publishers/google/models/gemini-4-hydrogen:generateContent"

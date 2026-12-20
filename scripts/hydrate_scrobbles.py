@@ -50,7 +50,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("hydrate_scrobbles")
 
-PROJECT_ID = os.environ.get("BG_GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "barogroove-project"
+PROJECT_ID = (
+    os.environ.get("BG_GCP_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "barogroove-project"
+)
 BQ_DATASET = "barogroove_analytics"
 LASTFM_USER = "jpaquay"
 PRIMARY_UID = "demo-uid-primary-0001"
