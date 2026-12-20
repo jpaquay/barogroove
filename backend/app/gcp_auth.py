@@ -70,7 +70,7 @@ def get_gcp_adc_token(
 
     try:
         import google.auth  # type: ignore[import-not-found]
-        import google.auth.transport.requests  # type: ignore[import-not-found]
+        import google.auth.transport.requests
     except Exception as exc:  # noqa: BLE001
         logger.debug("google.auth unavailable: %s", exc)
         return None, ""

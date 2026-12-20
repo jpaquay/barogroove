@@ -201,18 +201,34 @@ Nothing below needs a credential, an API key, or a network connection.
 ```bash
 cd barogroove
 make install          # venv + dependencies
-make test             # 861 tests, no network required
+make test             # offline test suite + Sonic-Sky eval flywheel, no network required
 make run              # http://localhost:8000
+```
+
+Quality & eval gates (all zero-network):
+
+```bash
+BG_ENVIRONMENT=local BG_WEATHER_OFFLINE=1 uv run --extra dev pytest -q
+uv run --extra dev ruff check . && uv run --extra dev ruff format --check .
+uv run --extra dev mypy backend app.py
+BG_ENVIRONMENT=local BG_WEATHER_OFFLINE=1 uv run python -m tests.evals.eval_runner
 ```
 
 Then:
 
 ```bash
 curl localhost:8000/api/forge/demo | jq        # a real explained playlist
+curl localhost:8000/api/sky/forecast | jq      # 3h/6h barometric lookahead
 curl localhost:8000/api/health | jq            # what is wired up, what is degraded
 curl localhost:8000/legacy                     # Hello World!!
 open http://localhost:8000/api/docs
 ```
+
+Interactive Sky Lab & shareable Barograph Postcards (sub-5ms pure-math, zero credentials):
+- `POST /api/sky/simulate` — live counterfactual `SkyVector -> SonicVector -> Arc -> Rationale` simulator.
+- `GET /api/sky/forecast` — 3h/6h barometric lookahead (`storm_approaching`, `clearing_ridge`, `steady`).
+- `POST /api/lab/postcard.svg` & `GET /api/forge/{playlist_id}/postcard.svg` — 1200×630 shareable SVG Barograph Postcards.
+- `GET /api/almanac/nudge-diff` — 9×7 diff comparing your learned ridge-regression nudge against base physics.
 
 ### The 60-second demo
 
@@ -416,7 +432,9 @@ frontend/                   Flutter Web & PWA app — A2UI renderer + custom can
 deploy/                     Cloud Run, Cloud Build, IAM
 firebase_cfg/               Hosting, Firestore rules and indexes
 scripts/demo.py             the 60-second demo
-tests/                      861 tests, no network required
+scripts/smoke_routes.py     offline/online route smoke harness
+tests/                      offline unit, tenancy, contract & eval flywheel suite
+  evals/                    deterministic Sonic-Sky golden eval runner & CI gates
 ```
 
 ### Where to look first

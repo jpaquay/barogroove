@@ -323,7 +323,7 @@ def _latlon(coordinates: Any) -> tuple[float, float]:
     if lat is not None and lon is not None:
         return (float(lat), float(lon))
     try:
-        lat, lon = tuple(coordinates)[:2]  # type: ignore[misc]
+        lat, lon = tuple(coordinates)[:2]
         return (float(lat), float(lon))
     except Exception:  # pragma: no cover - defensive; coordinates are optional
         return (0.0, 0.0)
@@ -1217,7 +1217,7 @@ def build_error_surface(
             },
         ),
     ]
-    data = {
+    data: dict[str, Any] = {
         "error": {
             "title": "The sky did not answer",
             "message": message,

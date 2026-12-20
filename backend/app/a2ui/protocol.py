@@ -185,7 +185,7 @@ class _Wire(BaseModel):
     always emits the camelCase alias the spec asks for.
     """
 
-    model_config = ConfigDict(
+    model_config = ConfigDict(  # type: ignore[typeddict-unknown-key]
         populate_by_name=True,
         extra="forbid",
         ser_json_exclude_none=True,

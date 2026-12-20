@@ -28,7 +28,7 @@ class TokenUsageMetrics(TelemetryBaseModel):
         description="True when estimated by deterministic fallback heuristic; False when from Vertex AI usageMetadata.",
     )
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def candidates_tokens(self) -> int:
         """Alias for GCP observability and Vertex AI naming compatibility."""
@@ -142,7 +142,7 @@ class ToolExecutionStep(TelemetryBaseModel):
             return out
         return data
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def tool(self) -> str:
         return self.tool_name
@@ -231,7 +231,7 @@ class ConversationTurn(TelemetryBaseModel):
     actions_executed: list[dict[str, Any]] = Field(default_factory=list)
     trajectory_id: str | None = None
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def text(self) -> str:
         return self.content

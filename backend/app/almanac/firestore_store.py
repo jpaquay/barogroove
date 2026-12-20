@@ -258,7 +258,7 @@ class FirestoreAlmanac:
                 user_id=user_id,
                 playlist_id=playlist_id,
                 track_key=track_key,
-                signal=signal,  # type: ignore[arg-type]
+                signal=signal,
             )
 
         ok = await self._persist_feedback(event)

@@ -430,7 +430,7 @@ class SonicVector(BaseModel):
     def as_dict(self) -> dict[str, float]:
         return {dim: getattr(self, dim) for dim in SONIC_DIMS}
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def tempo_bpm(self) -> float:
         """Denormalised tempo, because humans say '94 BPM', not '0.28'."""

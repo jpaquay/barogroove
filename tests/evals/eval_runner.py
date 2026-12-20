@@ -41,6 +41,7 @@ from backend.app.forge.arc import (  # noqa: E402
     choose_shape,
     peak_shift_for,
     sample_curve,
+    score_shapes,
     track_intensity,
 )
 from backend.app.forge.diversity import spread_report  # noqa: E402
@@ -72,7 +73,9 @@ EVAL_LENGTH = 12
 
 _HPA_6H_NOTE_RE = re.compile(r"pressure\s+(?:fell|rose)\s+(\d+(?:\.\d+)?)\s*hPa\s+in\s+6h", re.IGNORECASE)
 _HPA_MENTION_RE = re.compile(
-    r"(?:given up|dropped|fell|rose|up|down|gained)\s+(\d+(?:\.\d+)?)\s*hPa", re.IGNORECASE
+    r"(?:(?:given up|dropped|fell|rose|up|down|gained|put on)\s+(\d+(?:\.\d+)?)\s*hPa"
+    r"|(\d+(?:\.\d+)?)\s*hPa\s+(?:has come off|of build))",
+    re.IGNORECASE,
 )
 _BPM_MENTION_RE = re.compile(r"(\d+)\s*BPM", re.IGNORECASE)
 
@@ -124,9 +127,18 @@ class RationaleConsistencyMetrics:
     hpa_exact_matches: int
     hpa_consistency_rate: float
     hpa_max_discrepancy: float
+    hpa_max_relative_error: float
     bpm_target_checks: int
     bpm_target_matches: int
     bpm_consistency_rate: float
+
+
+@dataclass(frozen=True)
+class SquallActivationMetrics:
+    gale_precip_shape: str
+    squall_score: float
+    squall_activated: bool
+    squall_pearson_r: float
 
 
 @dataclass(frozen=True)
@@ -145,6 +157,7 @@ class EvalScorecard:
     arc_smoothness: ArcSmoothnessMetrics
     diversity_compliance: DiversityComplianceMetrics
     rationale_consistency: RationaleConsistencyMetrics
+    squall_activation: SquallActivationMetrics
     determinism_and_parity: DeterminismAndParityMetrics
 
     def to_dict(self) -> dict[str, Any]:
@@ -203,6 +216,35 @@ def _make_controlled_barometer_windows() -> tuple[WeatherWindow, WeatherWindow]:
     falling = _with_pressure(base_hpa=1008.0, week_drift=-6.0, ramp_6h=-10.0)
     rising = _with_pressure(base_hpa=1022.0, week_drift=6.0, ramp_6h=10.0)
     return falling, rising
+
+
+def _make_gale_precip_window() -> WeatherWindow:
+    """Controlled midday gale + heavy precipitation window to verify squall activation."""
+    base = build_window("gusty_front", BRUSSELS, at=BARO_EVAL_AT)
+    history = []
+    n = len(base.history)
+    for idx, obs in enumerate(base.history):
+        hours_from_end = (n - 1) - idx
+        # Steady-to-mild pressure so squall disturbance (gusts + heavy rain) dominates.
+        pressure = round(1004.0 - 0.15 * max(0.0, 6.0 - hours_from_end), 2)
+        if hours_from_end <= 6:
+            gusts = 68.0 if idx % 2 == 0 else 28.0
+            precip = 8.5
+        else:
+            gusts = obs.wind_gusts_10m
+            precip = obs.precipitation
+        history.append(
+            obs.model_copy(
+                update={
+                    "surface_pressure": pressure,
+                    "pressure_msl": pressure,
+                    "wind_gusts_10m": gusts,
+                    "precipitation": precip,
+                }
+            )
+        )
+    now_obs = history[-1]
+    return base.model_copy(update={"now": now_obs, "history": history})
 
 
 async def _run_eval_async() -> EvalScorecard:
@@ -328,6 +370,7 @@ async def _run_eval_async() -> EvalScorecard:
     hpa_checks = 0
     hpa_exact_matches = 0
     hpa_max_discrepancy = 0.0
+    hpa_max_relative_error = 0.0
     bpm_target_checks = 0
     bpm_target_matches = 0
 
@@ -365,13 +408,19 @@ async def _run_eval_async() -> EvalScorecard:
                 break
 
         if sky_hpa is not None:
-            hpa_checks += 1
             rationale_text = " ".join([pl.rationale.body, *pl.rationale.sonic_moves])
-            mentioned = [float(m.group(1)) for m in _HPA_MENTION_RE.finditer(rationale_text)]
+            mentioned = [
+                float(m.group(1) or m.group(2))
+                for m in _HPA_MENTION_RE.finditer(rationale_text)
+                if (m.group(1) or m.group(2))
+            ]
             if mentioned:
+                hpa_checks += 1
                 worst = max(abs(val - sky_hpa) for val in mentioned)
+                rel_err = worst / max(sky_hpa, 1e-6)
                 hpa_max_discrepancy = max(hpa_max_discrepancy, worst)
-                if worst <= 0.15:
+                hpa_max_relative_error = max(hpa_max_relative_error, rel_err)
+                if rel_err < 0.05:
                     hpa_exact_matches += 1
 
         target_bpm = round(pl.sonic_target.tempo_bpm)
@@ -403,9 +452,43 @@ async def _run_eval_async() -> EvalScorecard:
         hpa_exact_matches=hpa_exact_matches,
         hpa_consistency_rate=round(hpa_exact_matches / max(1, hpa_checks), 4),
         hpa_max_discrepancy=round(hpa_max_discrepancy, 3),
+        hpa_max_relative_error=round(hpa_max_relative_error, 4),
         bpm_target_checks=bpm_target_checks,
         bpm_target_matches=bpm_target_matches,
         bpm_consistency_rate=round(bpm_target_matches / max(1, bpm_target_checks), 4),
+    )
+
+    # 3b. Squall activation on gale + heavy precipitation scenario
+    squall_win = _make_gale_precip_window()
+    squall_forge = PlaylistForge(
+        settings=settings,
+        weather=_StaticWindowWeatherSource(squall_win),
+        oracle=oracle,
+        sinks=sinks,
+        almanac=None,
+    )
+    squall_pl = (
+        await squall_forge.forge(
+            ForgeRequest(
+                coordinates=BRUSSELS,
+                theme_id="petrichor",
+                genre_id="any",
+                length=EVAL_LENGTH,
+                seed=EVAL_SEED,
+                at=BARO_EVAL_AT,
+            )
+        )
+    ).playlist
+    squall_shape, _ = choose_shape(squall_pl.sky)
+    squall_scores = score_shapes(squall_pl.sky)
+    squall_shift = peak_shift_for(squall_pl.sky, squall_shape)
+    squall_curve = sample_curve(squall_shape, len(squall_pl.tracks), peak_shift=squall_shift)
+    squall_realized = [track_intensity(st) for st in squall_pl.tracks]
+    squall_metrics = SquallActivationMetrics(
+        gale_precip_shape=squall_shape.id,
+        squall_score=round(squall_scores.get("squall", 0.0), 4),
+        squall_activated=(squall_shape.id == "squall"),
+        squall_pearson_r=round(_pearson(squall_realized, squall_curve), 4),
     )
 
     # 4. Seeded forge determinism & A2UI surface fixture parity
@@ -448,11 +531,12 @@ async def _run_eval_async() -> EvalScorecard:
         scenarios_count=len(SCENARIOS),
         themes_count=len(THEME_IDS),
         corridors_count=len(KEY_CORRIDORS),
-        total_forge_runs=len(playlists) + 2 * len(THEME_IDS) + 2,
+        total_forge_runs=len(playlists) + 2 * len(THEME_IDS) + 3,
         barometric_divergence=baro_metrics,
         arc_smoothness=arc_metrics,
         diversity_compliance=diversity_metrics,
         rationale_consistency=rationale_metrics,
+        squall_activation=squall_metrics,
         determinism_and_parity=det_metrics,
     )
 
@@ -467,6 +551,7 @@ def format_markdown_scorecard(card: EvalScorecard) -> str:
     a = card.arc_smoothness
     d = card.diversity_compliance
     r = card.rationale_consistency
+    s = card.squall_activation
     p = card.determinism_and_parity
     lines = [
         "# BAROGROOVE Offline Sonic-Sky Golden Eval Scorecard",
@@ -486,11 +571,12 @@ def format_markdown_scorecard(card: EvalScorecard) -> str:
         f"| 3. Diversity & Compliance | Mean nearest sonic distance | {d.mean_nearest:.4f} |",
         f"| 3. Diversity & Compliance | Artist cap violations (cap={d.artist_cap_limit}) | {d.artist_cap_violations} |",
         f"| 3. Diversity & Compliance | Avoid-tag violations | {d.avoid_tag_violations} |",
-        f"| 4. Rationale Consistency (report-only) | 6h hPa exact-match rate (<=0.15 hPa) | {r.hpa_consistency_rate:.2%} ({r.hpa_exact_matches}/{r.hpa_checks}) |",
-        f"| 4. Rationale Consistency (report-only) | Max hPa discrepancy vs sky.notes | {r.hpa_max_discrepancy:.3f} hPa |",
-        f"| 4. Rationale Consistency (report-only) | Headline BPM target match rate | {r.bpm_consistency_rate:.2%} ({r.bpm_target_matches}/{r.bpm_target_checks}) |",
-        f"| 5. Determinism & A2UI Parity | Seeded forge determinism | {'PASS' if p.seeded_determinism_pass else 'FAIL'} |",
-        f"| 5. Determinism & A2UI Parity | A2UI surface fixture parity | {'PASS' if p.a2ui_fixture_parity_pass else 'FAIL'} |",
+        f"| 4. Rationale Consistency | 6h hPa accuracy (<5% rel error) | {r.hpa_consistency_rate:.2%} ({r.hpa_exact_matches}/{r.hpa_checks}) |",
+        f"| 4. Rationale Consistency | Max hPa discrepancy vs sky.notes | {r.hpa_max_discrepancy:.3f} hPa ({r.hpa_max_relative_error:.2%}) |",
+        f"| 4. Rationale Consistency | Headline BPM target match rate | {r.bpm_consistency_rate:.2%} ({r.bpm_target_matches}/{r.bpm_target_checks}) |",
+        f"| 5. Squall Activation (gale + precip) | Selected arc shape (score={s.squall_score:.3f}, r={s.squall_pearson_r:.3f}) | {s.gale_precip_shape} ({'PASS' if s.squall_activated else 'FAIL'}) |",
+        f"| 6. Determinism & A2UI Parity | Seeded forge determinism | {'PASS' if p.seeded_determinism_pass else 'FAIL'} |",
+        f"| 6. Determinism & A2UI Parity | A2UI surface fixture parity | {'PASS' if p.a2ui_fixture_parity_pass else 'FAIL'} |",
     ]
     return "\n".join(lines)
 

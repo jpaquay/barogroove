@@ -267,17 +267,21 @@ async def _fetch_certs() -> tuple[dict[str, str], float]:
     ``urllib`` on a worker thread so we never block the event loop.
     """
     try:
-        from ..http import get_json  # type: ignore[attr-defined]
+        from ..http import get_json
     except Exception:
         get_json = None  # type: ignore[assignment]
 
     if get_json is not None:
         try:
-            payload = await get_json(GOOGLE_SECURETOKEN_CERTS_URL, timeout=_CERT_FETCH_TIMEOUT_S)
+            payload = await get_json(
+                GOOGLE_SECURETOKEN_CERTS_URL,
+                service="firebase-certs",
+                budget_s=_CERT_FETCH_TIMEOUT_S,
+            )
         except TypeError:
-            # Shared helper does not take a timeout kwarg. Still bounded below.
+            # Shared helper does not take a budget_s kwarg. Still bounded below.
             payload = await asyncio.wait_for(
-                get_json(GOOGLE_SECURETOKEN_CERTS_URL),
+                get_json(GOOGLE_SECURETOKEN_CERTS_URL, service="firebase-certs"),
                 timeout=_CERT_FETCH_TIMEOUT_S * _CERT_FETCH_ATTEMPTS,
             )
         if isinstance(payload, dict):

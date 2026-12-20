@@ -242,6 +242,39 @@ CASES: list[Case] = [
         capture=_capture_sky,
         kind="offline",
     ),
+    Case(
+        "POST",
+        "/api/sky/simulate",
+        "What-If Sky Lab counterfactual simulation (falling glass + petrichor)",
+        body={
+            "pressure_trend_6h": -0.8,
+            "cloud_depth": 0.85,
+            "precip_intensity": 0.6,
+            "theme_id": "petrichor",
+            "genre_id": "ambient",
+            "length": 8,
+        },
+        kind="offline",
+    ),
+    Case(
+        "GET",
+        "/api/sky/forecast",
+        "lat/lon = Brussels, scenario=front_collapse",
+        params={"lat": 50.8503, "lon": 4.3517, "scenario": "front_collapse"},
+        kind="offline",
+    ),
+    Case(
+        "POST",
+        "/api/lab/postcard.svg",
+        "1200x630 SVG Barograph Postcard from Sky Lab sliders",
+        body={
+            "pressure_trend_6h": -0.8,
+            "cloud_depth": 0.85,
+            "theme_id": "petrichor",
+            "title": "Smoke Test Postcard",
+        },
+        kind="offline",
+    ),
     # ---- A2UI surfaces --------------------------------------------------
     Case("GET", "/api/surfaces/catalog", "no args"),
     Case("GET", "/api/surfaces/catalog.json", "no args"),
@@ -361,6 +394,7 @@ CASES: list[Case] = [
     # that wrote would only ever prove that scoping works.
     Case("GET", "/api/almanac/history", "limit=5", params={"limit": 5}, headers=USER_HDR, kind="offline"),
     Case("GET", "/api/almanac/nudge", "no args", headers=USER_HDR, kind="offline"),
+    Case("GET", "/api/almanac/nudge-diff", "top=8", params={"top": 8}, headers=USER_HDR, kind="offline"),
     Case("GET", "/api/almanac/retrospective", "no args", headers=USER_HDR, kind="offline"),
     Case("GET", "/api/almanac/scrobbles", "limit=5", params={"limit": 5}, headers=USER_HDR, kind="offline"),
     Case(

@@ -1133,7 +1133,8 @@ class PlaylistForge:
             if request.session_id:
                 try:
                     sess_rec = store.get_or_create_session_sync(request.session_id, user_id=uid)
-                    sess_rec.increment_turn()
+                    sess_rec.turn_count += 1
+                    sess_rec.last_active_at = datetime.now(UTC)
                     store.save_session_sync(sess_rec)
                 except Exception:
                     pass

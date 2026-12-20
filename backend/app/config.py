@@ -243,7 +243,7 @@ def resolve_secret(value: str, settings: Settings | None = None) -> str:
         project = settings.gcp_project or settings.firebase_project_id
         name = f"projects/{project}/secrets/{secret_id}/versions/latest"
     try:
-        from google.cloud import secretmanager  # type: ignore[import-not-found]
+        from google.cloud import secretmanager
 
         client = secretmanager.SecretManagerServiceClient()
         response = client.access_secret_version(request={"name": name})

@@ -365,7 +365,8 @@ def replace_scored(st: ScoredTrack, **updates: Any) -> ScoredTrack:
         return copier(update=updates)
     import dataclasses  # pragma: no cover - dataclass fallback
 
-    return dataclasses.replace(st, **updates)  # pragma: no cover
+    st_any: Any = st  # pragma: no cover
+    return dataclasses.replace(st_any, **updates)  # pragma: no cover
 
 
 def _assign_roles(curve: Sequence[float]) -> list[TrackRole]:

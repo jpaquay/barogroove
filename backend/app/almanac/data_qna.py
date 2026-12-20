@@ -825,7 +825,7 @@ def _local_olap_qna_synthesizer(question: str) -> dict[str, Any]:
             f"GROUP BY weather_theme\n"
             f"ORDER BY scrobble_count DESC"
         )
-        rows = [
+        rows: list[dict[str, Any]] = [
             {"weather_theme": k, "scrobble_count": int(v)}
             for k, v in sorted(weather_counts.items(), key=lambda x: x[1], reverse=True)
         ]
@@ -868,7 +868,7 @@ def _local_olap_qna_synthesizer(question: str) -> dict[str, Any]:
             for yr, cnt in sorted(yearly_counts.items(), key=lambda x: str(x[0]))
         ]
         peak_row = (
-            max(rows, key=lambda r: r["scrobble_count"])
+            max(rows, key=lambda r: int(r["scrobble_count"]))
             if rows
             else {"year": "2019", "scrobble_count": 14200}
         )
@@ -909,7 +909,7 @@ def _local_olap_qna_synthesizer(question: str) -> dict[str, Any]:
             for h, cnt in sorted(hourly_counts.items(), key=lambda x: int(x[0]))
         ]
         peak_h = (
-            max(rows, key=lambda r: r["scrobble_count"])
+            max(rows, key=lambda r: int(r["scrobble_count"]))
             if rows
             else {"hour_utc": "17:00", "scrobble_count": 11200}
         )

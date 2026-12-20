@@ -12,6 +12,8 @@ Welcome to the official technical documentation for **BAROGROOVE** (`bg.netdev.b
 | **[Playlist & Song Cohort Analysis Cross-Check Engine](./PLAYLIST_COHORT_ANALYSIS.md)** | Universal playlist/song input parser (Spotify URLs, Last.fm URLs, M3U, raw tracklists), 4-tier scrobble cohort classification (`Obsession`, `Heavy Rotation`, `Discovery`, `Unheard`), Sonic DNA affinity scoring, and custom-painted Donut & 15-Year Timeline charts. | `POST /api/almanac/playlist-cohort-check`<br/>`frontend/lib/screens/almanac_screen.dart` |
 | **[BigQuery Conversational Data QnA Agent & On-Demand Graph Studio](./BIGQUERY_DATA_QNA_AGENT.md)** | Integration with Google Cloud `geminidataanalytics.googleapis.com/v1beta` Conversational Analytics API over BigQuery, Two-Tier QnA caching, Local OLAP fallback synthesizer, On-Demand Graph Studio (`horizontal_bar`, `bar`, `donut`, `line`), and interactive Flutter canvas charts. | `backend/app/almanac/data_qna.py`<br/>`POST /api/almanac/qna/ask`<br/>`POST /api/almanac/qna/stream`<br/>`POST /api/almanac/qna/graph-on-demand` |
 | **[A2UI v1.0 Single-Source UI & Telemetry Inspector](./A2UI_ARCHITECTURE.md)** | Single-source Python-to-Flutter/MCP UI catalog (`backend/app/a2ui/`), custom renderers (`SkyDial`, `AtmosphericCursorsConsole`, `TelemetryInspector`), and real-time AI observability tracing. | `backend/app/a2ui/catalog.py`<br/>`backend/app/telemetry/`<br/>`frontend/lib/a2ui/` |
+| **[Architecture Evaluation & Surgical Improvement Review](./ARCHITECTURE_REVIEW.md)** | Security, concurrency, A2UI rendering, and Wave 3 static-type + eval flywheel QA sign-off. | `backend/app/`<br/>`tests/evals/`<br/>`scripts/smoke_routes.py` |
+| **[Engineering Learnings & Operational Gotchas](./LEARNINGS.md)** | Hard-won production gotchas across OAuth state keys, GCP auth, Gemini 4, Ruff/Mypy, and eval flywheel calibration. | `backend/app/`<br/>`deploy/` |
 | **[Tenancy Gap Audit](./TENANCY_AUDIT.md)** | Every read/write path for playlists, almanac history, the scrobble corpus, the taste vector and provider connections, traced to how it resolves identity. 14 findings on silent identity fallbacks (paths that substituted `"demo"` / `"jpaquay"` for an unresolvable caller), root causes, the fix for each, and what is deliberately still open. | `backend/app/identity.py`<br/>`backend/app/almanac/seed_corpus.py`<br/>`firebase_cfg/firestore.rules`<br/>`tests/test_tenancy.py`<br/>`tests/test_demo_readonly.py` |
 
 ---
@@ -62,8 +64,22 @@ flowchart TB
 ## ⚡ Quick Verification & Test Commands
 
 ```bash
-# Run full backend unit & integration test suite (861 tests, 0 network dependency)
-pytest
+# Run full backend unit, integration & Sonic-Sky eval flywheel suite (0 network dependency)
+BG_ENVIRONMENT=local BG_WEATHER_OFFLINE=1 uv run --extra dev pytest -q
+
+# Verify strict Ruff lint/format and 0-error Mypy across backend + app.py
+uv run --extra dev ruff check . && uv run --extra dev ruff format --check .
+uv run --extra dev mypy backend app.py
+
+# Print the Sonic-Sky Golden Eval Flywheel scorecard (Markdown + JSON)
+BG_ENVIRONMENT=local BG_WEATHER_OFFLINE=1 uv run python -m tests.evals.eval_runner
+
+# Smoke-test What-If Sky Lab, Forecast Lookahead, Barograph Postcard & Nudge Diff
+curl -s -X POST http://localhost:8000/api/sky/simulate \
+  -H "Content-Type: application/json" \
+  -d '{"pressure_trend_6h": -0.85, "gust_variance": 0.9, "precip_intensity": 0.8, "theme_id": "petrichor"}' | jq
+curl -s "http://localhost:8000/api/sky/forecast?scenario=front_collapse" | jq
+curl -s -H "X-Barogroove-User: local-dev" http://localhost:8000/api/almanac/nudge-diff | jq
 
 # Check BigQuery QnA Agent & OLAP Cache status
 curl -s http://localhost:8000/api/almanac/qna/status | jq

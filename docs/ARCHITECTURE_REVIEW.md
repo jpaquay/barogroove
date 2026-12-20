@@ -107,3 +107,13 @@
 2. **Google Cloud Authentication Best Practices (ADC & Cloud Run Metadata Server)**: Prioritizing `google.auth.default()` and in-memory token reuse over spawning CLI subprocesses (`gcloud auth print-access-token`).
 3. **Python `asyncio` & FastAPI Concurrency Guidelines**: Offloading synchronous `urllib`/filesystem/BigQuery operations from `async def` handlers via `asyncio.to_thread()` to prevent single-worker Uvicorn event-loop starvation.
 4. **Flutter Performance & Accessibility Best Practices**: Isolating `CustomPaint` animations and complex canvases with `RepaintBoundary` layers and exposing composite visual instruments via `Semantics(container: true, label, value)` and `ExcludeSemantics`.
+
+---
+
+## 7. Wave 3 Release QA Sign-Off: Static Typing & Raised Eval Flywheel Gates (2026-12-20)
+
+| Quality Gate | Target | Verified Result | Notes |
+| :--- | :--- | :--- | :--- |
+| **Mypy (`backend` + `app.py`)** | `0 errors` across 95 source files | **PASS (0 errors)** | Cleared all 34 baseline errors across 15 modules; surfaced and fixed two silent runtime defects (`SessionRecord.turn_count` update in `backend/app/forge/engine.py` and missing `service="firebase-certs"` kwarg in `backend/app/firebase/auth.py`). |
+| **Sonic-Sky Golden Eval Flywheel** | Ratcheted Wave 3 thresholds | **PASS (91 offline forges)** | Enforces `mean_pearson_r >= 0.85` (actual `0.9346`), `min_pearson_r >= 0.45` (actual `0.6023`), 2-opt continuity `mean_adjacent_bpm_jump <= 12.0` (actual `7.30`), `max_adjacent_bpm_jump <= 45.0` (actual `36.00`), `mean_nearest >= 0.06` (actual `0.0741`), `squall` activation on gale+precip (`score=0.956`, `r=0.973`), and rationale 6h hPa inverse-scale accuracy `< 5%` relative error (`100%` match rate, max `4.76%`). |
+| **End-to-End Offline Route Smoke** | Wave 2/3 Sky, Lab & Almanac routes | **PASS** | Covered in both `tests/evals/test_barogroove_eval_flywheel.py` and `scripts/smoke_routes.py`: `POST /api/sky/simulate`, `GET /api/sky/forecast`, `POST /api/lab/postcard.svg`, `GET /api/almanac/nudge-diff`, and live `GET /api/almanac/retrospective`. |

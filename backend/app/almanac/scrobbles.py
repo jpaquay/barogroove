@@ -2031,9 +2031,8 @@ def _sync_scrobbles_from_lastfm_sync(
                 artist = str(artist_obj.get("name") or artist_obj.get("#text") or "Unknown Artist").strip()
                 track = str(raw.get("name") or "Unknown Track").strip()
                 album_obj = raw.get("album") or {}
-                album = (
-                    album_obj.get("#text") if isinstance(album_obj, dict) else str(album_obj or "")
-                ).strip() or None
+                album_raw = album_obj.get("#text") if isinstance(album_obj, dict) else album_obj
+                album = str(album_raw or "").strip() or None
                 loved = str(raw.get("loved", "0")) == "1"
 
                 anorm = _norm(artist)

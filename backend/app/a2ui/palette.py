@@ -451,7 +451,13 @@ def _assert_no_theme_drift() -> None:
     # introduced to kill, so it is an import-time error and not a UI surprise.
     if len(set(THEME_ICONS.values())) != len(THEME_ICONS):
         seen: set[str] = set()
-        clashes = sorted({t for t in THEME_ICONS.values() if t in seen or seen.add(t)})
+        dupes: set[str] = set()
+        for t in THEME_ICONS.values():
+            if t in seen:
+                dupes.add(t)
+            else:
+                seen.add(t)
+        clashes = sorted(dupes)
         raise RuntimeError(f"palette.THEME_ICONS reuses icon tokens across themes: {clashes}")
     if FALLBACK_THEME_ICON in set(THEME_ICONS.values()):
         raise RuntimeError(
@@ -495,7 +501,7 @@ def surface_properties_for(theme_id: str | None = None) -> dict[str, object]:
     canonical successor first, so an old client still gets the right tint.
     """
     canonical = resolve_theme_id(theme_id)
-    props = {
+    props: dict[str, object] = {
         "colorScheme": "light",
         "contrast": "high",
         "density": "comfortable",

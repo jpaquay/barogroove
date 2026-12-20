@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
@@ -349,7 +350,7 @@ class LastfmOracle:
 
         leaders = ranked[:_TAG_FETCH_ARTISTS]
         tag_results = await self._client.map_bounded(
-            [(lambda n=name: self._client.artist_get_top_tags(n)) for name, _ in leaders]
+            [functools.partial(self._client.artist_get_top_tags, name) for name, _ in leaders]
         )
 
         aggregate: dict[str, float] = {}
@@ -472,7 +473,7 @@ class LastfmOracle:
 
         out: list[tuple[Track, CandidateNote]] = []
         hop1 = await self._client.map_bounded(
-            [(lambda n=name: self._client.artist_get_similar(n, limit=18)) for name in seeds]
+            [functools.partial(self._client.artist_get_similar, name, limit=18) for name in seeds]
         )
 
         hop1_pairs: list[tuple[str, LastfmArtist]] = []
@@ -498,7 +499,10 @@ class LastfmOracle:
                 break
 
         hop2 = await self._client.map_bounded(
-            [(lambda n=artist.name: self._client.artist_get_similar(n, limit=10)) for _, artist in hop2_seeds]
+            [
+                functools.partial(self._client.artist_get_similar, artist.name, limit=10)
+                for _, artist in hop2_seeds
+            ]
         )
         hop2_pairs: list[tuple[str, LastfmArtist, float]] = []
         for (origin, mid), result in zip(hop2_seeds, hop2, strict=True):
@@ -519,17 +523,17 @@ class LastfmOracle:
         ]
         track_results = await self._client.map_bounded(
             [
-                (lambda n=artist.name: self._client.artist_get_top_tracks(n, limit=4))
+                functools.partial(self._client.artist_get_top_tracks, artist.name, limit=4)
                 for _, artist, _, _ in targets
             ]
         )
 
-        for (seed, artist, provenance, decay), result in zip(targets, track_results, strict=True):
-            if isinstance(result, BaseException):
-                self._degrade(f"artist stream: top tracks for {artist.name!r} failed ({result})")
+        for (seed, artist, provenance, decay), track_res in zip(targets, track_results, strict=True):
+            if isinstance(track_res, BaseException):
+                self._degrade(f"artist stream: top tracks for {artist.name!r} failed ({track_res})")
                 continue
             edge = artist.match if artist.match is not None else 0.5
-            for raw in result:
+            for raw in track_res:
                 # artist.getTopTracks does not return genre tags; never pass artist
                 # names to tag_affinity() (they are not tags and would score 0.0).
                 fit = 0.5 if corridor_tags else 1.0
@@ -572,7 +576,7 @@ class LastfmOracle:
             return []
 
         anchors = await self._client.map_bounded(
-            [(lambda n=name: self._client.artist_get_top_tracks(n, limit=2)) for name in seeds]
+            [functools.partial(self._client.artist_get_top_tracks, name, limit=2) for name in seeds]
         )
         pairs: list[LastfmTrack] = []
         for name, result in zip(seeds, anchors, strict=True):
@@ -582,7 +586,7 @@ class LastfmOracle:
             pairs.extend(result[:2])
 
         similar = await self._client.map_bounded(
-            [(lambda a=p.artist, t=p.name: self._client.track_get_similar(a, t, limit=12)) for p in pairs]
+            [functools.partial(self._client.track_get_similar, p.artist, p.name, limit=12) for p in pairs]
         )
 
         out: list[tuple[Track, CandidateNote]] = []
@@ -640,7 +644,7 @@ class LastfmOracle:
             return []
 
         results = await self._client.map_bounded(
-            [(lambda t=tag: self._client.tag_get_top_tracks(t, limit=50)) for tag, _ in queries]
+            [functools.partial(self._client.tag_get_top_tracks, tag, limit=50) for tag, _ in queries]
         )
 
         out: list[tuple[Track, CandidateNote]] = []

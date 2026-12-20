@@ -85,3 +85,17 @@
 ### 6.3 Isolating Public Mirror `deploy.yml` from Live Production
 - **Gotcha**: `jpaquay/myshippedpy` is the public open-source mirror, whereas live `bg.netdev.be` / `barogroove-api` in `barogroove-project` runs the private `jpaquay/barogroove` image (`bridge.py`, private IAM allowlist) and `myshippedpy` intentionally lacks WIF secrets and production approval reviewers.
 - **Pattern**: Keep `.github/workflows/deploy.yml` restricted to `workflow_dispatch:` (with `barogroove-project` default and `hosting:barogroove` multisite scoping in `deploy/deploy.sh`) so `push` events never overwrite live production or fail on missing credentials.
+
+---
+
+## 7. Full Mypy Cleanliness & Raised Eval Flywheel Learnings (2026-12-20)
+
+### 7.1 Strict `mypy backend app.py` Catches Silent Runtime Bugs Hidden by Broad `except` Blocks
+- **Gotcha**: Two mypy errors turned out to be real runtime bugs masked by broad `except Exception:` / `except TypeError:` fallbacks:
+  1. `backend/app/forge/engine.py` called `sess_rec.increment_turn()`, which did not exist on `SessionRecord` (silently swallowed, leaving `turn_count` at `0`).
+  2. `backend/app/firebase/auth.py` called `get_json(GOOGLE_SECURETOKEN_CERTS_URL, timeout=...)` without the required keyword-only `service` argument, causing both the primary call and its `except TypeError:` fallback to fail before falling through to blocking `urllib`.
+- **Pattern**: Keep `mypy backend app.py` at **0 errors** (using `functools.partial` instead of default-argument lambdas in `oracle.py`, explicit `dict[str, Any]` annotations for heterogeneous SQL/A2UI payloads, and Pydantic's documented `# type: ignore[prop-decorator]` on `@computed_field @property`).
+
+### 7.2 Calibrating Rationale Inverse-Scale Eval Matchers Against All Phrasing Templates
+- **Gotcha**: `tests/evals/eval_runner.py` initially reported a `7.14%` 6h hPa match rate even after `rationale.py` switched to the exact `atanh` inverse scale, because (a) its regex only matched 3 of the 6 phrasing templates in `rationale.py` (missing `"{hpa:.1f} hPa of build"`, `"{hpa:.1f} hPa has come off"`, and `"put on {hpa:.1f} hPa"`), and (b) it counted scenarios where pressure trend was not in the top-2 salient facts as misses.
+- **Pattern**: Match all phrasing variants for 6h pressure trend (excluding 7-day mean deviation sentences), evaluate relative error (`abs(mentioned - sky_hpa) / sky_hpa < 0.05`) whenever a 6h trend is emitted, and pair the matrix with a dedicated midday gale+precip window so `squall` activation is verified without sunset `gloaming` shadowing it.

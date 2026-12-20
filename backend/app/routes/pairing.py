@@ -587,7 +587,7 @@ async def current_user_id(
             resolved = value
             break
         if value is not None and hasattr(value, "uid"):
-            uid = value.uid
+            uid = getattr(value, "uid", None)
             if isinstance(uid, str) and uid:
                 resolved = uid
                 break
@@ -761,7 +761,7 @@ def _verify_iap_jwt(iap_jwt: str, expected_audience: str) -> str | None:
         return None
     try:
         from google.auth.transport import requests as google_requests  # noqa: PLC0415
-        from google.oauth2 import id_token  # noqa: PLC0415
+        from google.oauth2 import id_token  # type: ignore[import-not-found]  # noqa: PLC0415
 
         claims = id_token.verify_token(
             iap_jwt,
@@ -784,7 +784,7 @@ def _save_secret_to_gcp(project_id: str, secret_id: str, value: str) -> bool:
     if not project_id or not value:
         return False
     try:
-        from google.cloud import secretmanager  # type: ignore[import-untyped]
+        from google.cloud import secretmanager
 
         client = secretmanager.SecretManagerServiceClient()
         parent = f"projects/{project_id}/secrets/{secret_id}"
