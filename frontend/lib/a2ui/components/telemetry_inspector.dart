@@ -25,6 +25,7 @@ class TelemetryInspectorA2uiWidget extends StatelessWidget {
     );
 
     final int totalCalls = (node.number('totalCalls') ??
+            node.number('totalAiCalls') ??
             node.number('total_ai_calls') ??
             0)
         .round();

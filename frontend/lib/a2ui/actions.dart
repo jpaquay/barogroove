@@ -38,6 +38,7 @@ final class A2uiAction {
     required this.actionId,
     this.payload = const <String, DynamicValue>{},
     this.confirm,
+    this.sendDataModel,
   });
 
   final String actionId;
@@ -49,6 +50,9 @@ final class A2uiAction {
   /// Optional confirmation prompt. If the agent sets it we show a dialog
   /// before firing — the agent, not the client, decides what is destructive.
   final String? confirm;
+
+  /// Optional per-action override for attaching the surface data model.
+  final bool? sendDataModel;
 
   static A2uiAction? parse(Object? raw) {
     final JsonMap? map = asJsonMap(raw);
@@ -64,8 +68,9 @@ final class A2uiAction {
     if (id == null) return null;
 
     final Map<String, DynamicValue> payload = <String, DynamicValue>{};
-    final JsonMap? rawPayload =
-        asJsonMap(map['payload']) ?? asJsonMap(map['parameters']);
+    final JsonMap? rawPayload = asJsonMap(map['payload']) ??
+        asJsonMap(map['context']) ??
+        asJsonMap(map['parameters']);
     if (rawPayload != null) {
       for (final MapEntry<String, Object?> e in rawPayload.entries) {
         final DynamicValue? v = DynamicValue.parse(e.value);
@@ -78,6 +83,7 @@ final class A2uiAction {
       payload: payload,
       confirm: asStringOrNull(map['confirm']) ??
           asStringOrNull(map['confirmation']),
+      sendDataModel: asBoolOrNull(map['sendDataModel']),
     );
   }
 }

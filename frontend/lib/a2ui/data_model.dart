@@ -296,6 +296,12 @@ class SurfaceDataModel extends ChangeNotifier {
     _recordWrite(JsonPointer.root);
   }
 
+  /// Returns a shallow snapshot of the root document when it is a JSON object.
+  JsonMap? snapshot() {
+    final JsonMap? m = asJsonMap(_root);
+    return m == null ? null : Map<String, Object?>.of(m);
+  }
+
   /// A model scoped to a subtree, used for `ChildList` template expansion:
   /// each generated row sees the element as its `.` context while still being
   /// able to reach absolute pointers.
@@ -344,10 +350,21 @@ final class ScopedDataModel {
     ).canonical;
   }
 
-  PointerLookup resolveEntry(String pointer) =>
-      model.resolveEntry(absolute(pointer));
+  PointerLookup resolveEntry(String pointer) {
+    final PointerLookup direct = model.resolveEntry(absolute(pointer));
+    if (direct.found || base.isRoot || !pointer.startsWith('/')) {
+      return direct;
+    }
+    // Template prototypes emitted by the backend address item fields with a
+    // leading slash (e.g. `{"path": "/name"}` inside `/themes/items/0`). If
+    // that pointer is absent at the surface root, resolve it relative to the
+    // item scope so both A2UI conventions work cleanly.
+    final String relative = pointer.substring(1);
+    if (relative.isEmpty) return direct;
+    return model.resolveEntry(absolute(relative));
+  }
 
-  Object? resolve(String pointer) => model.resolve(absolute(pointer));
+  Object? resolve(String pointer) => resolveEntry(pointer).value;
 
   ScopedDataModel index(int i) => ScopedDataModel(model, base.index(i));
 }

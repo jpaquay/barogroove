@@ -52,6 +52,7 @@ abstract interface class A2uiHost {
     A2uiAction action,
     ScopedDataModel scope, {
     String? componentId,
+    BuildContext? context,
   });
 
   /// True while an action round trip is in flight. Components use it to
@@ -237,7 +238,12 @@ final class A2uiNode {
     final A2uiAction? a = action(key);
     if (a == null) return null;
     if (host.busy) return null;
-    return () => host.fireAction(a, scope, componentId: component.id);
+    return () => host.fireAction(
+          a,
+          scope,
+          componentId: component.id,
+          context: context,
+        );
   }
 
   /// Fires an action with extra payload resolved at the call site — used by
@@ -255,9 +261,11 @@ final class A2uiNode {
                   e.key: DynamicValue.literal(e.value),
               },
               confirm: action.confirm,
+              sendDataModel: action.sendDataModel,
             ),
       scope,
       componentId: component.id,
+      context: context,
     );
   }
 }
@@ -595,6 +603,8 @@ Map<String, A2uiComponentBuilder> basicComponents() =>
           child: Text(label, style: n.text.labelSmall),
         );
       },
+      'Stack': _buildStack,
+      'Notice': _buildNotice,
     };
 
 CrossAxisAlignment _crossAxis(String? v) => switch (v) {
@@ -626,16 +636,581 @@ List<Widget> _spaced(List<Widget> children, double gap, Axis axis) {
   return out;
 }
 
+const Set<String> _signedSkyDims = <String>{
+  'pressure_trend_6h',
+  'pressure_norm_deviation',
+  'temp_norm_deviation',
+  'daylight_delta',
+};
+
+double _spaceToken(A2uiNode n, String key, {required double fallback}) {
+  final String? token = n.component.constString(key);
+  return switch (token) {
+    'none' => 0.0,
+    'xs' => BgSpace.xs,
+    'sm' => BgSpace.sm,
+    'md' => BgSpace.md,
+    'lg' => BgSpace.lg,
+    'xl' || 'section' => BgSpace.xl,
+    'xxl' => BgSpace.xxl,
+    _ => n.numberOr(key, fallback),
+  };
+}
+
+Widget _buildStack(A2uiNode n) {
+  final String direction = n.component.constString('direction') ?? 'vertical';
+  final double gap = _spaceToken(n, 'gap', fallback: BgSpace.md);
+  final double pad = _spaceToken(n, 'padding', fallback: 0.0);
+  final double? maxWidth = n.number('maxWidth');
+  final String? heading = n.string('heading');
+  final String? subheading = n.string('subheading');
+  final List<Widget> children = n.childrenOf();
+
+  final Widget content = direction == 'horizontal'
+      ? Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: _spaced(children, gap, Axis.horizontal),
+        )
+      : Column(
+          crossAxisAlignment: _crossAxis(n.component.constString('align')),
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (heading != null && heading.isNotEmpty) ...<Widget>[
+              Text(
+                heading,
+                style: n.text.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              if (subheading != null && subheading.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 4),
+                Text(
+                  subheading,
+                  style: n.text.bodyMedium?.copyWith(
+                    color: n.colors.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              const SizedBox(height: BgSpace.md),
+            ],
+            ..._spaced(children, gap, Axis.vertical),
+          ],
+        );
+
+  Widget result = pad > 0 ? Padding(padding: EdgeInsets.all(pad), child: content) : content;
+  if (maxWidth != null && maxWidth > 0) {
+    result = Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: result,
+      ),
+    );
+  }
+  return result;
+}
+
+Widget _buildNotice(A2uiNode n) {
+  final String toneKey = n.stringOr('tone', 'info');
+  final Color accent = switch (toneKey) {
+    'critical' || 'error' => n.colors.error,
+    'warning' || 'warn' => BgPalette.warn,
+    'positive' || 'ok' => BgPalette.ok,
+    _ => n.colors.primary,
+  };
+  final String title = n.stringOr('title', 'Notice');
+  final String message = n.stringOr('message', '');
+  final String? detail = n.string('detail');
+  final List<String> degraded = n.strings('degraded');
+  final VoidCallback? onRetry = n.onTap('onRetry') ?? n.onTap('action');
+
+  return Semantics(
+    liveRegion: true,
+    child: Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: n.colors.surfaceContainerLow,
+        borderRadius: BgSpace.brSm,
+        border: Border.all(color: n.colors.outlineVariant),
+      ),
+      child: ClipRRect(
+        borderRadius: BgSpace.brSm,
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              SizedBox(width: 3, child: ColoredBox(color: accent)),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.all(BgSpace.lg),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        title,
+                        style: n.text.titleMedium?.copyWith(
+                          color: accent,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      if (message.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: BgSpace.xs),
+                        Text(message, style: n.text.bodyMedium),
+                      ],
+                      if (detail != null && detail.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: BgSpace.xs),
+                        Text(
+                          detail,
+                          style: n.text.bodySmall?.copyWith(
+                            color: n.colors.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                      if (degraded.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: BgSpace.sm),
+                        for (final String note in degraded)
+                          Text(
+                            '• $note',
+                            style: n.text.bodySmall?.copyWith(
+                              color: n.colors.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                      if (onRetry != null) ...<Widget>[
+                        const SizedBox(height: BgSpace.md),
+                        OutlinedButton(
+                          onPressed: onRetry,
+                          child: const Text('Retry'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _buildSkyDial(A2uiNode n) {
+  if (n.map('vector') != null || n.map('sky') != null) {
+    return SkyDialComponent(node: n);
+  }
+  final bool hasRawShape = n.component.properties.containsKey('heroDimension') ||
+      n.component.properties.containsKey('spokes');
+  if (!hasRawShape) {
+    return SkyDialComponent(node: n);
+  }
+
+  final ChildList spokes = n.component.children('spokes');
+  final String dimsPath =
+      spokes.isTemplate ? spokes.templatePath! : '/sky/dimensions';
+  final List<Object?> dims =
+      asJsonList(n.scope.resolve(dimsPath)) ?? const <Object?>[];
+
+  final JsonMap vector = <String, Object?>{
+    'stale': n.boolean('stale'),
+    'notes': n.strings('notes'),
+  };
+  final String? observedAt = n.string('observedAt') ?? n.string('observed_at');
+  if (observedAt != null && observedAt.isNotEmpty) {
+    vector['observed_at'] = observedAt;
+  }
+  for (final Object? rawDim in dims) {
+    final JsonMap? d = asJsonMap(rawDim);
+    if (d == null) continue;
+    final String? dimId = asStringOrNull(d['dimensionId']);
+    if (dimId == null || dimId.isEmpty) continue;
+    final Object? rawVal = _signedSkyDims.contains(dimId)
+        ? (d['signed'] ?? d['value'])
+        : (d['value'] ?? d['signed']);
+    vector[dimId] = asDoubleOrNull(rawVal) ?? 0.0;
+  }
+
+  final String title = n.string('title') ??
+      n.string('heroLabel') ??
+      asStringOrNull(n.scope.resolve('/sky/heading')) ??
+      'SKY READING';
+
+  final A2uiComponent adapted = A2uiComponent(
+    id: n.component.id,
+    type: n.component.type,
+    properties: <String, Object?>{
+      ...n.component.properties,
+      'vector': vector,
+      'title': title,
+    },
+    raw: n.component.raw,
+  );
+  return SkyDialComponent(
+    node: A2uiNode(
+      component: adapted,
+      scope: n.scope,
+      host: n.host,
+      context: n.context,
+    ),
+  );
+}
+
+Widget _buildSkyDialSpoke(A2uiNode n) {
+  final String label = n.stringOr('label', n.stringOr('dimensionId', 'Dimension'));
+  final double rawVal = n.number('signed') ?? n.number('value') ?? 0.0;
+  final String unit = n.stringOr('unit', '');
+  final String display = n.stringOr(
+    'display',
+    unit.isEmpty ? rawVal.toStringAsFixed(2) : '${rawVal.toStringAsFixed(2)} $unit',
+  );
+  final String tier = n.stringOr('tier', 'derivative');
+  final double progress = (n.number('value') ?? rawVal.abs()).clamp(0.0, 1.0);
+  final VoidCallback? onTap = n.onTap('onTap') ?? n.onTap('action');
+
+  return InkWell(
+    onTap: onTap,
+    borderRadius: BgSpace.brSm,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: BgSpace.md,
+        vertical: BgSpace.sm,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  label,
+                  style: tier == 'state'
+                      ? n.text.bodySmall?.copyWith(color: n.colors.onSurfaceVariant)
+                      : n.text.bodyMedium,
+                ),
+              ),
+              Text(
+                display,
+                style: n.text.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+              ),
+            ],
+          ),
+          const SizedBox(height: BgSpace.xs),
+          ClipRRect(
+            borderRadius: BgSpace.brSm,
+            child: LinearProgressIndicator(
+              value: progress,
+              minHeight: tier == 'hero' ? 6 : 4,
+              backgroundColor: n.colors.surfaceContainerHighest,
+              valueColor: AlwaysStoppedAnimation<Color>(
+                tier == 'state' ? n.colors.onSurfaceVariant : n.colors.primary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+Widget _buildThemeChip(A2uiNode n) {
+  final String name = n.stringOr('name', n.stringOr('themeId', 'Theme'));
+  final String? tagline = n.string('tagline');
+  final String? iconToken = n.string('icon');
+  final bool selected = n.boolean('selected');
+  final String? swatchHex = n.string('swatchAccent');
+  final Color accent = swatchHex != null
+      ? BgTheme.parseHex(swatchHex, fallback: n.colors.primary)
+      : n.colors.primary;
+  final VoidCallback? onSelect = n.onTap('onSelect') ?? n.onTap('action');
+
+  return Material(
+    color: selected ? accent.withValues(alpha: 0.12) : n.colors.surface,
+    borderRadius: BgSpace.brSm,
+    child: InkWell(
+      onTap: onSelect,
+      borderRadius: BgSpace.brSm,
+      child: Container(
+        padding: const EdgeInsets.all(BgSpace.md),
+        decoration: BoxDecoration(
+          borderRadius: BgSpace.brSm,
+          border: Border.all(
+            color: selected ? accent : n.colors.outlineVariant,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(themeIconForToken(iconToken), size: 18, color: accent),
+            const SizedBox(width: BgSpace.sm),
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    name,
+                    style: n.text.titleSmall?.copyWith(
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                    ),
+                  ),
+                  if (tagline != null && tagline.isNotEmpty)
+                    Text(
+                      tagline,
+                      style: n.text.bodySmall?.copyWith(
+                        color: n.colors.onSurfaceVariant,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _buildGenreOption(A2uiNode n) {
+  final String name = n.stringOr('name', n.stringOr('genreId', 'Genre'));
+  final String? description = n.string('description');
+  final List<String> tags = n.strings('tags');
+  final bool selected = n.boolean('selected');
+  final VoidCallback? onSelect = n.onTap('onSelect') ?? n.onTap('action');
+
+  return Material(
+    color: selected
+        ? n.colors.primaryContainer.withValues(alpha: 0.35)
+        : n.colors.surface,
+    borderRadius: BgSpace.brSm,
+    child: InkWell(
+      onTap: onSelect,
+      borderRadius: BgSpace.brSm,
+      child: Container(
+        padding: const EdgeInsets.all(BgSpace.md),
+        decoration: BoxDecoration(
+          borderRadius: BgSpace.brSm,
+          border: Border.all(
+            color: selected ? n.colors.primary : n.colors.outlineVariant,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Text(
+              name,
+              style: n.text.titleSmall?.copyWith(
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+              ),
+            ),
+            if (description != null && description.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 2),
+              Text(
+                description,
+                style: n.text.bodySmall?.copyWith(
+                  color: n.colors.onSurfaceVariant,
+                ),
+              ),
+            ],
+            if (tags.isNotEmpty) ...<Widget>[
+              const SizedBox(height: BgSpace.xs),
+              Wrap(
+                spacing: BgSpace.xs,
+                runSpacing: BgSpace.xs,
+                children: <Widget>[
+                  for (final String tag in tags.take(4))
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: BgSpace.sm,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: n.colors.surfaceContainer,
+                        borderRadius: BgSpace.brSm,
+                      ),
+                      child: Text(tag, style: n.text.labelSmall),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _buildTrackRow(A2uiNode n) {
+  final String title = n.stringOr('title', 'Untitled');
+  final String artist = n.stringOr('artist', 'Unknown artist');
+  final String roleLabel =
+      n.stringOr('roleLabel', TrackRole.from(n.string('role')).label);
+  final String? durationDisplay = n.string('durationDisplay');
+  final String? why = n.string('why');
+  final bool loved = n.boolean('loved');
+  final bool skipped = n.boolean('skipped');
+  final VoidCallback? onOpen = n.onTap('onOpen') ?? n.onTap('action');
+  final VoidCallback? onLove = n.onTap('onLove');
+  final VoidCallback? onSkip = n.onTap('onSkip');
+
+  return InkWell(
+    onTap: onOpen,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: BgSpace.lg,
+        vertical: BgSpace.md,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: BgSpace.sm,
+              vertical: 2,
+            ),
+            decoration: BoxDecoration(
+              color: n.colors.surfaceContainer,
+              borderRadius: BgSpace.brSm,
+              border: Border.all(color: n.colors.outlineVariant),
+            ),
+            child: Text(roleLabel, style: n.text.labelSmall),
+          ),
+          const SizedBox(width: BgSpace.md),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(title, style: n.text.titleSmall),
+                Text(
+                  artist,
+                  style: n.text.bodySmall?.copyWith(
+                    color: n.colors.onSurfaceVariant,
+                  ),
+                ),
+                if (why != null && why.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 2),
+                  Text(
+                    why,
+                    style: n.text.bodySmall,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (durationDisplay != null && durationDisplay.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: BgSpace.sm),
+              child: Text(durationDisplay, style: n.text.labelSmall),
+            ),
+          if (onLove != null)
+            IconButton(
+              icon: Icon(
+                loved ? Icons.favorite : Icons.favorite_border,
+                size: 18,
+              ),
+              tooltip: 'Love track',
+              onPressed: onLove,
+            ),
+          if (onSkip != null)
+            IconButton(
+              icon: Icon(
+                skipped ? Icons.skip_next : Icons.skip_next_outlined,
+                size: 18,
+              ),
+              tooltip: 'Skip track',
+              onPressed: onSkip,
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
+Widget _buildAlmanacEntry(A2uiNode n) {
+  final String title = n.stringOr('title', n.stringOr('headline', 'Untitled set'));
+  final String? subtitle = n.string('subtitle') ?? n.string('headline');
+  final String? createdLabel = n.string('createdLabel') ?? n.string('createdAt');
+  final String? themeName = n.string('themeName');
+  final String? badge = n.string('badge');
+  final int trackCount = (n.number('trackCount') ?? 0).round();
+  final VoidCallback? onOpen = n.onTap('onOpen') ?? n.onTap('action');
+
+  return Material(
+    color: n.colors.surface,
+    borderRadius: BgSpace.brSm,
+    child: InkWell(
+      onTap: onOpen,
+      borderRadius: BgSpace.brSm,
+      child: Container(
+        padding: const EdgeInsets.all(BgSpace.lg),
+        decoration: BoxDecoration(
+          borderRadius: BgSpace.brSm,
+          border: Border.all(color: n.colors.outlineVariant),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(title, style: n.text.titleMedium),
+                ),
+                if (createdLabel != null && createdLabel.isNotEmpty)
+                  Text(
+                    createdLabel,
+                    style: n.text.labelSmall?.copyWith(
+                      color: n.colors.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+            if (subtitle != null && subtitle.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 2),
+              Text(subtitle, style: n.text.bodySmall),
+            ],
+            const SizedBox(height: BgSpace.sm),
+            Wrap(
+              spacing: BgSpace.xs,
+              runSpacing: BgSpace.xs,
+              children: <Widget>[
+                if (themeName != null && themeName.isNotEmpty)
+                  Text(themeName, style: n.text.labelSmall),
+                if (trackCount > 0)
+                  Text('$trackCount tracks', style: n.text.labelSmall),
+                if (badge != null && badge.isNotEmpty)
+                  Text(badge, style: n.text.labelSmall),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 /// The full BAROGROOVE catalog: A2UI primitives plus the domain components
 /// declared by the Python side, including live AI Telemetry Inspector nodes.
 A2uiCatalog buildBarogrooveCatalog() =>
     A2uiCatalog(basicComponents()).merge(<String, A2uiComponentBuilder>{
-      'SkyDial': (A2uiNode n) => SkyDialComponent(node: n),
+      'SkyDial': _buildSkyDial,
+      'SkyDialSpoke': _buildSkyDialSpoke,
       'ThemeChips': (A2uiNode n) => ThemeChipsComponent(node: n),
+      'ThemeChip': _buildThemeChip,
       'GenreCorridor': (A2uiNode n) => GenreCorridorComponent(node: n),
+      'GenreOption': _buildGenreOption,
       'TrackList': (A2uiNode n) => TrackListComponent(node: n),
+      'TrackRow': _buildTrackRow,
       'RationaleCard': (A2uiNode n) => RationaleCardComponent(node: n),
       'AlmanacTimeline': (A2uiNode n) => AlmanacTimelineComponent(node: n),
+      'AlmanacEntry': _buildAlmanacEntry,
       'TelemetryInspector': (A2uiNode n) => TelemetryInspectorA2uiWidget(node: n),
       'TelemetryEntry': (A2uiNode n) => TelemetryEntryA2uiWidget(node: n),
     });

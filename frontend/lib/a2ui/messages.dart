@@ -302,7 +302,10 @@ final class ChildList {
     final JsonMap? map = asJsonMap(raw);
     if (map == null) return empty;
 
-    final JsonMap? template = asJsonMap(map['template']);
+    final JsonMap? template = asJsonMap(map['template']) ??
+        (map.containsKey('componentId') || map.containsKey('dataBinding')
+            ? map
+            : null);
     if (template != null) {
       final String? componentId = asStringOrNull(template['componentId']) ??
           asStringOrNull(template['component']) ??
@@ -316,7 +319,7 @@ final class ChildList {
           templatePath: path,
         );
       }
-      return empty;
+      if (map.containsKey('template')) return empty;
     }
 
     final List<Object?>? explicit =
@@ -601,6 +604,7 @@ sealed class A2uiMessage {
         return CreateSurface(
           surfaceId: surfaceId,
           catalogUri: asStringOrNull(body['catalogUri']) ??
+              asStringOrNull(body['catalogId']) ??
               asStringOrNull(body['catalog']),
           surfaceProperties: SurfaceProperties.parse(
             body['surfaceProperties'] ?? body['theme'],
@@ -610,6 +614,7 @@ sealed class A2uiMessage {
           components: _components(body['components']),
           initialDataModel: asJsonMap(body['dataModel']) ??
               asJsonMap(body['contents']),
+          sendDataModel: asBoolOrNull(body['sendDataModel']) ?? false,
         );
 
       case 'updateComponents':
@@ -690,6 +695,7 @@ final class CreateSurface extends A2uiMessage {
     required this.components,
     this.catalogUri,
     this.initialDataModel,
+    this.sendDataModel = false,
   });
 
   final String? catalogUri;
@@ -698,6 +704,10 @@ final class CreateSurface extends A2uiMessage {
   /// v1.0 single-message instantiation: components may ride along here.
   final List<A2uiComponent> components;
   final JsonMap? initialDataModel;
+
+  /// When true, outbound renderer -> agent actions attach the surface's
+  /// current data model snapshot so the agent can act on client state.
+  final bool sendDataModel;
 }
 
 /// Adds or replaces components by id. Ids not mentioned are left alone.
@@ -799,12 +809,14 @@ final class ActionResponse extends RendererMessage {
     required this.actionId,
     this.componentId,
     this.payload = const <String, Object?>{},
+    this.dataModel,
     this.timestamp,
   });
 
   final String actionId;
   final String? componentId;
   final JsonMap payload;
+  final JsonMap? dataModel;
   final DateTime? timestamp;
 
   @override
@@ -814,6 +826,7 @@ final class ActionResponse extends RendererMessage {
           'actionId': actionId,
           if (componentId != null) 'sourceComponentId': componentId,
           'payload': payload,
+          if (dataModel != null) 'dataModel': dataModel,
           'timestamp':
               (timestamp ?? DateTime.now().toUtc()).toIso8601String(),
         },
@@ -828,11 +841,13 @@ final class CallAgentFunction extends RendererMessage {
     required this.functionCallId,
     required this.name,
     this.parameters = const <String, Object?>{},
+    this.dataModel,
   });
 
   final String functionCallId;
   final String name;
   final JsonMap parameters;
+  final JsonMap? dataModel;
 
   @override
   JsonMap toJson() => <String, Object?>{
@@ -841,6 +856,7 @@ final class CallAgentFunction extends RendererMessage {
           'functionCallId': functionCallId,
           'name': name,
           'parameters': parameters,
+          if (dataModel != null) 'dataModel': dataModel,
         },
       };
 }

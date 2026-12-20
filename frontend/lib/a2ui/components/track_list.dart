@@ -179,10 +179,14 @@ class _TrackRowState extends ConsumerState<_TrackRow> {
     final String? why = asStringOrNull(scored['why']);
     final TrackRole role = TrackRole.from(asStringOrNull(scored['role']));
     final double? score = asDoubleOrNull(scored['score']);
-    final String? spotifyUri = asStringOrNull(inner['spotify_uri']);
-    final String? lastfmUrl = asStringOrNull(inner['lastfm_url']);
-    final String? trackKey =
-        asStringOrNull(scored['track_key']) ?? spotifyUri ?? lastfmUrl;
+    final String? spotifyUri = asStringOrNull(inner['spotify_uri']) ??
+        asStringOrNull(inner['spotifyUri']);
+    final String? lastfmUrl = asStringOrNull(inner['lastfm_url']) ??
+        asStringOrNull(inner['lastfmUrl']);
+    final String? trackKey = asStringOrNull(scored['track_key']) ??
+        asStringOrNull(scored['trackKey']) ??
+        spotifyUri ??
+        lastfmUrl;
 
     final ActivePlayerTrack? active = ref.watch(activePlayerTrackProvider);
     final bool isPlayingThis =

@@ -84,7 +84,9 @@ class GenreCorridorComponent extends StatelessWidget {
                     child: _CorridorRow(
                       node: node,
                       corridor: corridor,
-                      selected: asStringOrNull(corridor['id']) == selectedId,
+                      selected: (asStringOrNull(corridor['id']) ??
+                              asStringOrNull(corridor['genreId'])) ==
+                          selectedId,
                     ),
                   ),
               ],
@@ -112,7 +114,9 @@ class _CorridorRow extends StatelessWidget {
     final ColorScheme colors = node.colors;
     final TextTheme text = node.text;
 
-    final String id = asStringOrNull(corridor['id']) ?? '';
+    final String id = asStringOrNull(corridor['id']) ??
+        asStringOrNull(corridor['genreId']) ??
+        '';
     final String name = asStringOrNull(corridor['name']) ?? id;
     final String? description = asStringOrNull(corridor['description']);
     final double anchor =

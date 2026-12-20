@@ -95,6 +95,16 @@ const Size _viewport = Size(1600, 8000);
 /// across surfaces so a type that stops being emitted anywhere is noticed.
 final Set<String> _exercised = <String>{};
 
+const List<String> _allRenderSurfaces = <String>[
+  'sky',
+  'themes',
+  'playlist',
+  'rationale',
+  'almanac',
+  'telemetry',
+  'error',
+];
+
 const List<String> _surfaces = <String>[
   'sky',
   'themes',
@@ -146,60 +156,62 @@ void main() {
   });
 
   // ==========================================================================
-  group('the published shape renders with no missing data', () {
-    for (final String surface in _surfaces) {
-      testWidgets(surface, (WidgetTester tester) async {
-        final List<String> degradations = <String>[];
-        A2uiPlaceholder.debugOnDegrade = (A2uiPlaceholder p) {
-          final String line = '${p.title} — ${p.detail}';
-          if (!degradations.contains(line)) degradations.add(line);
-        };
+  group('both raw (MCP) and flutter shapes render with no missing data', () {
+    for (final String surface in _allRenderSurfaces) {
+      for (final String shape in <String>['raw', 'flutter']) {
+        testWidgets('$surface/$shape', (WidgetTester tester) async {
+          final List<String> degradations = <String>[];
+          A2uiPlaceholder.debugOnDegrade = (A2uiPlaceholder p) {
+            final String line = '${p.title} — ${p.detail}';
+            if (!degradations.contains(line)) degradations.add(line);
+          };
 
-        tester.view.physicalSize = _viewport;
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
+          tester.view.physicalSize = _viewport;
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.reset);
 
-        final List<A2uiMessage> messages =
-            A2uiMessage.parseBatch(_envelopes(fixtures, surface, 'flutter'));
-        final A2uiSurfaceController controller = A2uiSurfaceController(
-          surfaceId: surface,
-          catalog: buildBarogrooveCatalog(),
-        )..applyAll(messages);
+          final List<A2uiMessage> messages =
+              A2uiMessage.parseBatch(_envelopes(fixtures, surface, shape));
+          final A2uiSurfaceController controller = A2uiSurfaceController(
+            surfaceId: surface,
+            catalog: buildBarogrooveCatalog(),
+          )..applyAll(messages);
 
-        expect(
-          controller.issues.map((SurfaceIssue i) => i.summary).toList(),
-          isEmpty,
-          reason: '$surface/flutter produced message-level issues',
-        );
-        expect(controller.hasRoot, isTrue,
-            reason: '$surface/flutter has no component with id "root"');
+          expect(
+            controller.issues.map((SurfaceIssue i) => i.summary).toList(),
+            isEmpty,
+            reason: '$surface/$shape produced message-level issues',
+          );
+          expect(controller.hasRoot, isTrue,
+              reason: '$surface/$shape has no component with id "root"');
 
-        await tester.pumpWidget(
-          ProviderScope(
-            child: MaterialApp(
-              home: Scaffold(
-                body: SingleChildScrollView(
-                  child: A2uiSurfaceView(controller: controller),
+          await tester.pumpWidget(
+            ProviderScope(
+              child: MaterialApp(
+                home: Scaffold(
+                  body: SingleChildScrollView(
+                    child: A2uiSurfaceView(controller: controller),
+                  ),
                 ),
               ),
             ),
-          ),
-        );
-        await tester.pumpAndSettle();
+          );
+          await tester.pumpAndSettle();
 
-        expect(
-          degradations,
-          isEmpty,
-          reason: '$surface/flutter degraded ${degradations.length} '
-              'component(s):\n'
-              '${degradations.map((String d) => '  - $d').join('\n')}\n\n'
-              'Each line is a component the renderer could not bind against '
-              'the payload the backend actually serves. Fix it at the layer '
-              'that owns it: a missing or misnamed property is a surface- '
-              'builder bug, an unknown component type is a catalog bug. Do '
-              'not "fix" it by teaching the widget one more spelling.',
-        );
-      });
+          expect(
+            degradations,
+            isEmpty,
+            reason: '$surface/$shape degraded ${degradations.length} '
+                'component(s):\n'
+                '${degradations.map((String d) => '  - $d').join('\n')}\n\n'
+                'Each line is a component the renderer could not bind against '
+                'the payload the backend actually serves. Fix it at the layer '
+                'that owns it: a missing or misnamed property is a surface- '
+                'builder bug, an unknown component type is a catalog bug. Do '
+                'not "fix" it by teaching the widget one more spelling.',
+          );
+        });
+      }
     }
   });
 

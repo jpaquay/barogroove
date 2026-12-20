@@ -34,20 +34,40 @@ class RationaleCardComponent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final JsonMap? r = node.map('rationale') ?? node.map('value');
-    if (r == null) {
+    final bool hasFlat = node.component.properties.containsKey('headline') ||
+        node.component.properties.containsKey('body');
+    if (r == null && !hasFlat) {
       return A2uiPlaceholder.binding(
         componentId: node.id,
         detail: 'no Rationale bound to "rationale"',
       );
     }
 
-    final String headline = asStringOrNull(r['headline']) ?? 'No reading';
-    final String body = asStringOrNull(r['body']) ?? '';
-    final List<String> skyReading = asStringList(r['sky_reading']);
-    final List<String> sonicMoves = asStringList(r['sonic_moves']);
-    final String? tasteNote = asStringOrNull(r['taste_note']);
-    final double? confidence = asDoubleOrNull(r['confidence']);
-    final List<String> degraded = asStringList(r['degraded']);
+    final String headline = (r != null
+            ? asStringOrNull(r['headline'])
+            : node.string('headline')) ??
+        'No reading';
+    final String body =
+        (r != null ? asStringOrNull(r['body']) : node.string('body')) ?? '';
+    final List<String> skyReading = r != null
+        ? (asStringList(r['sky_reading']).isNotEmpty
+            ? asStringList(r['sky_reading'])
+            : asStringList(r['skyReading']))
+        : node.strings('skyReading');
+    final List<String> sonicMoves = r != null
+        ? (asStringList(r['sonic_moves']).isNotEmpty
+            ? asStringList(r['sonic_moves'])
+            : asStringList(r['sonicMoves']))
+        : node.strings('sonicMoves');
+    final String? tasteNote = r != null
+        ? (asStringOrNull(r['taste_note']) ?? asStringOrNull(r['tasteNote']))
+        : node.string('tasteNote');
+    final double? confidence = r != null
+        ? asDoubleOrNull(r['confidence'])
+        : node.number('confidence');
+    final List<String> degraded = r != null
+        ? asStringList(r['degraded'])
+        : node.strings('degraded');
 
     final ColorScheme colors = node.colors;
     final TextTheme text = node.text;

@@ -42,6 +42,12 @@ export 'catalog.dart' show buildBarogrooveCatalog;
 /// A renderer-side function the agent may invoke via `callRendererFunction`.
 typedef RendererFunction = FutureOr<Object?> Function(JsonMap parameters);
 
+/// Callback used to confirm destructive/write actions before dispatching.
+typedef ActionConfirmHandler = Future<bool> Function(
+  BuildContext? context,
+  String prompt,
+);
+
 /// A non-fatal problem encountered while applying messages.
 @immutable
 final class SurfaceIssue {
@@ -61,17 +67,28 @@ class A2uiSurfaceController extends ChangeNotifier implements A2uiHost {
     required A2uiCatalog catalog,
     A2uiActionDispatcher? dispatcher,
     Map<String, RendererFunction>? rendererFunctions,
+    ActionConfirmHandler? confirmAction,
+    void Function(int position, {bool flash})? onScrollToTrack,
   })  : _catalog = catalog,
         _dispatcher = dispatcher,
+        _confirmAction = confirmAction,
+        _onScrollToTrack = onScrollToTrack,
         _rendererFunctions = <String, RendererFunction>{
           ...?rendererFunctions,
-        };
+        } {
+    _rendererFunctions.putIfAbsent(
+      'barogroove.scrollToTrack',
+      () => _defaultScrollToTrack,
+    );
+  }
 
   @override
   final String surfaceId;
 
   final A2uiCatalog _catalog;
   final A2uiActionDispatcher? _dispatcher;
+  final ActionConfirmHandler? _confirmAction;
+  final void Function(int position, {bool flash})? _onScrollToTrack;
   final Map<String, RendererFunction> _rendererFunctions;
   final CallIdGenerator _callIds = CallIdGenerator();
 
@@ -88,12 +105,21 @@ class A2uiSurfaceController extends ChangeNotifier implements A2uiHost {
   SurfaceProperties _surfaceProperties = SurfaceProperties.none;
   bool _created = false;
   bool _deleted = false;
+  bool _sendDataModel = false;
+  int? _highlightedTrackPosition;
   int _busyCount = 0;
 
   /// Ids currently on the build stack, for cycle detection.
   final Set<String> _building = <String>{};
 
   SurfaceProperties get surfaceProperties => _surfaceProperties;
+
+  /// True when `createSurface.sendDataModel == true` and outbound actions
+  /// should attach a snapshot of [dataModel].
+  bool get sendDataModel => _sendDataModel;
+
+  /// Most recent track position highlighted by `barogroove.scrollToTrack`.
+  int? get highlightedTrackPosition => _highlightedTrackPosition;
 
   /// True once a `createSurface` has been seen. Before that the view shows a
   /// neutral empty state rather than "missing root", because "the stream has
@@ -145,6 +171,8 @@ class A2uiSurfaceController extends ChangeNotifier implements A2uiHost {
         _issues.clear();
         _deleted = false;
         _created = true;
+        _sendDataModel = create.sendDataModel;
+        _highlightedTrackPosition = null;
         _surfaceProperties = create.surfaceProperties;
         final JsonMap? initial = create.initialDataModel;
         if (initial != null) {
@@ -291,6 +319,7 @@ class A2uiSurfaceController extends ChangeNotifier implements A2uiHost {
     A2uiAction action,
     ScopedDataModel scope, {
     String? componentId,
+    BuildContext? context,
   }) {
     final A2uiActionDispatcher? dispatcher = _dispatcher;
     if (dispatcher == null) {
@@ -324,26 +353,103 @@ class A2uiSurfaceController extends ChangeNotifier implements A2uiHost {
       };
     }
 
+    final String? confirmPrompt = action.confirm;
+    final bool attachModel = action.sendDataModel ?? _sendDataModel;
+
     unawaited(
-      _withBusy(() async {
-        final ActionOutcome outcome = await dispatcher.send(
-          ActionResponse(
-            surfaceId: surfaceId,
-            actionId: action.actionId,
-            componentId: componentId,
-            payload: payload,
+      _dispatchAfterConfirm(
+        dispatcher: dispatcher,
+        action: action,
+        componentId: componentId,
+        payload: payload,
+        attachModel: attachModel,
+        confirmPrompt: confirmPrompt,
+        context: context,
+      ),
+    );
+  }
+
+  Future<void> _dispatchAfterConfirm({
+    required A2uiActionDispatcher dispatcher,
+    required A2uiAction action,
+    required String? componentId,
+    required JsonMap payload,
+    required bool attachModel,
+    required String? confirmPrompt,
+    required BuildContext? context,
+  }) async {
+    if (confirmPrompt != null && confirmPrompt.isNotEmpty) {
+      bool approved = false;
+      if (_confirmAction != null) {
+        approved = await _confirmAction(context, confirmPrompt);
+      } else if (context != null && context.mounted) {
+        approved = await _showConfirmDialog(context, confirmPrompt);
+      } else {
+        _issues.add(
+          SurfaceIssue(
+            'Action "${action.actionId}" requires confirmation',
+            detail: confirmPrompt,
           ),
         );
-        if (!outcome.ok) {
-          _issues.add(
-            SurfaceIssue('Action failed', detail: outcome.error),
-          );
-          notifyListeners();
-          return;
-        }
-        applyAll(outcome.messages);
-      }),
+        notifyListeners();
+        return;
+      }
+      if (!approved) return;
+    }
+
+    await _withBusy(() async {
+      final ActionOutcome outcome = await dispatcher.send(
+        ActionResponse(
+          surfaceId: surfaceId,
+          actionId: action.actionId,
+          componentId: componentId,
+          payload: payload,
+          dataModel: attachModel ? dataModel.snapshot() : null,
+        ),
+      );
+      if (!outcome.ok) {
+        _issues.add(
+          SurfaceIssue('Action failed', detail: outcome.error),
+        );
+        notifyListeners();
+        return;
+      }
+      applyAll(outcome.messages);
+    });
+  }
+
+  Future<bool> _showConfirmDialog(BuildContext context, String prompt) async {
+    final bool? result = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) => AlertDialog(
+        title: const Text('Confirm action'),
+        content: Text(prompt),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Confirm'),
+          ),
+        ],
+      ),
     );
+    return result ?? false;
+  }
+
+  Object? _defaultScrollToTrack(JsonMap parameters) {
+    final double? posNum = asDoubleOrNull(parameters['position']);
+    if (posNum == null || posNum < 0) {
+      return const <String, Object?>{'scrolled': false};
+    }
+    final int position = posNum.round();
+    final bool flash = asBoolOrNull(parameters['flash']) ?? false;
+    _highlightedTrackPosition = position;
+    _onScrollToTrack?.call(position, flash: flash);
+    notifyListeners();
+    return <String, Object?>{'scrolled': true, 'position': position};
   }
 
   /// Sends a `callAgentFunction` and completes when the matching
@@ -367,6 +473,7 @@ class A2uiSurfaceController extends ChangeNotifier implements A2uiHost {
           functionCallId: callId,
           name: name,
           parameters: parameters,
+          dataModel: _sendDataModel ? dataModel.snapshot() : null,
         ),
       );
       if (!outcome.ok) {
@@ -434,12 +541,21 @@ class A2uiSurfaceController extends ChangeNotifier implements A2uiHost {
       case 'percent':
         return '${(num0(0) * 100).round()}%';
       case 'signed':
+      case 'barogroove.formatSigned':
         // Signed dimensions read better with an explicit sign; -0.0 is not
-        // a thing anyone wants to see.
+        // a thing anyone wants to see. Supports both `(value, [digits])` and
+        // `(value, unit, [digits])`.
         final double v = num0(0);
-        final int digits = (asDoubleOrNull(arg(1)) ?? 2).round();
-        if (v == 0) return (0).toStringAsFixed(digits);
-        return '${v > 0 ? '+' : '−'}${v.abs().toStringAsFixed(digits)}';
+        final Object? second = arg(1);
+        final String? unit = second is String ? second : null;
+        final int digits =
+            (asDoubleOrNull(unit != null ? arg(2) : second) ?? 2).round();
+        final String formatted = v == 0
+            ? (0).toStringAsFixed(digits)
+            : '${v > 0 ? '+' : '−'}${v.abs().toStringAsFixed(digits)}';
+        return (unit != null && unit.isNotEmpty)
+            ? '$formatted $unit'
+            : formatted;
       case 'fixed':
         return num0(0).toStringAsFixed((asDoubleOrNull(arg(1)) ?? 1).round());
       case 'duration':
@@ -540,6 +656,8 @@ class A2uiSurfaceController extends ChangeNotifier implements A2uiHost {
     _pendingAgentCalls.clear();
     _created = false;
     _deleted = false;
+    _sendDataModel = false;
+    _highlightedTrackPosition = null;
     _surfaceProperties = SurfaceProperties.none;
     dataModel.replaceAll(<String, Object?>{});
     notifyListeners();

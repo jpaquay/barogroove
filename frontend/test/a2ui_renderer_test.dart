@@ -464,6 +464,24 @@ void main() {
       expect(c.callFunction('percent', <Object?>[0.42]), '42%');
       expect(c.callFunction('signed', <Object?>[-0.6, 2]), '−0.60');
       expect(c.callFunction('signed', <Object?>[0.6, 2]), '+0.60');
+      expect(
+        c.callFunction('barogroove.formatSigned', <Object?>[-0.6, 2]),
+        '−0.60',
+      );
+      expect(
+        c.callFunction(
+          'barogroove.formatSigned',
+          <Object?>[-9.2, 'hPa/6h', 1],
+        ),
+        '−9.2 hPa/6h',
+      );
+      expect(
+        c.callFunction(
+          'barogroove.formatSigned',
+          <Object?>[0.0, 'hPa/6h', 1],
+        ),
+        '0.0 hPa/6h',
+      );
       expect(c.callFunction('duration', <Object?>[215000]), '3:35');
       expect(c.callFunction('isEmpty', <Object?>[<Object?>[]]), isTrue);
       // An unknown function is null, not an exception.
@@ -507,6 +525,90 @@ void main() {
       expect(sent.actionId, 'selectTheme');
       expect(sent.componentId, 'chips');
       expect(sent.payload['themeId'], 'storm_front');
+      expect(sent.dataModel, isNull);
+    });
+
+    test('A2uiAction.parse accepts context alongside payload and parameters',
+        () {
+      final A2uiAction? parsed = A2uiAction.parse(<String, Object?>{
+        'action': 'barogroove.selectTheme',
+        'context': <String, Object?>{
+          'themeId': <String, Object?>{'path': '/themeId'},
+        },
+        'confirm': 'Switch theme?',
+      });
+      expect(parsed, isNotNull);
+      expect(parsed!.actionId, 'barogroove.selectTheme');
+      expect(parsed.payload['themeId']?.kind, DynamicKind.path);
+      expect(parsed.payload['themeId']?.pointer, '/themeId');
+      expect(parsed.confirm, 'Switch theme?');
+    });
+
+    test('createSurface.sendDataModel attaches dataModel on ActionResponse',
+        () async {
+      final RecordingActionDispatcher dispatcher = RecordingActionDispatcher();
+      final A2uiSurfaceController c = controller(dispatcher: dispatcher);
+
+      c.applyAll(A2uiMessage.parseBatch(<Object?>[
+        <String, Object?>{
+          'createSurface': <String, Object?>{
+            'surfaceId': 'test',
+            'sendDataModel': true,
+            'dataModel': <String, Object?>{'selected': 'petrichor'},
+          },
+        },
+      ]));
+
+      expect(c.sendDataModel, isTrue);
+      c.fireAction(
+        const A2uiAction(actionId: 'barogroove.forge'),
+        c.dataModel.scoped(''),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(dispatcher.sent, hasLength(1));
+      final ActionResponse sent = dispatcher.sent.single as ActionResponse;
+      expect(sent.dataModel, <String, Object?>{'selected': 'petrichor'});
+      expect(
+        (sent.toJson()['actionResponse'] as Map<String, Object?>)['dataModel'],
+        <String, Object?>{'selected': 'petrichor'},
+      );
+    });
+
+    test('barogroove.scrollToTrack is registered as a renderer function',
+        () async {
+      final RecordingActionDispatcher dispatcher = RecordingActionDispatcher();
+      int? scrolledPos;
+      final A2uiSurfaceController c = A2uiSurfaceController(
+        surfaceId: 'test',
+        catalog: buildBarogrooveCatalog(),
+        dispatcher: dispatcher,
+        onScrollToTrack: (int position, {bool flash = false}) {
+          scrolledPos = position;
+        },
+      );
+
+      c.apply(A2uiMessage.parse(<String, Object?>{
+        'callRendererFunction': <String, Object?>{
+          'surfaceId': 'test',
+          'functionCallId': 'scroll-1',
+          'name': 'barogroove.scrollToTrack',
+          'parameters': <String, Object?>{'position': 6, 'flash': true},
+        },
+      }));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(c.issues, isEmpty);
+      expect(c.highlightedTrackPosition, 6);
+      expect(scrolledPos, 6);
+      expect(dispatcher.sent, hasLength(1));
+      final RendererFunctionResponse resp =
+          dispatcher.sent.single as RendererFunctionResponse;
+      expect(resp.error, isNull);
+      expect(
+        resp.result,
+        <String, Object?>{'scrolled': true, 'position': 6},
+      );
     });
 
     test('a surface with no dispatcher records the dropped action', () async {
@@ -817,19 +919,81 @@ void main() {
       expect(find.text('Falling sharply'), findsOneWidget);
     });
 
-    testWidgets('the six BAROGROOVE components are all registered',
+    testWidgets('all BAROGROOVE v1.0 catalog components are registered',
         (tester) async {
       final catalog = buildBarogrooveCatalog();
       for (final String type in const <String>[
+        'Stack',
+        'Notice',
         'SkyDial',
+        'SkyDialSpoke',
         'ThemeChips',
+        'ThemeChip',
         'GenreCorridor',
+        'GenreOption',
         'TrackList',
+        'TrackRow',
         'RationaleCard',
         'AlmanacTimeline',
+        'AlmanacEntry',
+        'TelemetryInspector',
+        'TelemetryEntry',
       ]) {
         expect(catalog.contains(type), isTrue, reason: '$type is missing');
       }
+    });
+
+    testWidgets('action.confirm shows confirmation dialog before dispatching',
+        (tester) async {
+      final RecordingActionDispatcher dispatcher = RecordingActionDispatcher();
+      await pump(
+        tester,
+        <Object?>[
+          <String, Object?>{
+            'createSurface': <String, Object?>{
+              'surfaceId': 'test',
+              'components': <Object?>[
+                <String, Object?>{
+                  'id': 'root',
+                  'component': 'Button',
+                  'label': 'Forge now',
+                  'action': <String, Object?>{
+                    'action': 'barogroove.forge',
+                    'confirm': 'Forge a new playlist from this sky?',
+                    'context': <String, Object?>{'themeId': 'petrichor'},
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        dispatcher: dispatcher,
+      );
+
+      // Tap button -> dialog opens, nothing dispatched yet.
+      await tester.tap(find.text('Forge now'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Forge a new playlist from this sky?'),
+        findsOneWidget,
+      );
+      expect(dispatcher.sent, isEmpty);
+
+      // Cancel -> still nothing dispatched.
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(dispatcher.sent, isEmpty);
+
+      // Tap again and confirm -> action is dispatched with context payload.
+      await tester.tap(find.text('Forge now'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+
+      expect(dispatcher.sent, hasLength(1));
+      final ActionResponse sent = dispatcher.sent.single as ActionResponse;
+      expect(sent.actionId, 'barogroove.forge');
+      expect(sent.payload['themeId'], 'petrichor');
     });
 
     testWidgets('SkyDial renders and gives the derivative the hero slot',

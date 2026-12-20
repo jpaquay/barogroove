@@ -241,3 +241,22 @@ def test_the_fixture_publishes_both_shapes_of_every_surface():
         for shape, messages in shapes.items():
             assert messages, f"{surface}/{shape} is empty"
             assert "createSurface" in messages[0], f"{surface}/{shape}"
+
+
+def test_every_raw_component_type_is_registered_in_flutter_catalog():
+    """Every component type emitted in raw (MCP) surfaces has a native Dart builder."""
+    import re
+
+    catalog_dart = (_ROOT / "frontend" / "lib" / "a2ui" / "catalog.dart").read_text(encoding="utf-8")
+    registered = set(re.findall(r"'([A-Z][A-Za-z0-9]+)'\s*:", catalog_dart))
+
+    missing: dict[str, set[str]] = {}
+    for surface, shapes in _FIXTURES.items():
+        for component in _components(shapes["raw"]):
+            ctype = component.get("component") or ""
+            if ctype and ctype not in registered:
+                missing.setdefault(surface, set()).add(ctype)
+
+    assert not missing, (
+        f"Raw MCP surfaces emit component types missing from frontend/lib/a2ui/catalog.dart: {missing}"
+    )

@@ -119,6 +119,7 @@ class AlmanacTimelineComponent extends StatelessWidget {
 
   static String _monthKey(JsonMap entry) {
     final String? iso = asStringOrNull(entry['created_at']) ??
+        asStringOrNull(entry['createdAt']) ??
         asStringOrNull(entry['observed_at']) ??
         asStringOrNull(entry['date']);
     final DateTime? dt = iso == null ? null : DateTime.tryParse(iso);
@@ -144,12 +145,16 @@ class _AlmanacRow extends StatelessWidget {
     final TextTheme text = node.text;
 
     final String? iso = asStringOrNull(entry['created_at']) ??
+        asStringOrNull(entry['createdAt']) ??
         asStringOrNull(entry['date']);
     final DateTime? when = iso == null ? null : DateTime.tryParse(iso);
 
-    final String themeId = asStringOrNull(entry['theme_id']) ?? '';
-    final String themeName =
-        asStringOrNull(entry['theme_name']) ?? _humanise(themeId);
+    final String themeId = asStringOrNull(entry['theme_id']) ??
+        asStringOrNull(entry['themeId']) ??
+        '';
+    final String themeName = asStringOrNull(entry['theme_name']) ??
+        asStringOrNull(entry['themeName']) ??
+        _humanise(themeId);
     final String title = asStringOrNull(entry['title']) ??
         asStringOrNull(entry['headline']) ??
         'Untitled set';
@@ -157,6 +162,7 @@ class _AlmanacRow extends StatelessWidget {
         asStringOrNull(asJsonMap(entry['rationale'])?['headline']) ??
             asStringOrNull(entry['subtitle']);
     final int trackCount = (asDoubleOrNull(entry['track_count']) ??
+            asDoubleOrNull(entry['trackCount']) ??
             (asJsonList(entry['tracks'])?.length ?? 0))
         .round();
 
@@ -216,7 +222,8 @@ class _AlmanacRow extends StatelessWidget {
                       ? () => node.fire(
                             action,
                             extra: <String, Object?>{
-                              'playlist_id': asStringOrNull(entry['id']),
+                              'playlist_id': asStringOrNull(entry['id']) ??
+                                  asStringOrNull(entry['playlistId']),
                             },
                           )
                       : null,
