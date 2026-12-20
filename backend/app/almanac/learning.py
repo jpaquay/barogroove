@@ -599,6 +599,122 @@ def explain_nudge(doc: NudgeDocument, *, top: int = 5) -> list[str]:
     return lines
 
 
+_SKY_LABELS: dict[str, str] = {
+    "pressure_trend_6h": "Rising pressure trend",
+    "pressure_norm_deviation": "Above-normal pressure",
+    "temp_norm_deviation": "Warmer-than-normal air",
+    "sun_elevation": "Higher sun elevation",
+    "golden_hour_proximity": "Golden hour proximity",
+    "gust_variance": "Gustier wind variance",
+    "cloud_depth": "Thicker cloud cover",
+    "precip_intensity": "Heavier precipitation",
+    "daylight_delta": "Lengthening daylight",
+}
+
+
+def _classify_divergence(base_v: float, eff_v: float) -> str:
+    if abs(base_v) < 1e-9:
+        return "introduced"
+    if base_v * eff_v < 0.0:
+        return "reversed"
+    if abs(eff_v) > abs(base_v):
+        return "amplified"
+    return "dampened"
+
+
+def build_nudge_diff(
+    base_matrix: Sequence[Sequence[float]],
+    doc: NudgeDocument | None,
+    *,
+    top: int = 8,
+    signal_count: int | None = None,
+) -> dict[str, object]:
+    """Build the structured 'Your Sky vs. Base Physics' 9x7 matrix diff payload.
+
+    Compares the house ``base_matrix`` against the user's fitted ``NudgeDocument``
+    delta (or an all-zero delta during cold start), returning the three aligned
+    9x7 matrices, top human-readable divergences, fit diagnostics, and active
+    status.
+    """
+    base = [[round(float(base_matrix[i][j]), 6) for j in range(SONIC_N)] for i in range(SKY_N)]
+    active = bool(doc is not None and not doc.is_empty)
+
+    if doc is not None:
+        delta = [[round(float(doc.matrix[i][j]), 6) for j in range(SONIC_N)] for i in range(SKY_N)]
+        sample_count = int(doc.samples)
+        r2 = [round(float(v), 6) for v in doc.diagnostics.r2] if doc.diagnostics.r2 else [0.0] * SONIC_N
+        mean_r2 = round(float(doc.diagnostics.mean_r2), 6)
+        confidence = round(float(doc.diagnostics.confidence), 6)
+        matrix_version = doc.matrix_version
+        updated_at = doc.updated_at
+    else:
+        delta = zeros(SKY_N, SONIC_N)
+        sample_count = max(0, int(signal_count or 0))
+        r2 = [0.0] * SONIC_N
+        mean_r2 = 0.0
+        confidence = 0.0
+        matrix_version = MATRIX_VERSION
+        updated_at = None
+
+    effective = [[round(base[i][j] + delta[i][j], 6) for j in range(SONIC_N)] for i in range(SKY_N)]
+    max_abs_delta = round(max((abs(v) for row in delta for v in row), default=0.0), 6)
+
+    ranked: list[tuple[float, int, int]] = []
+    for i in range(SKY_N):
+        for j in range(SONIC_N):
+            d = delta[i][j]
+            if abs(d) > 1e-9:
+                ranked.append((abs(d), i, j))
+    ranked.sort(key=lambda item: (-item[0], SKY_DIMS[item[1]], SONIC_DIMS[item[2]]))
+
+    divergences: list[dict[str, object]] = []
+    for _, i, j in ranked[: max(0, top)]:
+        sky_dim = SKY_DIMS[i]
+        sonic_dim = SONIC_DIMS[j]
+        base_v = base[i][j]
+        delta_v = delta[i][j]
+        eff_v = effective[i][j]
+        direction = _classify_divergence(base_v, eff_v)
+        lean = "higher" if delta_v > 0 else "lower"
+        sky_label = _SKY_LABELS.get(sky_dim, sky_dim)
+        summary = (
+            f"{sky_label} leans {sonic_dim} {lean} than base physics "
+            f"({delta_v:+.3f}; base {base_v:+.3f} -> yours {eff_v:+.3f}, {direction})."
+        )
+        divergences.append(
+            {
+                "sky_dim": sky_dim,
+                "sonic_dim": sonic_dim,
+                "base_value": base_v,
+                "delta": delta_v,
+                "effective_value": eff_v,
+                "direction": direction,
+                "summary": summary,
+            }
+        )
+
+    return {
+        "title": "Your Sky vs. Base Physics",
+        "active": active,
+        "matrix_version": matrix_version,
+        "sky_dims": list(SKY_DIMS),
+        "sonic_dims": list(SONIC_DIMS),
+        "sample_count": sample_count,
+        "min_samples": MIN_SAMPLES,
+        "samples_until_active": 0 if active else max(0, MIN_SAMPLES - sample_count),
+        "r2": r2,
+        "mean_r2": mean_r2,
+        "confidence": confidence,
+        "max_abs_delta": max_abs_delta,
+        "updated_at": updated_at,
+        "base_matrix": base,
+        "delta_matrix": delta,
+        "effective_matrix": effective,
+        "divergences": divergences,
+        "summary_lines": explain_nudge(doc, top=top) if active and doc is not None else [],
+    }
+
+
 __all__ = [
     # tunables
     "LOVE_STEP",
@@ -630,4 +746,5 @@ __all__ = [
     "clamp_matrix",
     "fit_nudge",
     "explain_nudge",
+    "build_nudge_diff",
 ]

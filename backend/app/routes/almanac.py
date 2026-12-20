@@ -18,15 +18,19 @@ here is either lazy or guarded.
 
 from __future__ import annotations
 
+import hmac
+import inspect
 import logging
+import os
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from ..almanac.data_qna import (
     DataQnARequest,
@@ -71,6 +75,37 @@ def _env_name(request: Request | None = None) -> str:
 
 def _is_local_or_test(request: Request | None = None) -> bool:
     return _env_name(request) in ("local", "test")
+
+
+def _require_admin_or_local(request: Request, user: AuthUser) -> None:
+    """Allow local/test environments or verified admin callers only."""
+    if _is_local_or_test(request):
+        return
+
+    expected_admin = (os.environ.get("BG_ADMIN_TOKEN") or os.environ.get("ADMIN_API_TOKEN") or "").strip()
+    presented_admin = (
+        request.headers.get("x-admin-token") or request.headers.get("x-admin-key") or ""
+    ).strip()
+    if (
+        expected_admin
+        and presented_admin
+        and hmac.compare_digest(presented_admin.encode("utf-8"), expected_admin.encode("utf-8"))
+    ):
+        return
+
+    if bool(getattr(user, "is_admin", False)) or bool(
+        getattr(getattr(request, "state", None), "is_admin", False)
+    ):
+        return
+
+    admin_uids = {uid.strip() for uid in (os.environ.get("BG_ADMIN_UIDS") or "").split(",") if uid.strip()}
+    if admin_uids and user.uid in admin_uids:
+        return
+
+    raise HTTPException(
+        status_code=403,
+        detail="Admin privileges required to clear BigQuery cache",
+    )
 
 
 def _resolve_user(
@@ -199,6 +234,42 @@ class RetrospectiveResponse(BaseModel):
             object.__setattr__(self, "items", list(self.highlights))
 
 
+class NudgeDivergence(BaseModel):
+    """One sky->sonic cell where the user's learned taste bends base physics."""
+
+    sky_dim: str
+    sonic_dim: str
+    base_value: float
+    delta: float
+    effective_value: float
+    direction: Literal["amplified", "dampened", "reversed", "introduced"]
+    summary: str
+
+
+class NudgeDiffResponse(BaseModel):
+    """Structured 'Your Sky vs. Base Physics' 9x7 matrix diff payload."""
+
+    title: str = "Your Sky vs. Base Physics"
+    user_id: str
+    active: bool
+    matrix_version: str
+    sky_dims: list[str]
+    sonic_dims: list[str]
+    sample_count: int
+    min_samples: int
+    samples_until_active: int
+    r2: list[float]
+    mean_r2: float
+    confidence: float
+    max_abs_delta: float
+    updated_at: datetime | None = None
+    base_matrix: list[list[float]]
+    delta_matrix: list[list[float]]
+    effective_matrix: list[list[float]]
+    divergences: list[NudgeDivergence] = Field(default_factory=list)
+    summary_lines: list[str] = Field(default_factory=list)
+
+
 # --------------------------------------------------------------------------
 # Dependencies
 # --------------------------------------------------------------------------
@@ -229,7 +300,14 @@ async def get_scrobbles(
     user: AuthUser = Depends(_resolve_user),
 ) -> ScrobbleSearchResponse:
     """Search and analyse user scrobbles from BigQuery OLAP & Firestore."""
-    return search_scrobbles(user.uid, query=query, tag=tag, theme=theme, limit=limit)
+    return await run_in_threadpool(
+        search_scrobbles,
+        user.uid,
+        query=query,
+        tag=tag,
+        theme=theme,
+        limit=limit,
+    )
 
 
 @router.get(
@@ -248,7 +326,8 @@ async def get_scrobbles_complex_analytics(
     limit: int = Query(default=15, ge=1, le=50),
 ) -> ComplexAnalyticsResponse:
     """Execute sub-200ms multi-dimensional analytical slicing on 160,717 scrobbles in BigQuery."""
-    return query_complex_analytics(
+    return await run_in_threadpool(
+        query_complex_analytics,
         year_start=year_start,
         year_end=year_end,
         weather_theme=weather_theme,
@@ -270,7 +349,7 @@ async def post_playlist_cohort_check(
     user: AuthUser = Depends(_resolve_user),
 ) -> PlaylistCohortResponse:
     """Cross-checks any pasted Spotify/Last.fm/Forged playlist or song against the 15-year scrobble cohort."""
-    return analyze_playlist_cohort(req)
+    return await run_in_threadpool(analyze_playlist_cohort, req)
 
 
 @router.get(
@@ -286,9 +365,13 @@ async def get_cache_stats() -> dict[str, Any]:
     "/scrobbles/cache/clear",
     summary="Clear Two-Tier BigQuery OLAP query cache",
 )
-async def post_clear_cache() -> dict[str, Any]:
-    """Clears in-memory and persistent disk BigQuery query caches."""
-    return clear_bq_cache()
+async def post_clear_cache(
+    request: Request,
+    user: AuthUser = Depends(_resolve_user),
+) -> dict[str, Any]:
+    """Clears in-memory and persistent disk BigQuery query caches (admin/local only)."""
+    _require_admin_or_local(request, user)
+    return await run_in_threadpool(clear_bq_cache)
 
 
 # --------------------------------------------------------------------------
@@ -357,6 +440,29 @@ def _guarded_qna_sse(req: DataQnARequest) -> Iterator[str]:
         yield "data: [DONE]\n\n"
 
 
+_STREAM_END = object()
+
+
+def _next_sse_chunk(gen: Iterator[str]) -> Any:
+    return next(gen, _STREAM_END)
+
+
+async def _async_guarded_qna_sse(req: DataQnARequest) -> AsyncIterator[str]:
+    """Drive the blocking SSE generator in a worker threadpool so it never
+    stalls the asyncio event loop."""
+    gen = _guarded_qna_sse(req)
+    try:
+        while True:
+            chunk = await run_in_threadpool(_next_sse_chunk, gen)
+            if chunk is _STREAM_END:
+                break
+            yield chunk
+    finally:
+        close = getattr(gen, "close", None)
+        if callable(close):
+            await run_in_threadpool(close)
+
+
 @router.get(
     "/qna/status",
     response_model=DataQnAStatusResponse,
@@ -378,7 +484,7 @@ async def post_data_qna_ask(
 ) -> DataQnAResponse:
     """Executes a conversational BigQuery Data QnA turn and returns answer markdown, SQL, tabular rows, and QnAChartSpec."""
     try:
-        return ask_data_qna(req)
+        return await run_in_threadpool(ask_data_qna, req)
     except Exception as exc:  # noqa: BLE001 - a QnA turn must never 500
         logger.warning("data QnA turn failed (%s); serving neutral answer", type(exc).__name__, exc_info=True)
         return _qna_unavailable(req, exc)
@@ -393,7 +499,7 @@ async def post_data_qna_stream(
     user: AuthUser = Depends(_resolve_user),
 ) -> StreamingResponse:
     """Streams THOUGHT, SQL, CHART, FINAL_RESPONSE, and SUGGESTION events in real time."""
-    return StreamingResponse(_guarded_qna_sse(req), media_type="text/event-stream")
+    return StreamingResponse(_async_guarded_qna_sse(req), media_type="text/event-stream")
 
 
 @router.post(
@@ -406,7 +512,7 @@ async def post_graph_on_demand(
     user: AuthUser = Depends(_resolve_user),
 ) -> QnAChartSpec:
     """Generates a structured visual QnAChartSpec on demand for any requested chart type."""
-    return generate_graph_on_demand(req)
+    return await run_in_threadpool(generate_graph_on_demand, req)
 
 
 @router.post(
@@ -488,15 +594,51 @@ async def _records_for(store: Any, user_id: str) -> list[Any]:
 
 
 async def _events_for(store: Any, user_id: str) -> list[Any]:
-    """Feedback events for a user, or an empty list if the store has none."""
+    """Feedback events for a user, normalizing raw Firestore rows into
+    :class:`FeedbackEvent` when reading from ``FirestoreAlmanac.feedback_rows``."""
+    from ..almanac.firestore_store import feedback_event_from_row  # noqa: PLC0415
+
     getter = getattr(store, "feedback", None)
-    if not callable(getter):
-        return []
-    try:
-        out = getter(user_id)
-        return list(await out if hasattr(out, "__await__") else out)
-    except Exception:  # pragma: no cover
-        return []
+    if callable(getter):
+        try:
+            out = getter(user_id)
+            raw_items = list(await out if hasattr(out, "__await__") else out)
+            events: list[Any] = []
+            for item in raw_items:
+                ev = feedback_event_from_row(item, fallback_user_id=user_id)
+                if ev is not None:
+                    events.append(ev)
+            return events
+        except Exception:  # pragma: no cover
+            return []
+
+    rows_getter = getattr(store, "feedback_rows", None)
+    if callable(rows_getter):
+        try:
+            out = rows_getter(user_id)
+            raw_rows = list(await out if hasattr(out, "__await__") else out)
+            events = []
+            for row in raw_rows:
+                ev = feedback_event_from_row(row, fallback_user_id=user_id)
+                if ev is not None:
+                    events.append(ev)
+            return events
+        except Exception:  # pragma: no cover
+            return []
+
+    return []
+
+
+async def _nudge_doc_for(store: Any, user_id: str) -> Any | None:
+    """Fetch a :class:`NudgeDocument` from the store if available."""
+    doc_getter = getattr(store, "nudge_document", None)
+    if callable(doc_getter):
+        try:
+            out = doc_getter(user_id)
+            return await out if hasattr(out, "__await__") else out
+        except Exception:
+            logger.debug("nudge_document unavailable for %s", user_id)
+    return None
 
 
 @router.get(
@@ -516,12 +658,23 @@ async def get_retrospective(
         try:
             records = await _records_for(store, user.uid)
             events = await _events_for(store, user.uid)
-            result = builder(user.uid, records, events)
+            nudge_doc = await _nudge_doc_for(store, user.uid)
+            call_kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(builder)
+                if "nudge" in sig.parameters:
+                    call_kwargs["nudge"] = nudge_doc
+            except (TypeError, ValueError):
+                pass
+            result = builder(user.uid, records, events, **call_kwargs)
             if hasattr(result, "__await__"):
                 result = await result
             highlights = _coerce_highlights(result)
             total = _coerce_total(result)
             if highlights:
+                result_notes = getattr(result, "notes", None)
+                if isinstance(result_notes, list):
+                    notes.extend(str(n) for n in result_notes)
                 return RetrospectiveResponse(
                     user_id=user.uid,
                     total_forges=total,
@@ -652,6 +805,62 @@ async def get_nudge(user: AuthUser = Depends(_resolve_user)) -> dict[str, Any]:
     }
 
 
+@router.get(
+    "/nudge-diff",
+    response_model=NudgeDiffResponse,
+    summary="Your Sky vs. Base Physics: 9x7 personalized transfer matrix diff",
+)
+async def get_nudge_diff(
+    top: int = Query(default=8, ge=1, le=63, description="Number of top divergences to return"),
+    user: AuthUser = Depends(_resolve_user),
+) -> NudgeDiffResponse:
+    """Return a structured 9x7 diff comparing the user's learned ridge-regression
+    nudge against BaroGroove's base sky-to-sonic physics matrix."""
+    from ..almanac.learning import build_nudge_diff  # noqa: PLC0415
+    from ..almanac.models import MATRIX_VERSION, NudgeDiagnostics, NudgeDocument  # noqa: PLC0415
+    from ..sonic.matrix import TRANSFER_MATRIX  # noqa: PLC0415
+
+    store = _store()
+    doc = await _nudge_doc_for(store, user.uid)
+    signal_count: int | None = None
+
+    if doc is None:
+        # Fallback for stores that only implement nudge() + nudge_meta().
+        try:
+            matrix = await store.nudge(user.uid)
+        except Exception:
+            logger.exception("nudge-diff read failed for %s", user.uid)
+            raise HTTPException(status_code=503, detail="almanac unavailable") from None
+
+        if matrix is not None:
+            meta: dict[str, Any] | None = None
+            meta_getter = getattr(store, "nudge_meta", None)
+            if callable(meta_getter):
+                try:
+                    meta = await meta_getter(user.uid)
+                except Exception:
+                    meta = None
+            samples = int((meta or {}).get("sample_count", 0) or 0)
+            max_abs = max((abs(float(v)) for row in matrix for v in row), default=0.0)
+            from ..almanac.learning import confidence_for  # noqa: PLC0415
+
+            doc = NudgeDocument(
+                matrix=matrix,
+                samples=samples,
+                matrix_version=MATRIX_VERSION,
+                diagnostics=NudgeDiagnostics(
+                    confidence=round(confidence_for(samples), 6),
+                    max_abs_coefficient=round(max_abs, 9),
+                ),
+            )
+        else:
+            events = await _events_for(store, user.uid)
+            signal_count = len(events)
+
+    payload = build_nudge_diff(TRANSFER_MATRIX, doc, top=top, signal_count=signal_count)
+    return NudgeDiffResponse(user_id=user.uid, **payload)
+
+
 # --------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------
@@ -673,7 +882,9 @@ def _load_retrospective_builder() -> Any | None:
 def _coerce_highlights(result: Any) -> list[RetrospectiveHighlight]:
     raw = result
     if isinstance(result, dict):
-        raw = result.get("highlights", [])
+        raw = result.get("cards") if "cards" in result else result.get("highlights", [])
+    elif hasattr(result, "cards"):
+        raw = result.cards
     elif hasattr(result, "highlights"):
         raw = result.highlights
 
@@ -682,10 +893,31 @@ def _coerce_highlights(result: Any) -> list[RetrospectiveHighlight]:
         try:
             if isinstance(item, RetrospectiveHighlight):
                 out.append(item)
+            elif hasattr(item, "kind") and hasattr(item, "headline"):
+                out.append(
+                    RetrospectiveHighlight(
+                        key=str(getattr(item, "kind", "") or getattr(item, "id", "card")),
+                        label=str(getattr(item, "headline", "")),
+                        detail=_opt_str(getattr(item, "body", None)),
+                        playlist_id=None,
+                        occurred_at=None,
+                    )
+                )
             elif isinstance(item, BaseModel):
                 out.append(RetrospectiveHighlight.model_validate(item.model_dump()))
             elif isinstance(item, dict):
-                out.append(RetrospectiveHighlight.model_validate(item))
+                if "kind" in item and "headline" in item and "key" not in item:
+                    out.append(
+                        RetrospectiveHighlight(
+                            key=str(item.get("kind") or item.get("id") or "card"),
+                            label=str(item.get("headline") or ""),
+                            detail=_opt_str(item.get("body")),
+                            playlist_id=None,
+                            occurred_at=None,
+                        )
+                    )
+                else:
+                    out.append(RetrospectiveHighlight.model_validate(item))
         except Exception:
             logger.debug("dropped an unparseable retrospective highlight")
     return out
@@ -693,11 +925,12 @@ def _coerce_highlights(result: Any) -> list[RetrospectiveHighlight]:
 
 def _coerce_total(result: Any) -> int:
     if isinstance(result, dict):
+        val = result.get("forges") if "forges" in result else result.get("total_forges", 0)
         try:
-            return int(result.get("total_forges", 0) or 0)
+            return int(val or 0)
         except (TypeError, ValueError):
             return 0
-    value = getattr(result, "total_forges", 0)
+    value = getattr(result, "forges", 0) if hasattr(result, "forges") else getattr(result, "total_forges", 0)
     try:
         return int(value or 0)
     except (TypeError, ValueError):
@@ -793,6 +1026,8 @@ __all__ = [
     "FeedbackResponse",
     "HistoryEntry",
     "HistoryResponse",
+    "NudgeDiffResponse",
+    "NudgeDivergence",
     "RetrospectiveHighlight",
     "RetrospectiveResponse",
     "router",

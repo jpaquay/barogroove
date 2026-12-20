@@ -1006,6 +1006,15 @@ async def retrospective_for(store: Any, user_id: str) -> Retrospective:
         records = [ForgeRecord.from_playlist(p) for p in history]
     if hasattr(store, "feedback"):
         events = list(await store.feedback(user_id))
+    elif hasattr(store, "feedback_rows"):
+        from .firestore_store import feedback_event_from_row  # noqa: PLC0415
+
+        raw_rows = await store.feedback_rows(user_id, limit=500)
+        events = [
+            ev
+            for row in raw_rows
+            if (ev := feedback_event_from_row(row, fallback_user_id=user_id)) is not None
+        ]
 
     doc: NudgeDocument | None = None
     if hasattr(store, "nudge_document"):

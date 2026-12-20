@@ -207,6 +207,20 @@ class MemoryAlmanac:
                 self._nudge_cache[owner] = (len(events), doc)
         return doc
 
+    async def nudge_meta(self, user_id: str) -> dict[str, object] | None:
+        """Metadata summary for the fitted nudge, matching ``FirestoreAlmanac.nudge_meta``."""
+        doc = await self.nudge_document(user_id)
+        if doc is None:
+            return None
+        return {
+            "user_id": _owner(user_id),
+            "matrix_version": doc.matrix_version,
+            "sample_count": doc.samples,
+            "updated_at": doc.updated_at,
+            "confidence": doc.diagnostics.confidence,
+            "mean_r2": doc.diagnostics.mean_r2,
+        }
+
     async def records(self, user_id: str) -> list[ForgeRecord]:
         """Flattened forges, oldest first — the shape the learner wants."""
         owner = _owner(user_id)
