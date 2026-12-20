@@ -1318,8 +1318,6 @@ async def configure_provider(
     import urllib.parse
     from urllib.parse import parse_qs
 
-    from pydantic import SecretStr
-
     settings = get_settings()
     raw_body = (await request.body()).decode("utf-8", errors="ignore")
     parsed = parse_qs(raw_body)
@@ -1383,7 +1381,7 @@ async def configure_provider(
         os.environ["SPOTIFY_CLIENT_ID"] = client_id
         os.environ["SPOTIFY_CLIENT_SECRET"] = client_secret
         settings.spotify_client_id = client_id
-        settings.spotify_client_secret = SecretStr(client_secret)
+        settings.spotify_client_secret = client_secret
         # If live Spotify OAuth is now ready, redirect straight to Spotify OAuth!
         new_auth = SpotifyAuth(settings=settings)
         if new_auth.configured:
@@ -1400,7 +1398,7 @@ async def configure_provider(
         os.environ["LASTFM_API_KEY"] = client_id
         os.environ["LASTFM_API_SECRET"] = client_secret
         settings.lastfm_api_key = client_id
-        settings.lastfm_api_secret = SecretStr(client_secret)
+        settings.lastfm_api_secret = client_secret
 
     # Re-mint state for demo-complete flow so it remains valid after validation
     next_state = _states.mint(

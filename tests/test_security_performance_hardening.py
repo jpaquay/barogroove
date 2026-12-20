@@ -688,3 +688,314 @@ class TestAdversarialAppSecRegressionSuite:
 
         with pytest.raises(ValidationError):
             data_qna.DataQnARequest(question="x" * 1001)
+
+
+class TestWave1BSecurityAndTelemetryHardening:
+    """BG-W1B regression tests: zero-leak telemetry, Last.fm proxy, themes suggest,
+    bounded telemetry store, pure-ASGI tracing, IAM allowlist, and rate limiting.
+    """
+
+    def test_unauthenticated_show_telemetry_returns_401_in_prod_and_scopes_to_caller(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        from backend.app.firebase.auth import AuthUser
+        from backend.app.main import create_app
+        from backend.app.routes import surfaces as surfaces_route
+        from backend.app.telemetry.models import TrajectoryRecord
+        from backend.app.telemetry.store import reset_telemetry_store
+
+        store = reset_telemetry_store()
+        store.record_trajectory_sync(
+            TrajectoryRecord(
+                trajectory_id="traj-alice-secret",
+                user_id="alice",
+                surface="advisor",
+                endpoint="POST /api/advisor",
+                requested_model="gemini-4-hydrogen",
+                execution_path="deterministic-fallback",
+                latency_ms=12.0,
+            )
+        )
+        store.record_trajectory_sync(
+            TrajectoryRecord(
+                trajectory_id="traj-bob-own",
+                user_id="bob",
+                surface="advisor",
+                endpoint="POST /api/advisor",
+                requested_model="gemini-4-hydrogen",
+                execution_path="deterministic-fallback",
+                latency_ms=18.0,
+            )
+        )
+
+        prod_settings = Settings(environment="prod", weather_offline=True, rate_limit_enabled=False)
+        monkeypatch.setattr(pairing, "get_settings", lambda: prod_settings)
+        monkeypatch.setattr("backend.app.main.get_settings", lambda: prod_settings)
+        app = create_app(prod_settings)
+
+        with TestClient(app) as client:
+            # Unauthenticated showTelemetry -> 401
+            r1 = client.post("/api/surfaces/action", json={"action": "showTelemetry"})
+            assert r1.status_code == 401
+
+            # Unauthenticated refreshTelemetry (with or without callId) -> 401
+            r2 = client.post(
+                "/api/surfaces/action",
+                json={"action": "barogroove.refreshTelemetry", "callId": "c1", "surfaceId": "telemetry"},
+            )
+            assert r2.status_code == 401
+
+            # Spoofed X-Barogroove-User header in prod -> still 401
+            r3 = client.post(
+                "/api/surfaces/action",
+                headers={"X-Barogroove-User": "alice"},
+                json={"action": "showTelemetry"},
+            )
+            assert r3.status_code == 401
+
+            # Authenticated bob -> 200 and sees ONLY bob's trajectory, never alice's
+            async def _fake_verify(_token: str, _settings=None) -> AuthUser:
+                return AuthUser(uid="bob", email="operator@example.com")
+
+            monkeypatch.setattr("backend.app.firebase.auth.verify_bearer_token", _fake_verify)
+            r4 = client.post(
+                "/api/surfaces/action",
+                headers={"Authorization": "Bearer valid-bob-token"},
+                json={"action": "showTelemetry"},
+            )
+            assert r4.status_code == 200
+            body_text = json.dumps(r4.json())
+            assert "traj-bob-own" in body_text
+            assert "traj-alice-secret" not in body_text
+
+        # Ensure _fallback_themes() produces valid Theme objects with SonicVector.neutral() bias
+        fallback = surfaces_route._fallback_themes()
+        assert len(fallback) >= 8
+        assert all(getattr(t, "bias", None) is not None for t in fallback)
+
+    @pytest.mark.asyncio
+    async def test_forge_rejects_arbitrary_lastfm_user_in_prod(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from backend.app.almanac.seed_corpus import SEED_CORPUS_HANDLE
+        from backend.app.contracts import Coordinates, ForgeRequest
+        from backend.app.routes import forge as forge_route
+
+        monkeypatch.setattr(forge_route, "get_settings", lambda: Settings(environment="prod"))
+
+        async def _fake_paired(uid: str, provider: str) -> str | None:
+            if uid == "alice" and provider == "lastfm":
+                return "alice_real_lfm"
+            return None
+
+        monkeypatch.setattr(pairing, "_get_paired_account", _fake_paired)
+
+        # 1. Unauthenticated caller attempting to scrape arbitrary Last.fm user
+        req_anon = ForgeRequest(
+            coordinates=Coordinates(latitude=50.85, longitude=4.35),
+            lastfm_user="victim_lastfm_account",
+        )
+        prepared_anon = await forge_route._prepare_request(req_anon, user_id=None)
+        assert prepared_anon.lastfm_user == SEED_CORPUS_HANDLE
+
+        # 2. Authenticated caller with paired handle attempting to scrape someone else
+        req_alice = ForgeRequest(
+            coordinates=Coordinates(latitude=50.85, longitude=4.35),
+            lastfm_user="someone_elses_handle",
+        )
+        prepared_alice = await forge_route._prepare_request(req_alice, user_id="alice")
+        assert prepared_alice.lastfm_user == "alice_real_lfm"
+
+        # 3. Authenticated caller WITHOUT paired handle falls back to SEED_CORPUS_HANDLE
+        req_bob = ForgeRequest(
+            coordinates=Coordinates(latitude=50.85, longitude=4.35),
+            lastfm_user="someone_elses_handle",
+        )
+        prepared_bob = await forge_route._prepare_request(req_bob, user_id="bob")
+        assert prepared_bob.lastfm_user == SEED_CORPUS_HANDLE
+
+    def test_themes_suggest_extracts_non_neutral_sky_vector(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from backend.app.contracts import SkyVector
+        from backend.app.main import create_app
+
+        app = create_app(Settings(environment="local", weather_offline=True))
+        with TestClient(app) as client:
+            resp = client.get("/api/themes/suggest", params={"lat": 50.8503, "lon": 4.3517})
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["sky"] != SkyVector.neutral().as_dict()
+            assert data["confidence"] > 0.15
+
+    def test_last_selection_is_tenant_isolated_and_bounded_lru(self) -> None:
+        from backend.app.identity import ANONYMOUS_USER_ID
+        from backend.app.routes import surfaces as surfaces_route
+
+        surfaces_route._LAST_SELECTION.clear()
+
+        # Anonymous / "default" writes are ignored — no cross-tenant bleed
+        surfaces_route._remember_selection(None, "theme_id", "petrichor")
+        surfaces_route._remember_selection("default", "theme_id", "petrichor")
+        surfaces_route._remember_selection(ANONYMOUS_USER_ID, "theme_id", "petrichor")
+        assert surfaces_route.get_last_selection(None) == {}
+        assert surfaces_route.get_last_selection("default") == {}
+        assert surfaces_route.get_last_selection(ANONYMOUS_USER_ID) == {}
+
+        # Per-uid isolation
+        surfaces_route._remember_selection("alice", "theme_id", "petrichor")
+        surfaces_route._remember_selection("bob", "theme_id", "high_pressure")
+        assert surfaces_route.get_last_selection("alice") == {"theme_id": "petrichor"}
+        assert surfaces_route.get_last_selection("bob") == {"theme_id": "high_pressure"}
+        assert surfaces_route.get_last_selection("charlie") == {}
+
+        # Bounded LRU eviction
+        orig_max = surfaces_route._LAST_SELECTION_MAX_KEYS
+        try:
+            surfaces_route._LAST_SELECTION.clear()
+            surfaces_route._LAST_SELECTION_MAX_KEYS = 2
+            surfaces_route._remember_selection("u1", "theme_id", "petrichor")
+            surfaces_route._remember_selection("u2", "theme_id", "blue_hour")
+            # Touch u1 so u2 becomes LRU
+            assert surfaces_route.get_last_selection("u1") == {"theme_id": "petrichor"}
+            surfaces_route._remember_selection("u3", "theme_id", "overcast")
+            assert surfaces_route.get_last_selection("u2") == {}
+            assert surfaces_route.get_last_selection("u1") == {"theme_id": "petrichor"}
+            assert surfaces_route.get_last_selection("u3") == {"theme_id": "overcast"}
+        finally:
+            surfaces_route._LAST_SELECTION_MAX_KEYS = orig_max
+            surfaces_route._LAST_SELECTION.clear()
+
+    def test_bounded_telemetry_store_evicts_lru_and_expired_entries(self) -> None:
+        from backend.app.telemetry.models import MemoryRecord, TrajectoryRecord
+        from backend.app.telemetry.store import DualSinkTelemetryStore, _BoundedTTLDict
+
+        # 1. Size-bounded LRU eviction across all four collections
+        store = DualSinkTelemetryStore(
+            Settings(environment="local"),
+            max_trajectories=2,
+            max_sessions=2,
+            max_conversations=2,
+            max_memories=2,
+            trajectory_ttl_s=3600.0,
+            session_ttl_s=3600.0,
+            conversation_ttl_s=3600.0,
+            memory_ttl_s=3600.0,
+        )
+        for i in range(4):
+            store.record_trajectory_sync(
+                TrajectoryRecord(
+                    trajectory_id=f"t{i}",
+                    user_id="alice",
+                    surface="advisor",
+                    endpoint="/api/advisor",
+                )
+            )
+            store.resolve_or_create_session(f"s{i}", user_id="alice")
+            store.resolve_or_create_conversation(f"c{i}", user_id="alice")
+            store.upsert_memory_sync(
+                MemoryRecord(
+                    memory_id=f"m{i}",
+                    user_id="alice",
+                    category="musical_preference",
+                    subject=f"subj-{i}",
+                    content=f"likes genre {i}",
+                )
+            )
+
+        assert len(store._trajectories) == 2
+        assert store.get_trajectory("t0") is None
+        assert store.get_trajectory("t3") is not None
+
+        assert len(store._sessions) == 2
+        assert store.get_session("s0") is None
+        assert store.get_session("s3") is not None
+
+        assert len(store._conversations) == 2
+        assert store.get_conversation("c0") is None
+        assert store.get_conversation("c3") is not None
+
+        assert len(store._memories) == 2
+        assert store.get_memory("m0") is None
+        assert store.get_memory("m3") is not None
+
+        # 2. TTL expiration
+        ttl_map: _BoundedTTLDict[str, str] = _BoundedTTLDict(max_size=10, ttl_seconds=0.01)
+        ttl_map["k1"] = "v1"
+        time.sleep(0.03)
+        assert ttl_map.get("k1") is None
+        assert len(ttl_map) == 0
+
+    def test_tracing_middleware_is_pure_asgi_and_propagates_headers(self) -> None:
+        from fastapi.testclient import TestClient
+        from starlette.middleware.base import BaseHTTPMiddleware
+
+        from backend.app.main import create_app
+        from backend.app.telemetry.tracing import TracingMiddleware
+
+        assert not issubclass(TracingMiddleware, BaseHTTPMiddleware)
+
+        app = create_app(Settings(environment="local", weather_offline=True))
+        with TestClient(app) as client:
+            resp = client.get(
+                "/healthz",
+                headers={"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
+            )
+            assert resp.status_code == 200
+            assert (
+                resp.headers.get("traceparent") == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            )
+            assert (
+                resp.headers.get("x-cloud-trace-context")
+                == "4bf92f3577b34da6a3ce929d0e0e4736/00f067aa0ba902b7;o=1"
+            )
+
+    def test_configurable_iam_allowlist_from_settings(self) -> None:
+        from backend.app.firebase.auth import ALLOWED_IAM_USERS, get_allowed_iam_users
+
+        default_set = get_allowed_iam_users(Settings(environment="prod", allowed_iam_users=""))
+        assert default_set == ALLOWED_IAM_USERS
+
+        custom_set = get_allowed_iam_users(
+            Settings(
+                environment="prod",
+                allowed_iam_users=" Alice@Custom.Org , bob@custom.org ",
+            )
+        )
+        assert custom_set == frozenset({"alice@custom.org", "bob@custom.org"})
+
+    def test_rate_limiter_enforces_429_on_protected_routes(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from backend.app.main import create_app
+
+        settings = Settings(
+            environment="local",
+            weather_offline=True,
+            rate_limit_enabled=True,
+            rate_limit_enforce_in_local=True,
+            rate_limit_rpm=60,
+            rate_limit_burst=2,
+        )
+        app = create_app(settings)
+        with TestClient(app) as client:
+            # First 2 requests succeed, 3rd hits 429 on /api/sky/vector
+            r1 = client.get("/api/sky/vector", params={"lat": 50.85, "lon": 4.35})
+            r2 = client.get("/api/sky/vector", params={"lat": 50.85, "lon": 4.35})
+            r3 = client.get("/api/sky/vector", params={"lat": 50.85, "lon": 4.35})
+            assert r1.status_code == 200
+            assert r2.status_code == 200
+            assert r3.status_code == 429
+            assert int(r3.headers["retry-after"]) >= 1
+            assert r3.json()["error"] == "rate_limit_exceeded"
+
+            # Unprotected route (/healthz) is not rate-limited
+            assert client.get("/healthz").status_code == 200
+
+            # Different bearer token gets its own bucket
+            r_other = client.get(
+                "/api/sky/vector",
+                params={"lat": 50.85, "lon": 4.35},
+                headers={"Authorization": "Bearer distinct-user-token"},
+            )
+            assert r_other.status_code == 200

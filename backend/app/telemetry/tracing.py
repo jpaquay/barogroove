@@ -8,12 +8,11 @@ import logging
 import re
 import sys
 import uuid
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import Request, Response
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .models import TrajectoryRecord
 
@@ -85,20 +84,31 @@ def get_gcp_trace(project_id: str | None = None) -> str:
     return f"projects/{project_id or _default_project_id()}/traces/{t_id}"
 
 
-class TracingMiddleware(BaseHTTPMiddleware):
-    """FastAPI Middleware propagating W3C/GCP trace context across request lifecycle."""
+class TracingMiddleware:
+    """Pure-ASGI middleware propagating W3C/GCP trace context without buffering SSE streams."""
 
-    async def dispatch(
-        self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        trace_id, span_id = parse_trace_headers(request.headers)
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        trace_id, span_id = parse_trace_headers(headers)
         t_tok = trace_id_var.set(trace_id)
         s_tok = span_id_var.set(span_id)
+
+        async def _send_with_trace(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                resp_headers = MutableHeaders(scope=message)
+                resp_headers["X-Cloud-Trace-Context"] = f"{trace_id}/{span_id};o=1"
+                resp_headers["traceparent"] = f"00-{trace_id}-{span_id}-01"
+            await send(message)
+
         try:
-            response = await call_next(request)
-            response.headers["X-Cloud-Trace-Context"] = f"{trace_id}/{span_id};o=1"
-            response.headers["traceparent"] = f"00-{trace_id}-{span_id}-01"
-            return response
+            await self.app(scope, receive, _send_with_trace)
         finally:
             trace_id_var.reset(t_tok)
             span_id_var.reset(s_tok)

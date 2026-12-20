@@ -82,7 +82,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from .manifest import (
     A2UI_MEDIA_TYPE,
@@ -136,12 +136,12 @@ def _load_server_class() -> type[Any]:
         ImportError: if neither spelling is importable. ``mount_mcp`` catches it.
     """
     try:
-        from mcp.server.mcpserver import MCPServer  # type: ignore[import-not-found]
+        from mcp.server.mcpserver import MCPServer
 
         return MCPServer
     except Exception as modern_exc:  # noqa: BLE001 - we want the 1.x path on any failure
         try:
-            from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
+            from mcp.server.fastmcp import FastMCP
 
             return FastMCP
         except Exception as legacy_exc:  # noqa: BLE001
@@ -303,7 +303,7 @@ def _pack(payload: ToolResultBase, headline: str) -> Any:
                 EmbeddedResource(
                     type="resource",
                     resource=TextResourceContents(
-                        uri=f"{A2UI_RESOURCE_SCHEME}/surface/{surface_id}",  # type: ignore[arg-type]
+                        uri=f"{A2UI_RESOURCE_SCHEME}/surface/{surface_id}",
                         mimeType=A2UI_MEDIA_TYPE,
                         text=json.dumps(payload.a2ui, separators=(",", ":")),
                     ),
@@ -461,7 +461,12 @@ async def _run_get_sky_vector(args: GetSkyVectorInput) -> Any:
         with contextlib.suppress(Exception):
             ledger = DegradationLedger()
 
-        window = await get_container().weather().window(coordinates, args.scenario)
+        if args.scenario:
+            from ..sky.fixtures import FixtureWeatherSource
+
+            window = await FixtureWeatherSource(args.scenario).window(coordinates)
+        else:
+            window = await get_container().weather().window(coordinates)
         sky = extract_sky_vector(window, ledger=ledger)
 
         stream = [dict(m) for m in surfaces.build_sky_surface(sky, surface_id=None)]
@@ -592,16 +597,15 @@ async def _run_explain_playlist(args: ExplainPlaylistInput) -> Any:
         if args.playlist_id:
             from ..config import get_settings
             from ..container import get_container
-            from .principal import current_principal
+            from .principal import acting_user_id
 
-            caller = current_principal()
-            if caller is None and not get_settings().is_local:
+            owner_uid = acting_user_id()
+            if owner_uid is None and not get_settings().is_local:
                 raise LookupError(f"No playlist with id '{args.playlist_id}' in the almanac.")
 
             almanac = get_container().almanac()
             # Scope lookup strictly to the authenticated caller so one user cannot
             # read another user's private playlist rationale by guessing its ID.
-            owner_uid = caller.uid if caller is not None else None
             getter = getattr(almanac, "get", None) or getattr(almanac, "fetch", None)
             if callable(getter):
                 candidate = getter(args.playlist_id)
@@ -715,10 +719,17 @@ async def _run_save_playlist(args: SavePlaylistInput) -> Any:
             )
             raise LookupError(f"No playlist with id '{args.playlist_id}' in the almanac.")
 
+        sink_map: dict[str, Literal["auto", "spotify", "m3u", "none"]] = {
+            "auto": "auto",
+            "spotify": "spotify",
+            "m3u": "m3u",
+            "none": "none",
+        }
+        sink_kind: Literal["auto", "spotify", "m3u", "none"] = sink_map.get(args.sink or "auto", "auto")
         sink_result = await write_playlist(
             container.sinks(),
             playlist,
-            kind=args.sink or "auto",
+            kind=sink_kind,
             user_id=uid,
         )
 

@@ -154,23 +154,18 @@ def read_theme(theme_id: str) -> dict[str, Any]:
 def _extract_sky(window: Any) -> SkyVector:
     """Turn a ``WeatherWindow`` into a ``SkyVector``.
 
-    The extractor lives in another module owned by another part of the system,
-    so this resolves it lazily and by a couple of plausible names rather than
-    importing it at module scope. Two reasons that is the right call here and
-    not merely defensive clutter: this router must import cleanly even in a
-    deployment where the weather package is absent (the catalogue endpoints
-    have no business depending on it), and a signature drift upstream should
-    cost this endpoint its precision, not its availability.
+    Uses :func:`backend.app.sky.extract.extract_sky_vector`, degrading to the
+    neutral sky only if the extractor cannot be imported or returns an
+    unexpected type.
     """
+    if isinstance(window, SkyVector):
+        return window
     try:
-        from .. import weather as weather_pkg
+        from ..sky.extract import extract_sky_vector
     except Exception:
         return SkyVector.neutral()
 
-    for attribute in ("extract_sky", "sky_from_window", "to_sky", "extract"):
-        function = getattr(weather_pkg, attribute, None)
-        if callable(function):
-            result = function(window)
-            if isinstance(result, SkyVector):
-                return result
+    result = extract_sky_vector(window)
+    if isinstance(result, SkyVector):
+        return result
     return SkyVector.neutral()

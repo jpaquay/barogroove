@@ -214,3 +214,49 @@ def test_disabling_mcp_leaves_the_rest_of_the_app_alone() -> None:
         assert legacy.status_code == 200
         # Where this all started.
         assert "Hello World!!" in legacy.text
+
+
+def test_mcp_get_sky_vector_uses_fixture_source_when_scenario_is_set() -> None:
+    """When ``scenario`` is set, get_sky_vector must instantiate FixtureWeatherSource
+    rather than passing a str into WeatherSource.window(coords, at: datetime | None).
+    """
+    import asyncio
+
+    from backend.app.mcp import server as mcp_server
+
+    args = manifest.GetSkyVectorInput(lat=50.8503, lon=4.3517, scenario="front_collapse", label="Brussels")
+    res = asyncio.run(mcp_server._run_get_sky_vector(args))
+    payload = res.structuredContent if hasattr(res, "structuredContent") else res
+    assert payload["ok"] is True
+    assert "weather:synthetic:front_collapse" in payload["degraded"]
+    assert isinstance(payload["sky"], dict)
+    assert "pressure_trend_6h" in payload["sky"]
+
+
+def test_mcp_explain_playlist_never_calls_almanac_history_with_none() -> None:
+    """explain_playlist must enforce acting_user_id() ownership and never pass None to history()."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from backend.app.mcp import server as mcp_server
+
+    history_calls: list[object] = []
+
+    class _StrictAlmanac:
+        async def history(self, user_id: str, limit: int = 50):
+            assert user_id is not None
+            history_calls.append(user_id)
+            return []
+
+    fake_container = SimpleNamespace(almanac=lambda: _StrictAlmanac())
+    with (
+        patch("backend.app.container.get_container", return_value=fake_container),
+        principal.principal_scope(None),
+    ):
+        res = asyncio.run(
+            mcp_server._run_explain_playlist(manifest.ExplainPlaylistInput(playlist_id="pl-missing"))
+        )
+    payload = res.structuredContent if hasattr(res, "structuredContent") else res
+    assert payload["ok"] is False
+    assert history_calls == []

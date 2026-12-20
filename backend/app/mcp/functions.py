@@ -262,7 +262,7 @@ def _data_model_message(surface_id: str, contents: Mapping[str, Any], *, path: s
                 {"surface_id": surface_id, "contents": payload},
             ):
                 try:
-                    message = model(**kwargs)  # type: ignore[operator]
+                    message = model(**kwargs)
                 except Exception:
                     continue
                 try:
@@ -562,7 +562,7 @@ _FUNCTIONS: Final[tuple[AgentFunction, ...]] = (
         name="selectTheme",
         description="Renderer reports that the user chose a theme chip. Re-renders the themes surface.",
         model=SelectThemeArgs,
-        handler=handle_select_theme,  # type: ignore[arg-type]
+        handler=handle_select_theme,
         aliases=("barogroove.selectTheme", "select_theme", "onThemeSelected"),
         # A selection. Retargets the sonic vector and re-renders; nothing is
         # persisted that the user would want to be asked about first.
@@ -572,7 +572,7 @@ _FUNCTIONS: Final[tuple[AgentFunction, ...]] = (
         name="selectGenre",
         description="Renderer reports a genre-corridor change. Re-renders the themes surface.",
         model=SelectGenreArgs,
-        handler=handle_select_genre,  # type: ignore[arg-type]
+        handler=handle_select_genre,
         aliases=("barogroove.selectGenre", "select_genre", "onGenreSelected"),
         # Also a selection, on an axis orthogonal to theme.
         writes=False,
@@ -581,7 +581,7 @@ _FUNCTIONS: Final[tuple[AgentFunction, ...]] = (
         name="rateTrack",
         description="Renderer reports a love/skip verdict on a track. Patches the surface data model.",
         model=RateTrackArgs,
-        handler=handle_rate_track,  # type: ignore[arg-type]
+        handler=handle_rate_track,
         aliases=("barogroove.rateTrack", "rate_track", "loveTrack", "skipTrack"),
         # WRITES. A verdict is persisted against the user's taste profile and
         # steers every subsequent forge. The user's policy names this one
@@ -592,7 +592,7 @@ _FUNCTIONS: Final[tuple[AgentFunction, ...]] = (
         name="reforge",
         description="Renderer asks for another pass at the playlist. Returns a fresh playlist surface.",
         model=ReforgeArgs,
-        handler=handle_reforge,  # type: ignore[arg-type]
+        handler=handle_reforge,
         aliases=("barogroove.reforge", "re_forge", "forgeAgain"),
         # WRITES. Produces and stores a new playlist, replacing what is on
         # screen. Named explicitly in the user's policy.

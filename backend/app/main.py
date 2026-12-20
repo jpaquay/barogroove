@@ -155,6 +155,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     except Exception as exc:  # pragma: no cover
         log.warning("TracingMiddleware unavailable: %s", exc)
 
+    try:
+        from .middleware.rate_limit import RateLimitMiddleware
+
+        app.add_middleware(
+            RateLimitMiddleware,
+            enabled=bool(getattr(settings, "rate_limit_enabled", True)),
+            requests_per_minute=int(getattr(settings, "rate_limit_rpm", 60)),
+            burst=int(getattr(settings, "rate_limit_burst", 20)),
+            is_local=is_local,
+            enforce_in_local=bool(getattr(settings, "rate_limit_enforce_in_local", False)),
+        )
+    except Exception as exc:  # pragma: no cover
+        log.warning("RateLimitMiddleware unavailable: %s", exc)
+
     _PWA_SHELL_PATHS = frozenset(
         {"/", "/index.html", "/manifest.json", "/version.json", "/sw.js", "/flutter_service_worker.js"}
     )

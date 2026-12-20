@@ -150,6 +150,18 @@ class _StrictDefaults:
     environment = "prod"
     auth_allow_insecure_dev_tokens = False
     firebase_project_id = ""
+    allowed_iam_users = ""
+
+
+def get_allowed_iam_users(settings: Any | None = None) -> frozenset[str]:
+    """Return the normalized email allowlist from settings (or default fallback)."""
+    cfg = settings if settings is not None else _settings()
+    raw = str(getattr(cfg, "allowed_iam_users", "") or "").strip()
+    if raw:
+        parsed = frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+        if parsed:
+            return parsed
+    return ALLOWED_IAM_USERS
 
 
 def dev_tokens_enabled(settings: Any) -> bool:
@@ -352,7 +364,8 @@ async def verify_bearer_token(token: str, settings: Any | None = None) -> AuthUs
     env = str(getattr(settings, "environment", "local") or "local").strip().lower()
     if not user.is_dev and env != "local":
         email = (user.email or "").strip().lower()
-        if email not in ALLOWED_IAM_USERS:
+        allowed_users = get_allowed_iam_users(settings)
+        if email not in allowed_users:
             logger.warning("IAM allowlist rejected unauthorized email=%r", user.email)
             raise AuthError(
                 f"Access denied: {user.email or 'unknown account'} is not authorized.",
@@ -661,6 +674,7 @@ async def current_user_optional(request: Request) -> AuthUser | None:
 
 
 __all__ = [
+    "ALLOWED_IAM_USERS",
     "DEV_TOKEN_PREFIX",
     "GOOGLE_SECURETOKEN_CERTS_URL",
     "AuthError",
@@ -669,5 +683,6 @@ __all__ = [
     "current_user_optional",
     "dev_tokens_enabled",
     "extract_bearer_token",
+    "get_allowed_iam_users",
     "verify_bearer_token",
 ]

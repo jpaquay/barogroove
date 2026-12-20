@@ -47,6 +47,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 __all__ = [
     "PrincipalError",
+    "acting_user_id",
     "bind_principal",
     "current_principal",
     "principal_scope",
@@ -79,6 +80,12 @@ def current_principal() -> AuthUser | None:
     identity. Anything touching user data wants :func:`require_principal`.
     """
     return _PRINCIPAL.get()
+
+
+def acting_user_id() -> str | None:
+    """Return the verified acting principal's ``uid``, or ``None`` if unbound."""
+    user = _PRINCIPAL.get()
+    return user.uid if user is not None and user.uid else None
 
 
 def require_principal() -> AuthUser:

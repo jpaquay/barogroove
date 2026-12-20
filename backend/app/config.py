@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     firestore_database: str = "(default)"
     #: When true we accept unverified bearer tokens as {"sub": token}. Local only.
     auth_allow_insecure_dev_tokens: bool = True
+    #: Comma-separated email allowlist for non-local IAM gating (BG_ALLOWED_IAM_USERS).
+    #: When empty, falls back to the built-in default allowlist in firebase/auth.py.
+    allowed_iam_users: str = ""
 
     # --- mcp ---------------------------------------------------------------
     #: Serve the MCP endpoint at all.
@@ -142,6 +145,12 @@ class Settings(BaseSettings):
     http_connect_timeout_s: float = 3.0
     http_max_retries: int = 3
     http_backoff_base_s: float = 0.35
+
+    # --- rate limiting -----------------------------------------------------
+    rate_limit_enabled: bool = True
+    rate_limit_rpm: int = 60
+    rate_limit_burst: int = 20
+    rate_limit_enforce_in_local: bool = False
 
     # --- forge tuning ------------------------------------------------------
     default_playlist_length: int = 18

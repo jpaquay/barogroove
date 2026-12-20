@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Iterator
 from typing import Any
 
 from ..config import Settings, get_settings
@@ -23,6 +26,111 @@ COL_AI_TRAJECTORIES = "ai_trajectories"
 COL_AI_SESSIONS = "ai_sessions"
 COL_AI_CONVERSATIONS = "ai_conversations"
 COL_AI_MEMORIES = "ai_memories"
+
+DEFAULT_MAX_TRAJECTORIES = 1000
+DEFAULT_MAX_SESSIONS = 500
+DEFAULT_MAX_CONVERSATIONS = 500
+DEFAULT_MAX_MEMORIES = 2000
+
+DEFAULT_TRAJECTORY_TTL_S = 3600.0
+DEFAULT_SESSION_TTL_S = 7200.0
+DEFAULT_CONVERSATION_TTL_S = 7200.0
+DEFAULT_MEMORY_TTL_S = 86400.0
+
+
+class _BoundedTTLDict[K, V]:
+    """Bounded LRU + TTL mapping to keep in-memory telemetry OOM-safe on 512Mi Cloud Run."""
+
+    def __init__(self, *, max_size: int, ttl_seconds: float) -> None:
+        self._max_size = max(1, int(max_size))
+        self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._data: OrderedDict[K, tuple[V, float]] = OrderedDict()
+
+    def _is_expired(self, stored_at: float, now: float) -> bool:
+        return self._ttl_seconds > 0 and (now - stored_at) > self._ttl_seconds
+
+    def purge_expired(self) -> int:
+        if self._ttl_seconds <= 0 or not self._data:
+            return 0
+        now = time.monotonic()
+        expired_keys = [k for k, (_, ts) in self._data.items() if self._is_expired(ts, now)]
+        for k in expired_keys:
+            self._data.pop(k, None)
+        return len(expired_keys)
+
+    def __setitem__(self, key: K, value: V) -> None:
+        now = time.monotonic()
+        if key in self._data:
+            self._data.move_to_end(key)
+        self._data[key] = (value, now)
+        if len(self._data) > self._max_size:
+            self.purge_expired()
+        while len(self._data) > self._max_size:
+            self._data.popitem(last=False)
+
+    def get(self, key: K, default: V | None = None) -> V | None:
+        entry = self._data.get(key)
+        if entry is None:
+            return default
+        value, stored_at = entry
+        if self._is_expired(stored_at, time.monotonic()):
+            self._data.pop(key, None)
+            return default
+        self._data.move_to_end(key)
+        return value
+
+    def __getitem__(self, key: K) -> V:
+        entry = self._data.get(key)
+        if entry is None:
+            raise KeyError(key)
+        value, stored_at = entry
+        if self._is_expired(stored_at, time.monotonic()):
+            self._data.pop(key, None)
+            raise KeyError(key)
+        self._data.move_to_end(key)
+        return value
+
+    def __contains__(self, key: object) -> bool:
+        entry = self._data.get(key)  # type: ignore[arg-type]
+        if entry is None:
+            return False
+        _, stored_at = entry
+        if self._is_expired(stored_at, time.monotonic()):
+            self._data.pop(key, None)  # type: ignore[arg-type]
+            return False
+        return True
+
+    def pop(self, key: K, default: Any = None) -> Any:
+        entry = self._data.pop(key, None)
+        if entry is None:
+            return default
+        value, stored_at = entry
+        if self._is_expired(stored_at, time.monotonic()):
+            return default
+        return value
+
+    def values(self) -> list[V]:
+        self.purge_expired()
+        return [v for v, _ in self._data.values()]
+
+    def keys(self) -> list[K]:
+        self.purge_expired()
+        return list(self._data.keys())
+
+    def items(self) -> list[tuple[K, V]]:
+        self.purge_expired()
+        return [(k, v) for k, (v, _) in self._data.items()]
+
+    def __len__(self) -> int:
+        self.purge_expired()
+        return len(self._data)
+
+    def __iter__(self) -> Iterator[K]:
+        self.purge_expired()
+        return iter(list(self._data.keys()))
+
+    def clear(self) -> None:
+        self._data.clear()
 
 
 def _require_user_id(user_id: str | None, what: str) -> str:
@@ -51,13 +159,33 @@ def _require_user_id(user_id: str | None, what: str) -> str:
 class DualSinkTelemetryStore:
     """Thread-safe In-Memory primary store + lazy Firestore persistent dual sink."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        max_trajectories: int = DEFAULT_MAX_TRAJECTORIES,
+        max_sessions: int = DEFAULT_MAX_SESSIONS,
+        max_conversations: int = DEFAULT_MAX_CONVERSATIONS,
+        max_memories: int = DEFAULT_MAX_MEMORIES,
+        trajectory_ttl_s: float = DEFAULT_TRAJECTORY_TTL_S,
+        session_ttl_s: float = DEFAULT_SESSION_TTL_S,
+        conversation_ttl_s: float = DEFAULT_CONVERSATION_TTL_S,
+        memory_ttl_s: float = DEFAULT_MEMORY_TTL_S,
+    ) -> None:
         self._settings = settings or get_settings()
         self._lock = threading.RLock()
-        self._trajectories: dict[str, TrajectoryRecord] = {}
-        self._sessions: dict[str, SessionRecord] = {}
-        self._conversations: dict[str, ConversationRecord] = {}
-        self._memories: dict[str, MemoryRecord] = {}
+        self._trajectories: _BoundedTTLDict[str, TrajectoryRecord] = _BoundedTTLDict(
+            max_size=max_trajectories, ttl_seconds=trajectory_ttl_s
+        )
+        self._sessions: _BoundedTTLDict[str, SessionRecord] = _BoundedTTLDict(
+            max_size=max_sessions, ttl_seconds=session_ttl_s
+        )
+        self._conversations: _BoundedTTLDict[str, ConversationRecord] = _BoundedTTLDict(
+            max_size=max_conversations, ttl_seconds=conversation_ttl_s
+        )
+        self._memories: _BoundedTTLDict[str, MemoryRecord] = _BoundedTTLDict(
+            max_size=max_memories, ttl_seconds=memory_ttl_s
+        )
         self._structured_logs: list[dict[str, Any]] = []
 
     def _schedule_firestore_persist(self, collection: str, doc_id: str, model: Any) -> None:
@@ -320,9 +448,6 @@ class DualSinkTelemetryStore:
     def record_trajectory_sync(self, record: TrajectoryRecord) -> TrajectoryRecord:
         with self._lock:
             self._trajectories[record.trajectory_id] = record
-            if len(self._trajectories) > 1000:
-                oldest_key = min(self._trajectories, key=lambda k: self._trajectories[k].created_at)
-                self._trajectories.pop(oldest_key, None)
 
             if record.session_id:
                 if record.session_id not in self._sessions:

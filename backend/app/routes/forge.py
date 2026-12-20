@@ -29,6 +29,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from ..almanac.seed_corpus import SEED_CORPUS_HANDLE
+from ..config import get_settings
 from ..container import get_container
 from ..contracts import Coordinates, ForgeRequest, ForgeResult, Playlist, Rationale
 from ..errors import BarogrooveError
@@ -82,21 +83,41 @@ async def _prepare_request(request: ForgeRequest, user_id: str | None) -> ForgeR
     effective_uid = uid or ANONYMOUS_USER_ID
     updates["user_id"] = effective_uid
 
-    if uid and not request.lastfm_user:
+    settings = get_settings()
+    env_name = str(getattr(settings, "environment", "prod") or "prod").strip().lower()
+    is_local = env_name in ("local", "test")
+
+    paired_handle: str | None = None
+    if uid:
         from .pairing import _get_paired_account
 
         handle = await _get_paired_account(uid, "lastfm")
         if handle:
-            updates["lastfm_user"] = str(handle)
-    if not request.lastfm_user and "lastfm_user" not in updates:
-        # No paired Last.fm account, so there is no personal taste to read.
-        # Fall back to the DEMO SEED taste -- named as such, because this is a
-        # real Last.fm handle and the audit found it doing duty as a fallback
-        # *identity* in three other places (findings 5, 7, 9). Here it is only
-        # ever a source of taste data: it is not written anywhere, and it never
-        # becomes the forge's owner, which is stamped from `effective_uid`
-        # above. A signed-in user's history and taste vector stay their own.
-        updates["lastfm_user"] = SEED_CORPUS_HANDLE
+            paired_handle = str(handle)
+
+    if not is_local:
+        # Outside local/test, never allow BAROGROOVE to act as an open Last.fm
+        # scraping proxy for arbitrary caller-supplied handles. Only the
+        # authenticated caller's paired Last.fm handle or the read-only demo
+        # seed corpus handle is permitted.
+        if not uid or request.lastfm_user == SEED_CORPUS_HANDLE:
+            updates["lastfm_user"] = SEED_CORPUS_HANDLE
+        elif paired_handle:
+            updates["lastfm_user"] = paired_handle
+        else:
+            updates["lastfm_user"] = SEED_CORPUS_HANDLE
+    else:
+        if uid and not request.lastfm_user and paired_handle:
+            updates["lastfm_user"] = paired_handle
+        if not request.lastfm_user and "lastfm_user" not in updates:
+            # No paired Last.fm account, so there is no personal taste to read.
+            # Fall back to the DEMO SEED taste -- named as such, because this is a
+            # real Last.fm handle and the audit found it doing duty as a fallback
+            # *identity* in three other places (findings 5, 7, 9). Here it is only
+            # ever a source of taste data: it is not written anywhere, and it never
+            # becomes the forge's owner, which is stamped from `effective_uid`
+            # above. A signed-in user's history and taste vector stay their own.
+            updates["lastfm_user"] = SEED_CORPUS_HANDLE
     if updates:
         request = request.model_copy(update=updates)
     return request

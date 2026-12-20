@@ -16,6 +16,7 @@ for A2UI payloads, so an off-the-shelf renderer can consume it unchanged.
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any, Literal
 
@@ -485,7 +486,7 @@ def _fallback_themes() -> list[Any]:
     Same eight ids, same tints -- only the sonic bias is missing, and the themes
     surface never reads the bias.
     """
-    from ..contracts import Theme
+    from ..contracts import SonicVector, Theme
 
     return [
         Theme(
@@ -493,6 +494,7 @@ def _fallback_themes() -> list[Any]:
             name=theme_id.replace("_", " ").title(),
             tagline=THEME_INTENT.get(theme_id, ""),
             description=THEME_INTENT.get(theme_id, ""),
+            bias=SonicVector.neutral(),
             palette=dict(THEME_PALETTES[theme_id]),
         )
         for theme_id in THEME_IDS
@@ -532,7 +534,7 @@ def _fallback_corridors() -> list[Any]:
 def _load_themes() -> tuple[list[Any], list[Any], bool]:
     """(themes, corridors, degraded).  Never raises."""
     try:
-        from ..sonic import themes as sonic_themes  # type: ignore[attr-defined]
+        from ..sonic import themes as sonic_themes
     except Exception as exc:  # ImportError, or a half-built module
         log.warning("app.sonic.themes unavailable (%s); using palette fallback", exc)
         return _fallback_themes(), _fallback_corridors(), True
@@ -707,9 +709,17 @@ def get_telemetry_surface(
         "Rendered AI Observability TelemetryInspector surface",
         caller_uid or ANONYMOUS_USER_ID,
     )
+    store = get_telemetry_store()
+    trajectories, _ = store.list_trajectories(user_id=caller_uid, limit=30)
+    summary = store.get_summary(user_id=caller_uid)
     return _a2ui(
         _to_flutter_a2ui(
-            build_telemetry_surface(surface_id="telemetry", user_id=caller_uid),
+            build_telemetry_surface(
+                trajectories=trajectories,
+                summary=summary,
+                surface_id="telemetry",
+                user_id=caller_uid,
+            ),
             "telemetry",
         ),
         single=single,
@@ -823,7 +833,7 @@ class ActionRequest(BaseModel):
         return merged
 
 
-_LAST_SELECTION: dict[str, dict[str, Any]] = {}
+_LAST_SELECTION: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 # TENANCY (audit finding 3). This used to be ``dict[playlist_id, playlist]``:
 # one process-global bucket that every forge in the container wrote into and
@@ -845,14 +855,26 @@ _RECENT_PLAYLISTS_PER_USER = 50
 _LAST_SELECTION_MAX_KEYS = 500
 
 
-def _remember_selection(user_key: str, field: str, value: str) -> None:
-    if user_key not in _LAST_SELECTION and len(_LAST_SELECTION) >= _LAST_SELECTION_MAX_KEYS:
-        _LAST_SELECTION.pop(next(iter(_LAST_SELECTION)))
-    _LAST_SELECTION.setdefault(user_key, {})[field] = value
+def _remember_selection(user_key: str | None, field: str, value: str) -> None:
+    if not user_key or user_key in ("default", ANONYMOUS_USER_ID):
+        return
+    if user_key in _LAST_SELECTION:
+        _LAST_SELECTION.move_to_end(user_key)
+    else:
+        while len(_LAST_SELECTION) >= _LAST_SELECTION_MAX_KEYS:
+            _LAST_SELECTION.popitem(last=False)
+        _LAST_SELECTION[user_key] = {}
+    _LAST_SELECTION[user_key][field] = value
 
 
-def get_last_selection(user_key: str) -> dict[str, Any]:
-    return dict(_LAST_SELECTION.get(user_key) or {})
+def get_last_selection(user_key: str | None) -> dict[str, Any]:
+    if not user_key or user_key in ("default", ANONYMOUS_USER_ID):
+        return {}
+    entry = _LAST_SELECTION.get(user_key)
+    if entry is None:
+        return {}
+    _LAST_SELECTION.move_to_end(user_key)
+    return dict(entry)
 
 
 def record_recent_playlist(playlist: Any) -> None:
@@ -922,10 +944,6 @@ async def post_action(
     # mode is a separate concern handled by its own item of this rework. When
     # it lands it must hand out a *synthetic* corpus, not a real tenant's uid.
     uid: str | None = await current_user_id(http_request, http_request.headers.get("X-Barogroove-User"))
-    # Purely a UI-state key (last theme/genre chip), never a data scope: an
-    # anonymous caller keyed by client host may share selections with another
-    # anonymous caller behind the same NAT, which is a cosmetic collision.
-    user_key = uid or (http_request.client.host if http_request.client else "default")
 
     # Recorded *after* the caller is resolved, so the trajectory carries the
     # real uid instead of a defaulted one (audit finding 8). A signed-out
@@ -939,10 +957,12 @@ async def post_action(
     if request.action == "showAlmanac":
         from ..container import get_container
 
-        try:
-            entries = list(await get_container().almanac().history(uid, limit=50))
-        except Exception:
-            entries = []
+        entries: list[Any] = []
+        if uid:
+            try:
+                entries = list(await get_container().almanac().history(uid, limit=50))
+            except Exception:
+                entries = []
         seen_ids = {getattr(e, "id", None) for e in entries}
         # Only this caller's recent forges. ``recent_playlists_for`` returns []
         # for an unresolved caller, so a signed-out visitor gets an empty
@@ -960,20 +980,29 @@ async def post_action(
             )
         )
 
-    if request.action == "showTelemetry" or (request.action == FN_REFRESH_TELEMETRY and not request.call_id):
+    if request.action in ("showTelemetry", FN_REFRESH_TELEMETRY):
         if not _telemetry_is_local_or_test(http_request) and not uid:
             raise HTTPException(
                 status_code=401,
                 detail="Authentication required",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        target_sid = surface_id or "telemetry"
-        return _a2ui(
-            _to_flutter_a2ui(
-                build_telemetry_surface(surface_id=target_sid, user_id=uid),
-                default_surface_id=target_sid,
+        if request.action == "showTelemetry" or not request.call_id:
+            target_sid = surface_id or "telemetry"
+            store = get_telemetry_store()
+            trajectories, _ = store.list_trajectories(user_id=uid, limit=30)
+            summary = store.get_summary(user_id=uid)
+            return _a2ui(
+                _to_flutter_a2ui(
+                    build_telemetry_surface(
+                        trajectories=trajectories,
+                        summary=summary,
+                        surface_id=target_sid,
+                        user_id=uid,
+                    ),
+                    default_surface_id=target_sid,
+                )
             )
-        )
 
     if request.action == "showPlaylist" or (request.action == FN_OPEN_ALMANAC_ENTRY and not request.call_id):
         from ..container import get_container
@@ -1042,7 +1071,7 @@ async def post_action(
             }
         )
         result["themeId"] = payload["themeId"]
-        _remember_selection(user_key, "theme_id", payload["themeId"])
+        _remember_selection(uid, "theme_id", payload["themeId"])
 
     elif request.action == FN_SELECT_GENRE and surface_id:
         messages += patch_selection(surface_id, genre_id=payload["genreId"])
@@ -1056,7 +1085,7 @@ async def post_action(
             }
         )
         result["genreId"] = payload["genreId"]
-        _remember_selection(user_key, "genre_id", payload["genreId"])
+        _remember_selection(uid, "genre_id", payload["genreId"])
 
     elif request.action == FN_SET_CORRIDOR_WIDTH and surface_id:
         messages += patch_selection(surface_id, genre_id=payload["genreId"], width=float(payload["width"]))
