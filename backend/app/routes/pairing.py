@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..config import get_settings
 from ..errors import PairingError
+from ..security.durable_store import DurableTTLStore, FirestoreTTLStore
 from ..sinks.spotify_auth import (
     SPOTIFY_SCOPES,
     InMemoryTokenVault,
@@ -204,44 +205,35 @@ def _get_state_fernet() -> Any | None:
 
 
 class _StateStore:
-    """Multi-instance OAuth state store backed by Firestore and stateless
+    """Multi-instance OAuth state store backed by DurableTTLStore and stateless
     Fernet-sealed tokens.
 
     With more than one Cloud Run instance (or across rolling deployments),
     the OAuth callback frequently lands on an instance that never saw ``/start``.
-    By persisting states to Firestore ``oauth_states`` AND sealing the PKCE
-    verifier inside ``bg1.<fernet>`` state tokens, callbacks succeed on any
-    instance while preserving single-use replay protection and 10-minute TTL.
+    By persisting states to :class:`DurableTTLStore` (Firestore ``oauth_states``
+    with ``expire_at`` TTL in prod, bounded LRU memory fallback locally) AND
+    sealing the PKCE verifier inside ``bg1.<fernet>`` state tokens, callbacks
+    succeed on any instance while preserving single-use replay protection and
+    10-minute TTL.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, store: DurableTTLStore | None = None) -> None:
         self._items: dict[str, _PendingPairing] = {}
         self._consumed: dict[str, float] = {}
-        self._fs_client: Any = None
+        self._store: DurableTTLStore = (
+            store
+            if store is not None
+            else FirestoreTTLStore(
+                "oauth_states",
+                max_items=STATE_MAX,
+                default_ttl_s=float(STATE_TTL_S),
+            )
+        )
 
-    def _fs_collection(self) -> Any | None:
-        try:
-            settings = get_settings()
-            if not getattr(settings, "has_firestore", False):
-                return None
-            if self._fs_client is None:
-                from google.cloud import firestore  # noqa: PLC0415
-
-                project = getattr(settings, "firebase_project_id", None) or None
-                database = getattr(settings, "firestore_database", "(default)")
-                if database and database != "(default)":
-                    self._fs_client = firestore.Client(project=project, database=database)
-                else:
-                    self._fs_client = firestore.Client(project=project)
-            return self._fs_client.collection("oauth_states")
-        except Exception:
-            return None
-
-    @staticmethod
-    def _doc_id(state: str) -> str:
-        import hashlib
-
-        return hashlib.sha256(state.encode("utf-8")).hexdigest()
+    def clear(self) -> None:
+        self._items.clear()
+        self._consumed.clear()
+        self._store.clear()
 
     def mint(self, pending: _PendingPairing) -> str:
         """Mint a self-contained sealed state token and persist it."""
@@ -302,6 +294,30 @@ class _StateStore:
         except Exception:
             return None
 
+    @staticmethod
+    def _serialize_pending(state: str, pending: _PendingPairing) -> dict[str, Any]:
+        return {
+            "state": state,
+            "provider": pending.provider,
+            "user_id": pending.user_id,
+            "verifier": pending.verifier,
+            "return_to": pending.return_to,
+            "redirect_uri": pending.redirect_uri,
+            "created_wall": pending.created_wall,
+            "consumed": False,
+        }
+
+    @staticmethod
+    def _deserialize_pending(data: dict[str, Any]) -> _PendingPairing:
+        return _PendingPairing(
+            provider=str(data.get("provider") or ""),
+            user_id=str(data.get("user_id") or ""),
+            verifier=data.get("verifier"),
+            return_to=_validate_return_to(data.get("return_to")),
+            redirect_uri=data.get("redirect_uri"),
+            created_wall=float(data.get("created_wall") or time.time()),
+        )
+
     def put(self, state: str, pending: _PendingPairing) -> None:
         self._sweep()
         if len(self._items) >= STATE_MAX:
@@ -309,24 +325,7 @@ class _StateStore:
             oldest = min(self._items, key=lambda k: self._items[k].created_wall)
             self._items.pop(oldest, None)
         self._items[state] = pending
-
-        col = self._fs_collection()
-        if col is not None:
-            try:
-                col.document(self._doc_id(state)).set(
-                    {
-                        "state": state,
-                        "provider": pending.provider,
-                        "user_id": pending.user_id,
-                        "verifier": pending.verifier,
-                        "return_to": pending.return_to,
-                        "redirect_uri": pending.redirect_uri,
-                        "created_wall": pending.created_wall,
-                        "consumed": False,
-                    }
-                )
-            except Exception as exc:
-                logger.debug("oauth state firestore put degraded: %s", type(exc).__name__)
+        self._store.set(state, self._serialize_pending(state, pending), ttl_s=float(STATE_TTL_S))
 
     def take(self, state: str) -> _PendingPairing | None:
         """Single-use by construction: retrieving a state consumes it, so a
@@ -336,17 +335,13 @@ class _StateStore:
             return None
 
         self._items.pop(state, None)
-        self._consumed[state] = time.time()
-
-        col = self._fs_collection()
-        if col is not None:
-            try:
-                col.document(self._doc_id(state)).set(
-                    {"consumed": True, "consumed_at": time.time()}, merge=True
-                )
-            except Exception as exc:
-                logger.debug("oauth state firestore take degraded: %s", type(exc).__name__)
-
+        now = time.time()
+        self._consumed[state] = now
+        self._store.set(
+            state,
+            {"consumed": True, "consumed_at": now},
+            ttl_s=float(STATE_TTL_S * 2),
+        )
         return pending
 
     def peek(self, state: str | None) -> _PendingPairing | None:
@@ -362,36 +357,27 @@ class _StateStore:
         if state in self._consumed:
             return None
 
+        # Check durable store first so cross-instance consumption is observed immediately.
+        stored = self._store.get(state)
+        if stored is not None:
+            if stored.get("consumed"):
+                self._consumed[state] = time.time()
+                self._items.pop(state, None)
+                return None
+            durable_pending = self._deserialize_pending(stored)
+            if not durable_pending.expired():
+                self._items[state] = durable_pending
+                return durable_pending
+            self._items.pop(state, None)
+            self._store.delete(state)
+            return None
+
         pending = self._items.get(state)
         if pending is not None:
             if pending.expired():
                 self._items.pop(state, None)
                 return None
             return pending
-
-        # Check Firestore for cross-instance state
-        col = self._fs_collection()
-        if col is not None:
-            try:
-                snap = col.document(self._doc_id(state)).get()
-                if snap.exists:
-                    data = snap.to_dict() or {}
-                    if data.get("consumed"):
-                        self._consumed[state] = time.time()
-                        return None
-                    fs_pending = _PendingPairing(
-                        provider=str(data.get("provider") or ""),
-                        user_id=str(data.get("user_id") or ""),
-                        verifier=data.get("verifier"),
-                        return_to=_validate_return_to(data.get("return_to")),
-                        redirect_uri=data.get("redirect_uri"),
-                        created_wall=float(data.get("created_wall") or time.time()),
-                    )
-                    if not fs_pending.expired():
-                        self._items[state] = fs_pending
-                        return fs_pending
-            except Exception as exc:
-                logger.debug("oauth state firestore peek degraded: %s", type(exc).__name__)
 
         # Stateless fallback: decrypt self-contained bg1 token
         decoded = self._decode_token(state)
@@ -412,37 +398,22 @@ class _StateStore:
         if candidates:
             return max(candidates, key=lambda item: item[1].created_wall)
 
-        col = self._fs_collection()
-        if col is not None:
-            try:
-                query = (
-                    col.where("user_id", "==", user_id)
-                    .where("provider", "==", provider)
-                    .where("consumed", "==", False)
-                    .limit(10)
-                )
-                fs_candidates: list[tuple[str, _PendingPairing]] = []
-                for snap in query.stream():
-                    data = snap.to_dict() or {}
-                    st = str(data.get("state") or "")
-                    if not st or st in self._consumed:
-                        continue
-                    p = _PendingPairing(
-                        provider=str(data.get("provider") or ""),
-                        user_id=str(data.get("user_id") or ""),
-                        verifier=data.get("verifier"),
-                        return_to=_validate_return_to(data.get("return_to")),
-                        redirect_uri=data.get("redirect_uri"),
-                        created_wall=float(data.get("created_wall") or 0.0),
-                    )
-                    if not p.expired():
-                        fs_candidates.append((st, p))
-                if fs_candidates:
-                    best = max(fs_candidates, key=lambda item: item[1].created_wall)
-                    self._items[best[0]] = best[1]
-                    return best
-            except Exception as exc:
-                logger.debug("oauth state firestore peek_for_user degraded: %s", type(exc).__name__)
+        durable_candidates: list[tuple[str, _PendingPairing]] = []
+        for key, data in self._store.list_values(limit=STATE_MAX):
+            if data.get("consumed"):
+                continue
+            st = str(data.get("state") or key)
+            if not st or st in self._consumed:
+                continue
+            if str(data.get("user_id") or "") != user_id or str(data.get("provider") or "") != provider:
+                continue
+            p = self._deserialize_pending(data)
+            if not p.expired():
+                durable_candidates.append((st, p))
+        if durable_candidates:
+            best = max(durable_candidates, key=lambda item: item[1].created_wall)
+            self._items[best[0]] = best[1]
+            return best
 
         return None
 
@@ -458,6 +429,14 @@ class _StateStore:
 
 
 _states = _StateStore()
+
+
+def set_state_store(store: DurableTTLStore | None) -> None:
+    """Test/composition-root hook to replace the pairing OAuth state backend."""
+    global _states
+    _states = _StateStore(store=store)
+
+
 _in_memory_lastfm: dict[str, dict[str, Any]] = {}
 _in_memory_spotify_meta: dict[str, dict[str, Any]] = {}
 

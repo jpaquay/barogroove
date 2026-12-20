@@ -48,6 +48,8 @@ from backend.app.contracts import (
 )
 from backend.app.identity import ANONYMOUS_USER_ID
 from backend.app.main import _OPTIONAL_ROUTERS, create_app
+from backend.app.middleware.rate_limit import TokenBucketLimiter
+from backend.app.routes.share import reset_share_rate_limiter, set_share_rate_limiter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -106,6 +108,8 @@ def _make_playlist(
 @pytest.fixture()
 def client() -> TestClient:
     clear_public_postcard_cache()
+    set_share_rate_limiter(None)
+    reset_share_rate_limiter()
     app = create_app(Settings(environment="local", weather_offline=True, public_host="bg.netdev.be"))
     return TestClient(app)
 
@@ -400,3 +404,45 @@ def test_share_router_wired_and_firebase_rewrite_configured() -> None:
     share_rule = next(r for r in rewrites if r["source"] == "/share/**")
     assert share_rule["run"]["serviceId"] == "barogroove-api"
     assert share_rule["run"]["region"] == "europe-west1"
+
+
+# ---------------------------------------------------------------------------
+# 6. Per-IP token-bucket rate limiting (429 + Retry-After, no private leak)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_share_endpoints_enforce_per_ip_rate_limit_without_leaking_private_ids(
+    client: TestClient,
+) -> None:
+    almanac = get_container().almanac()
+    pub = _make_playlist(playlist_id="rl-pub-1", title="Public Mix", public=True)
+    priv = _make_playlist(playlist_id="rl-priv-1", title="Private Secret Mix", public=False)
+    await almanac.record_forge(pub)
+    await almanac.record_forge(priv)
+
+    set_share_rate_limiter(TokenBucketLimiter(requests_per_minute=60, burst=2))
+    try:
+        ip_a = {"X-Forwarded-For": "203.0.113.10"}
+        ip_b = {"X-Forwarded-For": "203.0.113.20"}
+
+        # Two requests from IP A consume its burst (HTML + SVG)
+        assert client.get("/share/rl-pub-1", headers=ip_a).status_code == 200
+        assert client.get("/share/rl-pub-1/postcard.svg", headers=ip_a).status_code == 200
+
+        # Third request from IP A returns 429 + Retry-After on both public and private IDs
+        throttled_pub = client.get("/share/rl-pub-1", headers=ip_a)
+        assert throttled_pub.status_code == 429
+        assert int(throttled_pub.headers["retry-after"]) >= 1
+        assert throttled_pub.headers["cache-control"] == "no-store"
+
+        throttled_priv = client.get("/share/rl-priv-1/postcard.svg", headers=ip_a)
+        assert throttled_priv.status_code == 429
+        assert int(throttled_priv.headers["retry-after"]) >= 1
+        assert "Private Secret Mix" not in throttled_priv.text
+
+        # Different IP B still has its own independent bucket
+        assert client.get("/share/rl-pub-1", headers=ip_b).status_code == 200
+        assert client.get("/share/rl-priv-1", headers=ip_b).status_code == 404
+    finally:
+        set_share_rate_limiter(None)

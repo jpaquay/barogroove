@@ -57,12 +57,14 @@ import json
 import logging
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 from pydantic import BaseModel
+
+from ..security.durable_store import DurableTTLStore, FirestoreTTLStore
 
 log = logging.getLogger("barogroove.forge.jobs")
 
@@ -161,9 +163,70 @@ class ForgeJob:
         return self.status in TERMINAL
 
     def _playlist_id(self) -> str | None:
+        if isinstance(self.result, Mapping):
+            playlist = self.result.get("playlist")
+            if isinstance(playlist, Mapping):
+                pid = playlist.get("id")
+                return str(pid) if pid else None
         playlist = getattr(self.result, "playlist", None)
         pid = getattr(playlist, "id", None)
         return str(pid) if pid else None
+
+    @staticmethod
+    def _serialize_result(result: Any) -> Any:
+        if result is None:
+            return None
+        if hasattr(result, "model_dump"):
+            return result.model_dump(mode="json")
+        if isinstance(result, (str, int, float, bool, list, dict)):
+            return result
+        return None
+
+    def to_record(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "owner": self.owner,
+            "fingerprint": self.fingerprint,
+            "status": self.status,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "started_at": self.started_at.isoformat() if self.started_at else None,
+            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+            "error": self.error,
+            "result": self._serialize_result(self.result),
+        }
+
+    @staticmethod
+    def _parse_dt(value: Any, *, default: datetime | None = None) -> datetime | None:
+        if isinstance(value, datetime):
+            return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        if isinstance(value, str) and value:
+            try:
+                parsed = datetime.fromisoformat(value)
+                return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+            except ValueError:
+                return default
+        return default
+
+    @classmethod
+    def from_record(cls, data: Mapping[str, Any]) -> ForgeJob:
+        raw_status = str(data.get("status") or "queued")
+        status_val: JobState = (
+            cast(JobState, raw_status) if raw_status in ("queued", "running", "done", "failed") else "queued"
+        )
+        now = _now()
+        return cls(
+            id=str(data.get("id") or ""),
+            owner=str(data.get("owner") or ""),
+            fingerprint=str(data.get("fingerprint") or ""),
+            status=status_val,
+            created_at=cls._parse_dt(data.get("created_at"), default=now) or now,
+            updated_at=cls._parse_dt(data.get("updated_at"), default=now) or now,
+            started_at=cls._parse_dt(data.get("started_at")),
+            finished_at=cls._parse_dt(data.get("finished_at")),
+            result=data.get("result"),
+            error=str(data["error"]) if data.get("error") is not None else None,
+        )
 
     def envelope(self, *, resumed: bool = False) -> ForgeJobEnvelope:
         return ForgeJobEnvelope(
@@ -209,7 +272,7 @@ def fingerprint(owner: str, request: Any) -> str:
 
 
 class ForgeJobRegistry:
-    """In-process job table. See the module docstring for the lifetime caveat."""
+    """Tracked forge job table backed by :class:`DurableTTLStore` for multi-instance polling."""
 
     def __init__(
         self,
@@ -217,11 +280,21 @@ class ForgeJobRegistry:
         max_jobs: int = DEFAULT_MAX_JOBS,
         ttl_s: float = DEFAULT_TTL_S,
         run_timeout_s: float = DEFAULT_RUN_TIMEOUT_S,
+        store: DurableTTLStore | None = None,
     ) -> None:
         self._jobs: OrderedDict[str, ForgeJob] = OrderedDict()
         self._max_jobs = max_jobs
         self._ttl_s = ttl_s
         self._run_timeout_s = run_timeout_s
+        self._store: DurableTTLStore = (
+            store
+            if store is not None
+            else FirestoreTTLStore(
+                "forge_jobs",
+                max_items=max_jobs,
+                default_ttl_s=max(1.0, float(ttl_s)) if ttl_s > 0 else 1.0,
+            )
+        )
         # An asyncio.Lock binds to the loop it is first awaited on. The suite
         # runs each case under its own asyncio.run(), so cache the loop with
         # the lock and rebuild when it changes. Same trick firestore.py uses
@@ -230,6 +303,13 @@ class ForgeJobRegistry:
         self._lock_loop: asyncio.AbstractEventLoop | None = None
 
     # -- internals ---------------------------------------------------------
+
+    def _persist_job(self, job: ForgeJob) -> None:
+        if job.terminal and self._ttl_s <= 0.0:
+            self._store.delete(job.id)
+            return
+        ttl = self._ttl_s if job.terminal else max(self._run_timeout_s + 60.0, self._ttl_s, 60.0)
+        self._store.set(job.id, job.to_record(), ttl_s=ttl)
 
     def _lock_for_loop(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -247,6 +327,7 @@ class ForgeJobRegistry:
             finished = job.finished_at or job.updated_at
             if (now - finished).total_seconds() > self._ttl_s:
                 self._jobs.pop(jid, None)
+                self._store.delete(jid)
 
         if len(self._jobs) <= self._max_jobs:
             return
@@ -255,17 +336,25 @@ class ForgeJobRegistry:
                 break
             if job.terminal:
                 self._jobs.pop(jid, None)
+                self._store.delete(jid)
 
     def _find_active(self, owner: str, fp: str) -> ForgeJob | None:
         for job in reversed(self._jobs.values()):  # newest first
             if job.owner == owner and job.fingerprint == fp and not job.terminal:
                 return job
+        for _, record in self._store.list_values(limit=self._max_jobs):
+            if record.get("owner") != owner or record.get("fingerprint") != fp:
+                continue
+            remote_job = ForgeJob.from_record(record)
+            if not remote_job.terminal:
+                return remote_job
         return None
 
     async def _run(self, job: ForgeJob, runner: Callable[[], Awaitable[Any]]) -> None:
         job.status = "running"
         job.started_at = _now()
         job.updated_at = job.started_at
+        self._persist_job(job)
         try:
             job.result = await asyncio.wait_for(runner(), timeout=self._run_timeout_s)
         except asyncio.CancelledError:
@@ -273,6 +362,7 @@ class ForgeJobRegistry:
             job.error = "cancelled"
             job.finished_at = _now()
             job.updated_at = job.finished_at
+            self._persist_job(job)
             raise
         except TimeoutError:
             job.status = "failed"
@@ -288,6 +378,7 @@ class ForgeJobRegistry:
             if job.finished_at is None:
                 job.finished_at = _now()
             job.updated_at = job.finished_at
+            self._persist_job(job)
 
     # -- public surface ----------------------------------------------------
 
@@ -309,6 +400,10 @@ class ForgeJobRegistry:
 
             if job_id:
                 existing = self._jobs.get(job_id)
+                if existing is None:
+                    remote = self._store.get(job_id)
+                    if remote is not None:
+                        existing = ForgeJob.from_record(remote)
                 if existing is not None:
                     if existing.owner != owner:
                         raise PermissionError("job belongs to someone else")
@@ -321,6 +416,7 @@ class ForgeJobRegistry:
 
             job = ForgeJob(id=job_id or uuid.uuid4().hex, owner=owner, fingerprint=fp)
             self._jobs[job.id] = job
+            self._persist_job(job)
             # Hold the Task on the job: asyncio keeps only a weak reference to
             # running tasks, so a bare create_task can be collected mid-flight.
             job.task = asyncio.create_task(self._run(job, runner), name=f"forge-job-{job.id}")
@@ -329,6 +425,10 @@ class ForgeJobRegistry:
     def get(self, job_id: str, *, owner: str | None = None) -> ForgeJob | None:
         job = self._jobs.get(job_id)
         if job is None:
+            remote = self._store.get(job_id)
+            if remote is not None:
+                job = ForgeJob.from_record(remote)
+        if job is None:
             return None
         if owner is not None and job.owner != owner:
             return None
@@ -336,13 +436,28 @@ class ForgeJobRegistry:
 
     def list_for(self, owner: str, *, limit: int = 10) -> list[ForgeJob]:
         """Newest first. This is how a client that lost its id reconnects."""
-        out = [j for j in reversed(self._jobs.values()) if j.owner == owner]
+        by_id: dict[str, ForgeJob] = {}
+        for _, record in self._store.list_values(limit=max(self._max_jobs, limit)):
+            if record.get("owner") == owner:
+                remote_job = ForgeJob.from_record(record)
+                if remote_job.id:
+                    by_id[remote_job.id] = remote_job
+        for job in self._jobs.values():
+            if job.owner == owner:
+                by_id[job.id] = job
+        out = sorted(by_id.values(), key=lambda j: j.created_at, reverse=True)
         return out[: max(1, limit)]
 
     def latest_active(self, owner: str) -> ForgeJob | None:
         for job in reversed(self._jobs.values()):
             if job.owner == owner and not job.terminal:
                 return job
+        for _, record in self._store.list_values(limit=self._max_jobs):
+            if record.get("owner") != owner:
+                continue
+            remote_job = ForgeJob.from_record(record)
+            if not remote_job.terminal:
+                return remote_job
         return None
 
     def __len__(self) -> int:
@@ -356,6 +471,7 @@ class ForgeJobRegistry:
                 with contextlib.suppress(Exception):  # pragma: no cover - loop already gone
                     task.cancel()
         self._jobs.clear()
+        self._store.clear()
 
 
 # ==========================================================================

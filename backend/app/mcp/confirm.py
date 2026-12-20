@@ -67,6 +67,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+from ..security.durable_store import DurableTTLStore, FirestoreTTLStore
+
 __all__ = [
     "ConfirmationTicket",
     "ConfirmationRequired",
@@ -167,24 +169,76 @@ class ConfirmationInvalid(Exception):
 # The store
 # --------------------------------------------------------------------------- #
 #
-# Process-local on purpose. A ticket is valid for seconds, is single-use, and
-# is only ever redeemed by the same client that was just refused -- the
-# properties that would make a shared store worth its cost (durability, fan-out
-# across replicas) are properties a confirmation should NOT have. Behind
-# several replicas a user who is load-balanced elsewhere mid-confirmation is
-# told the confirmation expired and asked again, which is the correct failure
-# direction: it errs toward asking twice, never toward writing unasked.
+# Backed by DurableTTLStore (Firestore ``confirm_tickets`` with ``expire_at``
+# TTL in prod, bounded LRU MemoryTTLStore locally) so Cloud Run scale-out
+# (maxScale > 1) preserves single-use confirmation tickets across replicas
+# while still failing closed on expiry, replay, or principal mismatch.
 _TICKETS: dict[str, ConfirmationTicket] = {}
+_TICKET_STORE: DurableTTLStore | None = None
+
+
+def get_ticket_store() -> DurableTTLStore:
+    """Return the active :class:`DurableTTLStore` backing confirmation tickets."""
+    global _TICKET_STORE
+    if _TICKET_STORE is None:
+        _TICKET_STORE = FirestoreTTLStore(
+            "confirm_tickets",
+            max_items=_MAX_OUTSTANDING,
+            default_ttl_s=TICKET_TTL_SECONDS,
+        )
+    return _TICKET_STORE
+
+
+def set_ticket_store(store: DurableTTLStore | None) -> None:
+    """Test/composition-root hook to replace the ticket backing store."""
+    global _TICKET_STORE
+    _TICKETS.clear()
+    _TICKET_STORE = store
+
+
+def _serialize_ticket(ticket: ConfirmationTicket, *, now_mono: float) -> dict[str, Any]:
+    now_wall = time.time()
+    age = max(0.0, now_mono - ticket.issued_at)
+    remaining = max(0.0, ticket.expires_at - now_mono)
+    return {
+        "token": ticket.token,
+        "function": ticket.function,
+        "principal": ticket.principal,
+        "issued_wall": now_wall - age,
+        "expires_wall": now_wall + remaining,
+        "arguments": dict(ticket.arguments),
+    }
+
+
+def _deserialize_ticket(data: Mapping[str, Any], *, now_mono: float) -> ConfirmationTicket:
+    now_wall = time.time()
+    issued_wall = float(data.get("issued_wall") or now_wall)
+    expires_wall = float(data.get("expires_wall") or now_wall)
+    age = max(0.0, now_wall - issued_wall)
+    remaining = expires_wall - now_wall
+    raw_args = data.get("arguments")
+    arguments = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    return ConfirmationTicket(
+        token=str(data.get("token") or ""),
+        function=str(data.get("function") or ""),
+        principal=str(data.get("principal") or ""),
+        issued_at=now_mono - age,
+        expires_at=now_mono + remaining,
+        arguments=arguments,
+    )
 
 
 def reset_tickets() -> None:
     """Drop every outstanding ticket. Tests, and process shutdown."""
     _TICKETS.clear()
+    if _TICKET_STORE is not None:
+        _TICKET_STORE.clear()
 
 
 def outstanding() -> int:
     """How many unspent tickets exist. Diagnostics only."""
-    return len(_TICKETS)
+    _evict_expired(now=time.monotonic())
+    return len(get_ticket_store())
 
 
 def _evict_expired(*, now: float) -> None:
@@ -216,6 +270,11 @@ def issue(
         arguments=dict(arguments or {}),
     )
     _TICKETS[ticket.token] = ticket
+    get_ticket_store().set(
+        ticket.token,
+        _serialize_ticket(ticket, now_mono=now),
+        ttl_s=TICKET_TTL_SECONDS,
+    )
     return ticket
 
 
@@ -230,9 +289,12 @@ def redeem(token: str, *, function: str, principal: str) -> ConfirmationTicket:
     now = time.monotonic()
     _evict_expired(now=now)
 
-    ticket = _TICKETS.pop(token, None)  # single use: gone either way
-    if ticket is None:
+    local_ticket = _TICKETS.pop(token, None)  # single use: gone either way
+    record = get_ticket_store().pop(token)
+    if record is None:
         raise ConfirmationInvalid("That confirmation is no longer valid. Nothing was changed — ask again.")
+
+    ticket = local_ticket if local_ticket is not None else _deserialize_ticket(record, now_mono=now)
     if ticket.expired(now=now):
         raise ConfirmationInvalid("That confirmation expired. Nothing was changed — ask again.")
     if ticket.function != function:

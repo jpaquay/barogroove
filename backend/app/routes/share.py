@@ -30,6 +30,7 @@ from typing import Any, Final
 from urllib.parse import quote
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 
 from ..a2ui.postcard import (
     POSTCARD_HEIGHT,
@@ -41,6 +42,7 @@ from ..a2ui.postcard import (
 from ..config import get_settings
 from ..container import get_container
 from ..contracts import Playlist, resolve_theme_id
+from ..middleware.rate_limit import TokenBucketLimiter
 from ..sonic.themes import THEMES
 
 log = logging.getLogger("barogroove.routes.share")
@@ -59,6 +61,71 @@ _SVG_CSP: Final[str] = "default-src 'none'; style-src 'unsafe-inline'"
 
 # Conservative document-ID allowlist matching Firestore / UUID / slug IDs.
 _PLAYLIST_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+# Per-IP token-bucket rate limiter protecting public share & SVG postcard routes.
+SHARE_RATE_LIMIT_RPM: Final[int] = 60
+SHARE_RATE_LIMIT_BURST: Final[int] = 30
+_SHARE_RATE_LIMITER: TokenBucketLimiter = TokenBucketLimiter(
+    requests_per_minute=SHARE_RATE_LIMIT_RPM,
+    burst=SHARE_RATE_LIMIT_BURST,
+)
+
+
+def get_share_rate_limiter() -> TokenBucketLimiter:
+    """Return the active per-IP token-bucket limiter for ``/share/*`` routes."""
+    return _SHARE_RATE_LIMITER
+
+
+def set_share_rate_limiter(limiter: TokenBucketLimiter | None) -> None:
+    """Test/composition-root hook to replace the ``/share/*`` rate limiter."""
+    global _SHARE_RATE_LIMITER
+    _SHARE_RATE_LIMITER = limiter or TokenBucketLimiter(
+        requests_per_minute=SHARE_RATE_LIMIT_RPM,
+        burst=SHARE_RATE_LIMIT_BURST,
+    )
+
+
+def reset_share_rate_limiter() -> None:
+    """Clear all per-IP buckets for ``/share/*`` routes."""
+    _SHARE_RATE_LIMITER.reset()
+
+
+def _client_ip(request: Request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        first_ip = xff.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    client = getattr(request, "client", None)
+    host = getattr(client, "host", None) if client is not None else None
+    return str(host) if host else "unknown"
+
+
+def _enforce_share_rate_limit(request: Request) -> JSONResponse | None:
+    """Enforce per-IP token-bucket rate limiting before any playlist lookup.
+
+    Running before ``_load_public_playlist`` guarantees that throttled requests
+    never leak whether a private or nonexistent playlist ID exists.
+    """
+    limiter = get_share_rate_limiter()
+    key = f"share:ip:{_client_ip(request)}"
+    allowed, remaining, retry_after = limiter.allow(key)
+    if allowed:
+        return None
+    return JSONResponse(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        content={
+            "error": "rate_limit_exceeded",
+            "detail": "Too many requests. Please retry shortly.",
+            "retry_after": retry_after,
+        },
+        headers={
+            "Retry-After": str(retry_after),
+            "Cache-Control": _CACHE_CONTROL_PRIVATE_MISS,
+            "X-RateLimit-Limit": str(limiter.capacity),
+            "X-RateLimit-Remaining": str(remaining),
+        },
+    )
 
 
 def _esc(value: object) -> str:
@@ -305,6 +372,10 @@ async def get_shared_playlist_page(
     if_none_match: str | None = Header(default=None, alias="If-None-Match"),
 ) -> Response:
     """Serve lightweight, strictly HTML-escaped OG landing HTML for a public playlist."""
+    throttled = _enforce_share_rate_limit(request)
+    if throttled is not None:
+        return throttled
+
     playlist = await _load_public_playlist(playlist_id)
     if playlist is None:
         raise _not_found()
@@ -330,9 +401,14 @@ async def get_shared_playlist_page(
 )
 async def get_shared_playlist_postcard_svg(
     playlist_id: str,
+    request: Request,
     if_none_match: str | None = Header(default=None, alias="If-None-Match"),
 ) -> Response:
     """Serve a cached, ETag-validated SVG Barograph Postcard for a public playlist."""
+    throttled = _enforce_share_rate_limit(request)
+    if throttled is not None:
+        return throttled
+
     playlist = await _load_public_playlist(playlist_id)
     if playlist is None:
         raise _not_found()
