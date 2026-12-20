@@ -32,11 +32,16 @@
 /// user cannot detect.
 library;
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../api/client.dart';
 import '../../app_theme.dart';
+import '../../screens/widgets/console/console_tokens.dart';
+import '../../screens/widgets/console/sky_lab_api.dart';
+import '../../screens/widgets/postcard_share_sheet.dart';
 import '../catalog.dart';
 import '../messages.dart';
 
@@ -66,35 +71,219 @@ enum SkyDim {
   final bool signed;
 }
 
-class SkyDialComponent extends StatelessWidget {
-  const SkyDialComponent({required this.node, super.key});
+/// Callback used by [SkyDialComponent] to run `POST /api/sky/simulate`.
+typedef SkySimulateCallback = Future<ApiResult<SkySimulationResult>> Function(
+  SkySimulationRequest request,
+);
+
+class SkyDialComponent extends StatefulWidget {
+  const SkyDialComponent({
+    required this.node,
+    this.interactiveLabEnabled = true,
+    this.initiallyScrubbing = false,
+    this.debounceDuration = const Duration(milliseconds: 100),
+    this.onSimulate,
+    this.onOpenPostcard,
+    super.key,
+  });
 
   final A2uiNode node;
+
+  /// Enables the interactive "What-If Sky Lab" scrubbing controls and direct
+  /// horizontal drag on the pressure trend arc.
+  final bool interactiveLabEnabled;
+
+  /// When true, the What-If Sky Lab slider panel starts expanded.
+  final bool initiallyScrubbing;
+
+  /// Debounce window for `POST /api/sky/simulate` calls (contract: `<= 120ms`).
+  final Duration debounceDuration;
+
+  /// Optional simulator override for deterministic offline testing.
+  final SkySimulateCallback? onSimulate;
+
+  /// Optional postcard share callback override.
+  final void Function(SkySimulationRequest request)? onOpenPostcard;
+
+  @override
+  State<SkyDialComponent> createState() => _SkyDialComponentState();
+}
+
+class _SkyDialComponentState extends State<SkyDialComponent> {
+  bool _labOpen = false;
+  double? _scrubPressureTrend6h;
+  double? _scrubGoldenHour;
+  double? _scrubGustVariance;
+
+  Timer? _debounceTimer;
+  int _requestSeq = 0;
+  bool _simulating = false;
+  SkySimulationResult? _simulation;
+  String? _simulationError;
+
+  @override
+  void initState() {
+    super.initState();
+    _labOpen = widget.initiallyScrubbing;
+  }
+
+  @override
+  void dispose() {
+    _debounceTimer?.cancel();
+    super.dispose();
+  }
+
+  bool get _hasScrubOverrides =>
+      _scrubPressureTrend6h != null ||
+      _scrubGoldenHour != null ||
+      _scrubGustVariance != null;
+
+  double _boundDim(JsonMap vector, SkyDim d) =>
+      (asDoubleOrNull(vector[d.key]) ?? 0).clamp(d.signed ? -1.0 : 0.0, 1.0);
+
+  double _effectiveDim(JsonMap vector, SkyDim d) {
+    return switch (d) {
+      SkyDim.pressureTrend6h =>
+        _scrubPressureTrend6h ?? _boundDim(vector, SkyDim.pressureTrend6h),
+      SkyDim.goldenHourProximity =>
+        _scrubGoldenHour ?? _boundDim(vector, SkyDim.goldenHourProximity),
+      SkyDim.gustVariance =>
+        _scrubGustVariance ?? _boundDim(vector, SkyDim.gustVariance),
+      _ => _boundDim(vector, d),
+    };
+  }
+
+  SkySimulationRequest _buildRequest(JsonMap vector) {
+    final Map<String, double> baseSky = <String, double>{
+      for (final SkyDim d in SkyDim.values) d.key: _boundDim(vector, d),
+    };
+    return SkySimulationRequest(
+      sky: baseSky,
+      pressureTrend6h: _effectiveDim(vector, SkyDim.pressureTrend6h),
+      goldenHourProximity: _effectiveDim(vector, SkyDim.goldenHourProximity),
+      gustVariance: _effectiveDim(vector, SkyDim.gustVariance),
+    );
+  }
+
+  void _scheduleSimulation(JsonMap vector) {
+    _debounceTimer?.cancel();
+    final Duration delay = widget.debounceDuration >
+            const Duration(milliseconds: 120)
+        ? const Duration(milliseconds: 120)
+        : widget.debounceDuration;
+    _debounceTimer = Timer(delay, () {
+      unawaited(_runSimulation(_buildRequest(vector)));
+    });
+  }
+
+  Future<void> _runSimulation(SkySimulationRequest request) async {
+    final int seq = ++_requestSeq;
+    if (mounted) {
+      setState(() {
+        _simulating = true;
+        _simulationError = null;
+      });
+    }
+
+    final SkySimulateCallback runner =
+        widget.onSimulate ?? SkyLabApi.shared.simulate;
+    final ApiResult<SkySimulationResult> result = await runner(request);
+    if (!mounted || seq != _requestSeq) return;
+
+    result.when(
+      ok: (SkySimulationResult sim) {
+        setState(() {
+          _simulation = sim;
+          _simulating = false;
+          _simulationError = null;
+        });
+      },
+      failed: (ApiFailure<SkySimulationResult> failure) {
+        setState(() {
+          _simulating = false;
+          _simulationError = failure.message;
+        });
+      },
+    );
+  }
+
+  void _onScrubPressureHpa(JsonMap vector, double hpa) {
+    final double normalized = SkySimulationRequest.hpaToNormalizedTrend(hpa);
+    setState(() {
+      _labOpen = true;
+      _scrubPressureTrend6h = normalized;
+    });
+    _scheduleSimulation(vector);
+  }
+
+  void _onScrubGoldenHour(JsonMap vector, double value) {
+    setState(() {
+      _labOpen = true;
+      _scrubGoldenHour = value.clamp(0.0, 1.0);
+    });
+    _scheduleSimulation(vector);
+  }
+
+  void _onScrubGustVariance(JsonMap vector, double value) {
+    setState(() {
+      _labOpen = true;
+      _scrubGustVariance = value.clamp(0.0, 1.0);
+    });
+    _scheduleSimulation(vector);
+  }
+
+  void _resetScrub() {
+    _debounceTimer?.cancel();
+    _requestSeq++;
+    setState(() {
+      _scrubPressureTrend6h = null;
+      _scrubGoldenHour = null;
+      _scrubGustVariance = null;
+      _simulating = false;
+      _simulation = null;
+      _simulationError = null;
+    });
+  }
+
+  void _openPostcard(JsonMap vector) {
+    final SkySimulationRequest request = _buildRequest(vector);
+    if (widget.onOpenPostcard != null) {
+      widget.onOpenPostcard!(request);
+      return;
+    }
+    unawaited(
+      showPostcardShareSheet(
+        context,
+        simulationRequest: request,
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     // The server binds one object; we read the nine floats out of it. Reading
     // a whole object rather than nine separate bindings keeps the wire
     // payload sane and means one updateDataModel on /sky refreshes the dial.
-    final JsonMap? vector = node.map('vector') ?? node.map('sky');
+    final JsonMap? vector = widget.node.map('vector') ?? widget.node.map('sky');
     if (vector == null) {
       return A2uiPlaceholder.binding(
-        componentId: node.id,
+        componentId: widget.node.id,
         detail: 'no SkyVector bound to "vector"',
       );
     }
 
-    double dim(SkyDim d) =>
-        (asDoubleOrNull(vector[d.key]) ?? 0).clamp(d.signed ? -1.0 : 0.0, 1.0);
+    double dim(SkyDim d) => _effectiveDim(vector, d);
 
     final bool stale = asBoolOrNull(vector['stale']) ?? false;
     final String? observedAt = asStringOrNull(vector['observed_at']);
     final List<String> notes = asStringList(vector['notes']);
 
-    final ColorScheme colors = node.colors;
-    final TextTheme text = node.text;
-    final String title = node.stringOr('title', 'SKY READING');
+    final ColorScheme colors = widget.node.colors;
+    final TextTheme text = widget.node.text;
+    final String title = widget.node.stringOr('title', 'SKY READING');
     final double trendVal = dim(SkyDim.pressureTrend6h);
+    final double goldenHourVal = dim(SkyDim.goldenHourProximity);
+    final double gustVal = dim(SkyDim.gustVariance);
 
     return Semantics(
       container: true,
@@ -110,7 +299,7 @@ class SkyDialComponent extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: <Widget>[
                   Expanded(
                     child: Semantics(
@@ -122,6 +311,51 @@ class SkyDialComponent extends StatelessWidget {
                     ),
                   ),
                   if (stale) const _StaleBadge(),
+                  if (widget.interactiveLabEnabled) ...<Widget>[
+                    const SizedBox(width: BgSpace.xs),
+                    Semantics(
+                      button: true,
+                      toggled: _labOpen,
+                      label: _labOpen
+                          ? 'Hide What-If Sky Lab sliders'
+                          : 'Open What-If Sky Lab sliders',
+                      child: TextButton.icon(
+                        key: ForgeKeys.skyLabToggle,
+                        onPressed: () => setState(() => _labOpen = !_labOpen),
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: BgSpace.sm,
+                          ),
+                        ),
+                        icon: Icon(
+                          _labOpen ? Icons.tune : Icons.science_outlined,
+                          size: BgIcon.inline,
+                        ),
+                        label: Text(_labOpen ? 'Hide Lab' : 'What-If Lab'),
+                      ),
+                    ),
+                    Semantics(
+                      button: true,
+                      label: 'Share SVG barograph postcard',
+                      child: Tooltip(
+                        message: 'Share SVG barograph postcard',
+                        child: IconButton(
+                          key: ForgeKeys.skyLabPostcardButton,
+                          onPressed: () => _openPostcard(vector),
+                          constraints: const BoxConstraints(
+                            minWidth: 48,
+                            minHeight: 48,
+                          ),
+                          icon: Icon(
+                            Icons.ios_share_rounded,
+                            size: BgIcon.chrome,
+                            color: colors.onSurface,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
               const SizedBox(height: BgSpace.lg),
@@ -130,7 +364,39 @@ class SkyDialComponent extends StatelessWidget {
               _PressureTrendHero(
                 value: trendVal,
                 observedAt: observedAt,
+                onHorizontalScrub: widget.interactiveLabEnabled
+                    ? (double deltaNorm) {
+                        final double nextNorm =
+                            (trendVal + deltaNorm).clamp(-1.0, 1.0);
+                        _onScrubPressureHpa(
+                          vector,
+                          SkySimulationRequest.normalizedTrendToHpa(nextNorm),
+                        );
+                      }
+                    : null,
               ),
+
+              if (widget.interactiveLabEnabled && _labOpen) ...<Widget>[
+                const SizedBox(height: BgSpace.lg),
+                _WhatIfSkyLabPanel(
+                  pressureHpa:
+                      SkySimulationRequest.normalizedTrendToHpa(trendVal),
+                  goldenHour: goldenHourVal,
+                  gustVariance: gustVal,
+                  hasOverrides: _hasScrubOverrides,
+                  simulating: _simulating,
+                  simulation: _simulation,
+                  error: _simulationError,
+                  onPressureHpaChanged: (double hpa) =>
+                      _onScrubPressureHpa(vector, hpa),
+                  onGoldenHourChanged: (double v) =>
+                      _onScrubGoldenHour(vector, v),
+                  onGustVarianceChanged: (double v) =>
+                      _onScrubGustVariance(vector, v),
+                  onReset: _resetScrub,
+                  onSharePostcard: () => _openPostcard(vector),
+                ),
+              ],
 
               const SizedBox(height: BgSpace.xl),
               Divider(color: colors.outlineVariant),
@@ -257,11 +523,18 @@ class SkyDialComponent extends StatelessWidget {
 /// gets the gold (settling). Flat gets slate. Colour is doing semantic work
 /// here, which is why it is the one place gold is allowed to be large.
 class _PressureTrendHero extends StatelessWidget {
-  const _PressureTrendHero({required this.value, this.observedAt});
+  const _PressureTrendHero({
+    required this.value,
+    this.observedAt,
+    this.onHorizontalScrub,
+  });
 
   /// Normalised trend in [-1, 1]. Negative is falling.
   final double value;
   final String? observedAt;
+
+  /// Optional horizontal drag scrub delta (in normalised `[-1, 1]` units).
+  final ValueChanged<double>? onHorizontalScrub;
 
   @override
   Widget build(BuildContext context) {
@@ -288,45 +561,57 @@ class _PressureTrendHero extends StatelessWidget {
             child: Semantics(
               label: 'Pressure trend gauge arc',
               value: '$reading ($signedValue)',
+              hint: onHorizontalScrub == null
+                  ? null
+                  : 'Drag left or right to scrub six hour pressure trend',
               excludeSemantics: true,
               child: Tooltip(
                 message: '6h barometric derivative: $reading ($signedValue)',
-                child: SizedBox(
-                  width: dialSize,
-                  height: dialSize,
-                  child: CustomPaint(
-                    isComplex: true,
-                    painter: _TrendArcPainter(
-                      value: value,
-                      track: colors.outlineVariant,
-                      tone: tone,
-                    ),
-                    child: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            value.abs() < 0.05
-                                ? Icons.remove
-                                : value < 0
-                                    ? Icons.south_east
-                                    : Icons.north_east,
-                            size: narrow ? 18 : 20,
-                            color: tone,
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            signedValue,
-                            style:
-                                (narrow ? text.titleLarge : text.headlineMedium)
-                                    ?.copyWith(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onHorizontalDragUpdate: onHorizontalScrub == null
+                      ? null
+                      : (DragUpdateDetails details) {
+                          onHorizontalScrub!(details.delta.dx / dialSize);
+                        },
+                  child: SizedBox(
+                    width: dialSize,
+                    height: dialSize,
+                    child: CustomPaint(
+                      isComplex: true,
+                      painter: _TrendArcPainter(
+                        value: value,
+                        track: colors.outlineVariant,
+                        tone: tone,
+                      ),
+                      child: Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              value.abs() < 0.05
+                                  ? Icons.remove
+                                  : value < 0
+                                      ? Icons.south_east
+                                      : Icons.north_east,
+                              size: narrow ? 18 : 20,
                               color: tone,
-                              fontFeatures: const <FontFeature>[
-                                FontFeature.tabularFigures(),
-                              ],
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 2),
+                            Text(
+                              signedValue,
+                              style: (narrow
+                                      ? text.titleLarge
+                                      : text.headlineMedium)
+                                  ?.copyWith(
+                                color: tone,
+                                fontFeatures: const <FontFeature>[
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -669,4 +954,432 @@ class _StaleBadge extends StatelessWidget {
       ),
     );
   }
+}
+
+// ===========================================================================
+// Interactive "What-If Sky Lab" panel
+// ===========================================================================
+
+class _WhatIfSkyLabPanel extends StatelessWidget {
+  const _WhatIfSkyLabPanel({
+    required this.pressureHpa,
+    required this.goldenHour,
+    required this.gustVariance,
+    required this.hasOverrides,
+    required this.simulating,
+    required this.simulation,
+    required this.error,
+    required this.onPressureHpaChanged,
+    required this.onGoldenHourChanged,
+    required this.onGustVarianceChanged,
+    required this.onReset,
+    required this.onSharePostcard,
+  });
+
+  final double pressureHpa;
+  final double goldenHour;
+  final double gustVariance;
+  final bool hasOverrides;
+  final bool simulating;
+  final SkySimulationResult? simulation;
+  final String? error;
+  final ValueChanged<double> onPressureHpaChanged;
+  final ValueChanged<double> onGoldenHourChanged;
+  final ValueChanged<double> onGustVarianceChanged;
+  final VoidCallback onReset;
+  final VoidCallback onSharePostcard;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final TextTheme text = Theme.of(context).textTheme;
+    final String hpaLabel = pressureHpa.abs() < 0.05
+        ? '0.0 hPa'
+        : '${pressureHpa > 0 ? '+' : '−'}${pressureHpa.abs().toStringAsFixed(1)} hPa';
+
+    return Semantics(
+      container: true,
+      label: 'What-If Sky Lab counterfactual controls',
+      child: Container(
+        key: ForgeKeys.skyLabPanel,
+        padding: const EdgeInsets.all(BgSpace.md),
+        decoration: BoxDecoration(
+          color: colors.surfaceContainerLow,
+          borderRadius: BgSpace.br,
+          border: Border.all(color: colors.outlineVariant),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    'WHAT-IF SKY LAB',
+                    style: text.labelSmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                if (simulating)
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: colors.primary,
+                    ),
+                  ),
+                if (hasOverrides) ...<Widget>[
+                  const SizedBox(width: BgSpace.xs),
+                  Semantics(
+                    button: true,
+                    label: 'Reset Sky Lab sliders to live sky reading',
+                    child: TextButton(
+                      key: ForgeKeys.skyLabResetButton,
+                      onPressed: onReset,
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
+                      child: const Text('Reset'),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: BgSpace.xs),
+            _SkyLabSlider(
+              sliderKey: ForgeKeys.skyLabPressureSlider,
+              label: 'Pressure trend (6h)',
+              valueText: hpaLabel,
+              value: pressureHpa.clamp(-12.0, 12.0),
+              min: -12.0,
+              max: 12.0,
+              divisions: 48,
+              onChanged: onPressureHpaChanged,
+            ),
+            _SkyLabSlider(
+              sliderKey: ForgeKeys.skyLabGoldenHourSlider,
+              label: 'Golden hour proximity',
+              valueText: '${(goldenHour.clamp(0.0, 1.0) * 100).round()}%',
+              value: goldenHour.clamp(0.0, 1.0),
+              min: 0.0,
+              max: 1.0,
+              divisions: 20,
+              onChanged: onGoldenHourChanged,
+            ),
+            _SkyLabSlider(
+              sliderKey: ForgeKeys.skyLabGustSlider,
+              label: 'Gust variance',
+              valueText: '${(gustVariance.clamp(0.0, 1.0) * 100).round()}%',
+              value: gustVariance.clamp(0.0, 1.0),
+              min: 0.0,
+              max: 1.0,
+              divisions: 20,
+              onChanged: onGustVarianceChanged,
+            ),
+            if (error != null) ...<Widget>[
+              const SizedBox(height: BgSpace.xs),
+              Text(
+                error!,
+                style: text.bodySmall?.copyWith(color: colors.error),
+              ),
+            ],
+            if (simulation != null) ...<Widget>[
+              const SizedBox(height: BgSpace.sm),
+              _SimulationPreviewCard(
+                simulation: simulation!,
+                onSharePostcard: onSharePostcard,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SkyLabSlider extends StatelessWidget {
+  const _SkyLabSlider({
+    required this.sliderKey,
+    required this.label,
+    required this.valueText,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.divisions,
+    required this.onChanged,
+  });
+
+  final Key sliderKey;
+  final String label;
+  final String valueText;
+  final double value;
+  final double min;
+  final double max;
+  final int divisions;
+  final ValueChanged<double> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final TextTheme text = Theme.of(context).textTheme;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                label,
+                style: text.bodySmall?.copyWith(color: colors.onSurface),
+              ),
+            ),
+            Text(
+              valueText,
+              style: text.labelMedium?.copyWith(
+                color: colors.primary,
+                fontFeatures: const <FontFeature>[
+                  FontFeature.tabularFigures(),
+                ],
+              ),
+            ),
+          ],
+        ),
+        SizedBox(
+          height: 48,
+          child: Semantics(
+            slider: true,
+            label: label,
+            value: valueText,
+            child: Slider(
+              key: sliderKey,
+              value: value,
+              min: min,
+              max: max,
+              divisions: divisions,
+              onChanged: onChanged,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SimulationPreviewCard extends StatelessWidget {
+  const _SimulationPreviewCard({
+    required this.simulation,
+    required this.onSharePostcard,
+  });
+
+  final SkySimulationResult simulation;
+  final VoidCallback onSharePostcard;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final TextTheme text = Theme.of(context).textTheme;
+    final SkyTransferAttribution? top = simulation.topAttribution;
+    final double energy = (simulation.sonic['energy'] ?? 0.0).clamp(0.0, 1.0);
+    final double valence = (simulation.sonic['valence'] ?? 0.0).clamp(0.0, 1.0);
+    final double dance =
+        (simulation.sonic['danceability'] ?? 0.0).clamp(0.0, 1.0);
+    final double acoustic =
+        (simulation.sonic['acousticness'] ?? 0.0).clamp(0.0, 1.0);
+
+    return Semantics(
+      container: true,
+      label: 'Live simulated sonic target preview',
+      value: '${simulation.bpm.toStringAsFixed(1)} BPM, '
+          'arc ${simulation.arc.name}, '
+          'suggested theme ${simulation.suggestedTheme.name}',
+      child: Container(
+        key: ForgeKeys.skyLabPreview,
+        padding: const EdgeInsets.all(BgSpace.md),
+        decoration: BoxDecoration(
+          color: colors.surface,
+          borderRadius: BgSpace.brSm,
+          border: Border.all(color: colors.outlineVariant),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Wrap(
+              spacing: BgSpace.sm,
+              runSpacing: BgSpace.xs,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                Text(
+                  '${simulation.bpm.toStringAsFixed(1)} BPM',
+                  style: text.titleMedium?.copyWith(
+                    color: colors.primary,
+                    fontFeatures: const <FontFeature>[
+                      FontFeature.tabularFigures(),
+                    ],
+                  ),
+                ),
+                Chip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text('Arc: ${simulation.arc.name}'),
+                ),
+                if (simulation.suggestedTheme.name.isNotEmpty)
+                  Chip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(
+                      'Theme: ${simulation.suggestedTheme.name}',
+                    ),
+                  ),
+              ],
+            ),
+            if (simulation.arc.curve.length >= 2) ...<Widget>[
+              const SizedBox(height: BgSpace.sm),
+              RepaintBoundary(
+                child: Semantics(
+                  label: 'Simulated arc shape ${simulation.arc.name}',
+                  excludeSemantics: true,
+                  child: SizedBox(
+                    height: 32,
+                    width: double.infinity,
+                    child: CustomPaint(
+                      painter: _ArcCurvePreviewPainter(
+                        curve: simulation.arc.curve,
+                        strokeColor: colors.primary,
+                        baselineColor: colors.outlineVariant,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: BgSpace.sm),
+            Wrap(
+              spacing: BgSpace.md,
+              runSpacing: BgSpace.xs,
+              children: <Widget>[
+                _SonicStat(label: 'ENERGY', value: energy),
+                _SonicStat(label: 'VALENCE', value: valence),
+                _SonicStat(label: 'DANCE', value: dance),
+                _SonicStat(label: 'ACOUSTIC', value: acoustic),
+              ],
+            ),
+            if (top != null) ...<Widget>[
+              const SizedBox(height: BgSpace.sm),
+              Text(
+                'Top driver: ${top.skyDim} → ${top.sonicDim} '
+                '(${top.contribution >= 0 ? '+' : '−'}${top.contribution.abs().toStringAsFixed(2)})'
+                '${top.note.isNotEmpty ? ' · ${top.note}' : ''}',
+                style: text.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+            ],
+            const SizedBox(height: BgSpace.sm),
+            Align(
+              alignment: Alignment.centerRight,
+              child: Semantics(
+                button: true,
+                label: 'Export simulated sky as SVG barograph postcard',
+                child: OutlinedButton.icon(
+                  onPressed: onSharePostcard,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  icon: const Icon(
+                    Icons.ios_share_rounded,
+                    size: BgIcon.inline,
+                  ),
+                  label: const Text('Export SVG Postcard'),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SonicStat extends StatelessWidget {
+  const _SonicStat({required this.label, required this.value});
+
+  final String label;
+  final double value;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final TextTheme text = Theme.of(context).textTheme;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Text(
+          label,
+          style: text.labelSmall?.copyWith(color: colors.onSurfaceVariant),
+        ),
+        const SizedBox(width: BgSpace.xs),
+        Text(
+          '${(value * 100).round()}%',
+          style: text.labelMedium?.copyWith(
+            color: colors.onSurface,
+            fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ArcCurvePreviewPainter extends CustomPainter {
+  const _ArcCurvePreviewPainter({
+    required this.curve,
+    required this.strokeColor,
+    required this.baselineColor,
+  });
+
+  final List<double> curve;
+  final Color strokeColor;
+  final Color baselineColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (curve.length < 2) return;
+    final Paint base = Paint()
+      ..color = baselineColor
+      ..strokeWidth = 1;
+    canvas.drawLine(
+      Offset(0, size.height - 2),
+      Offset(size.width, size.height - 2),
+      base,
+    );
+
+    final Path path = Path();
+    for (int i = 0; i < curve.length; i++) {
+      final double x = (i / (curve.length - 1)) * size.width;
+      final double y =
+          size.height - 4 - curve[i].clamp(0.0, 1.0) * (size.height - 8);
+      if (i == 0) {
+        path.moveTo(x, y);
+      } else {
+        path.lineTo(x, y);
+      }
+    }
+    final Paint line = Paint()
+      ..color = strokeColor
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..style = PaintingStyle.stroke;
+    canvas.drawPath(path, line);
+  }
+
+  @override
+  bool shouldRepaint(_ArcCurvePreviewPainter old) =>
+      old.curve != curve ||
+      old.strokeColor != strokeColor ||
+      old.baselineColor != baselineColor;
 }

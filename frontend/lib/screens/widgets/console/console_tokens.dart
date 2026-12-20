@@ -47,4 +47,14 @@ class ForgeKeys {
   static const Key skyStrip = Key('forge.sky.strip');
   static const Key skyDial = Key('forge.sky.dial');
   static const Key skyDetail = Key('forge.sky.detail');
+  static const Key forecastBanner = Key('forge.sky.forecastBanner');
+  static const Key skyLabToggle = Key('forge.sky.labToggle');
+  static const Key skyLabPanel = Key('forge.sky.labPanel');
+  static const Key skyLabPreview = Key('forge.sky.labPreview');
+  static const Key skyLabPressureSlider = Key('forge.sky.lab.pressureSlider');
+  static const Key skyLabGoldenHourSlider =
+      Key('forge.sky.lab.goldenHourSlider');
+  static const Key skyLabGustSlider = Key('forge.sky.lab.gustSlider');
+  static const Key skyLabResetButton = Key('forge.sky.lab.reset');
+  static const Key skyLabPostcardButton = Key('forge.sky.lab.postcard');
 }

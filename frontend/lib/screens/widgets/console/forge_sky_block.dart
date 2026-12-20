@@ -1,12 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app_theme.dart';
 import '../../../providers.dart';
 import '../../../widgets/bg_disclosure.dart';
+import '../postcard_share_sheet.dart';
 import 'console_mode.dart';
 import 'console_tokens.dart';
 import 'forge_sky_reading.dart';
+import 'sky_forecast_banner.dart';
+import 'sky_lab_api.dart';
 
 /// How much of the sky the Forge shows, which is a function of the console
 /// mode (`docs/UX_IA_SPEC.md` §5.2, rows "`_SkyStrip`" and "A2UI SkyDial"):
@@ -24,20 +29,57 @@ class ForgeSkyBlock extends ConsumerWidget {
   const ForgeSkyBlock({
     required this.dial,
     required this.reading,
+    this.forecast,
     super.key,
   });
 
   final Widget dial;
   final ForgeSkyReading reading;
 
+  /// Optional explicit forecast lookahead (e.g. for tests or pre-fetched
+  /// surfaces). When null, falls back to [skyForecastProvider].
+  final SkyForecastResult? forecast;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final ConsoleMode mode = ConsoleMode.fromId(
       ref.watch(forgeSelectionProvider).consoleMode,
     );
+    final SkyForecastResult? activeForecast =
+        forecast ?? ref.watch(skyForecastProvider).valueOrNull;
+
+    final Widget? banner = activeForecast == null
+        ? null
+        : SkyForecastBanner(
+            forecast: activeForecast,
+            onSharePostcard: () {
+              final ForgeSelection sel = ref.read(forgeSelectionProvider);
+              unawaited(
+                showPostcardShareSheet(
+                  context,
+                  simulationRequest: SkySimulationRequest(
+                    themeId: sel.themeId,
+                    genreId: sel.genreId,
+                    locationLabel: sel.label,
+                  ),
+                ),
+              );
+            },
+          );
 
     if (mode.showsSkyDialAtGlance) {
-      return KeyedSubtree(key: ForgeKeys.skyDial, child: dial);
+      if (banner == null) {
+        return KeyedSubtree(key: ForgeKeys.skyDial, child: dial);
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          KeyedSubtree(key: ForgeKeys.skyDial, child: dial),
+          const SizedBox(height: BgSpace.md),
+          banner,
+        ],
+      );
     }
 
     return Column(
@@ -45,6 +87,10 @@ class ForgeSkyBlock extends ConsumerWidget {
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         _SkyStrip(reading: reading),
+        if (banner != null) ...<Widget>[
+          const SizedBox(height: BgSpace.md),
+          banner,
+        ],
         if (mode.showsSkyDialBehindDisclosure) ...<Widget>[
           const SizedBox(height: BgSpace.md),
           BgDisclosure(
