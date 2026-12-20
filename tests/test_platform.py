@@ -1215,8 +1215,10 @@ class TestFrontendSurfaceAndForgeIntegration:
         from fastapi.testclient import TestClient
 
         client = TestClient(create_app())
+        headers = {"X-Barogroove-User": "test-select-theme-user"}
         res = client.post(
             "/api/surfaces/action",
+            headers=headers,
             json={
                 "actionResponse": {
                     "surfaceId": "themes-1",
@@ -1230,7 +1232,7 @@ class TestFrontendSurfaceAndForgeIntegration:
         assert body[0]["updateDataModel"]["contents"]["selectedThemeId"] == "petrichor"
 
         # Forge with empty JSON body (as Flutter sends on default selection)
-        forge_res = client.post("/api/forge", json={})
+        forge_res = client.post("/api/forge", headers=headers, json={})
         assert forge_res.status_code == 200
         playlist = forge_res.json()["playlist"]
         assert playlist["theme_id"] == "petrichor"

@@ -43,22 +43,16 @@ import logging
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
 from backend.app.almanac import seed_corpus
-from backend.app.almanac.scrobbles import ScrobbleEntry, search_scrobbles
 from backend.app.gcp_auth import get_gcp_adc_token
-from backend.app.gemini_client import (
-    DATAVIZ_QNA_RESPONSE_SCHEMA,
-    GEMINI_DEEP_MODEL_DEFAULT,
-    ModelRoute,
-    call_vertex_gemini4_json,
-    sanitize_untrusted_text,
-    select_dataviz_route,
-    validate_dataviz_question,
-)
+
+if TYPE_CHECKING:
+    from backend.app.almanac.scrobbles import ScrobbleEntry
+    from backend.app.gemini_client import ModelRoute
 
 logger = logging.getLogger(__name__)
 
@@ -703,6 +697,8 @@ def _build_qna_system_prompt(
     user_memories: list[Any] | None = None,
 ) -> str:
     """Builds the prefix-cache-friendly system prompt for Gemini 4 Neon Data Viz QnA."""
+    from backend.app.gemini_client import sanitize_untrusted_text
+
     from ..telemetry.memory_extractor import (
         format_memories_for_prompt,
         format_recent_turns_for_prompt,
@@ -946,6 +942,8 @@ def _deterministic_qna_fallback(
         ]
         tracks = _pick_tracks(["stromae", "-m-", "khruangbin", "brassens"], slice(0, 4))
 
+    from backend.app.gemini_client import GEMINI_DEEP_MODEL_DEFAULT
+
     return DataVizQnAResponse(
         answer_text=answer,
         spoken_summary=spoken,
@@ -966,6 +964,13 @@ def _call_vertex_gemini_qna(
     route: ModelRoute | None = None,
 ) -> dict[str, Any] | None:
     """Calls Vertex AI Gemini 4 Neon (with Hydrogen failover) for structured Data Viz QnA JSON."""
+    from backend.app.gemini_client import (
+        DATAVIZ_QNA_RESPONSE_SCHEMA,
+        call_vertex_gemini4_json,
+        select_dataviz_route,
+        validate_dataviz_question,
+    )
+
     clean_q = validate_dataviz_question(question)
     resolved_route = route or select_dataviz_route(clean_q)
     return call_vertex_gemini4_json(
@@ -992,6 +997,8 @@ class DataVizEngine:
         summary in fact reports 104.6 BPM and a different leading theme, so the
         substitutes were not even a stale copy of the truth.
         """
+        from backend.app.almanac.scrobbles import search_scrobbles
+
         scrobble_res = search_scrobbles(user_id=user_id, limit=100)
         scrobbles = scrobble_res.scrobbles
         analytics = scrobble_res.analytics
@@ -1033,6 +1040,9 @@ class DataVizEngine:
         """Answers a natural-language or voice question about the user's Sonic Almanac telemetry."""
         import time
         import uuid
+
+        from backend.app.almanac.scrobbles import search_scrobbles
+        from backend.app.gemini_client import select_dataviz_route, validate_dataviz_question
 
         from ..telemetry import (
             TokenUsageMetrics,

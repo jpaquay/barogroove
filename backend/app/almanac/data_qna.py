@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import re
-import subprocess
 import threading
 import time
 import urllib.error
@@ -31,10 +30,6 @@ from pydantic import BaseModel, Field
 
 from ..gcp_auth import get_gcp_adc_token, reset_gcp_token_cache
 from . import seed_corpus
-from .scrobbles import (
-    _ensure_catalog_and_indexes,
-    fetch_firestore_summary,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +43,68 @@ GCP_PROJECT_ID = (
 BQ_DATASET_ID = os.environ.get("BAROGROOVE_BQ_DATASET", "barogroove_analytics")
 BQ_SCROBBLES_TABLE = "scrobbles"
 BQ_CATALOG_TABLE = "track_catalog"
+
+#: Default BigQuery per-query billing guardrail: 100 MB (<= 100 MB ceiling).
+DEFAULT_BQ_MAX_BYTES_BILLED: int = 100_000_000
+#: Default BigQuery query timeout in milliseconds.
+DEFAULT_BQ_TIMEOUT_MS: int = 15_000
+
+
+def get_bq_max_bytes_billed(override: int | None = None) -> int:
+    """Resolve the BigQuery ``maximumBytesBilled`` ceiling in bytes.
+
+    Uses ``override`` when supplied, otherwise ``BG_BQ_MAX_BYTES_BILLED`` env var,
+    falling back to :data:`DEFAULT_BQ_MAX_BYTES_BILLED` (100 MB). Non-positive or
+    unparseable values safely fall back to the default ceiling.
+    """
+    if override is not None:
+        return override if override > 0 else DEFAULT_BQ_MAX_BYTES_BILLED
+    raw = (os.environ.get("BG_BQ_MAX_BYTES_BILLED") or "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            logger.warning(
+                "Invalid BG_BQ_MAX_BYTES_BILLED=%r; using default %d", raw, DEFAULT_BQ_MAX_BYTES_BILLED
+            )
+    return DEFAULT_BQ_MAX_BYTES_BILLED
+
+
+def build_bq_query_config(
+    sql: str,
+    *,
+    query_parameters: list[dict[str, Any]] | None = None,
+    use_query_cache: bool = True,
+    max_bytes_billed: int | None = None,
+    timeout_ms: int = DEFAULT_BQ_TIMEOUT_MS,
+    labels: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a BigQuery REST ``jobs.query`` request body with explicit cost guards.
+
+    Always sets ``useLegacySql: False``, explicit ``useQueryCache`` (default ``True``),
+    and ``maximumBytesBilled`` (stringified int64 per BigQuery REST spec, defaulting
+    to <= 100 MB). Preserves named ``queryParameters`` when supplied.
+    """
+    resolved_max_bytes = get_bq_max_bytes_billed(max_bytes_billed)
+    merged_labels: dict[str, str] = {"app": "barogroove"}
+    if labels:
+        merged_labels.update(labels)
+
+    body: dict[str, Any] = {
+        "query": sql,
+        "useLegacySql": False,
+        "useQueryCache": bool(use_query_cache),
+        "maximumBytesBilled": str(resolved_max_bytes),
+        "timeoutMs": max(1000, int(timeout_ms)),
+        "labels": merged_labels,
+    }
+    if query_parameters:
+        body["parameterMode"] = "NAMED"
+        body["queryParameters"] = list(query_parameters)
+    return body
+
 
 DATA_CHAT_ENDPOINT = (
     f"https://geminidataanalytics.googleapis.com/v1beta/projects/{GCP_PROJECT_ID}/locations/global:chat"
@@ -645,6 +702,8 @@ def _get_gcp_token() -> str | None:
     # 3. Last-resort workstation fallback: single gcloud CLI invocation (never on Cloud Run)
     if not os.environ.get("K_SERVICE"):
         try:
+            import subprocess
+
             res = subprocess.run(
                 ["gcloud", "auth", "print-access-token"],
                 capture_output=True,
@@ -661,15 +720,11 @@ def _get_gcp_token() -> str | None:
     return None
 
 
-def _call_live_gemini_data_analytics(
+def build_data_chat_payload(
     question: str,
     history: list[dict[str, str]],
 ) -> dict[str, Any]:
-    """Calls Google Cloud DataChatService.Chat REST API against BigQuery tables."""
-    token = _get_gcp_token()
-    if not token:
-        raise RuntimeError("No GCP access token available for Gemini Data Analytics")
-
+    """Build the ``DataChatService.Chat`` REST payload with sanitized history and BQ table refs."""
     from ..gemini_client import sanitize_untrusted_text
 
     messages: list[dict[str, Any]] = []
@@ -689,7 +744,7 @@ def _call_live_gemini_data_analytics(
     safe_question = sanitize_untrusted_text(question, max_len=1000)
     messages.append({"userMessage": {"text": safe_question}})
 
-    payload = {
+    return {
         "messages": messages,
         "inlineContext": {
             "systemInstruction": (
@@ -719,6 +774,18 @@ def _call_live_gemini_data_analytics(
             },
         },
     }
+
+
+def _call_live_gemini_data_analytics(
+    question: str,
+    history: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Calls Google Cloud DataChatService.Chat REST API against BigQuery tables."""
+    token = _get_gcp_token()
+    if not token:
+        raise RuntimeError("No GCP access token available for Gemini Data Analytics")
+
+    payload = build_data_chat_payload(question, history)
 
     req = urllib.request.Request(
         DATA_CHAT_ENDPOINT,
@@ -806,6 +873,8 @@ def _call_live_gemini_data_analytics(
 
 def _local_olap_qna_synthesizer(question: str) -> dict[str, Any]:
     """Synthesizes exact BigQuery SQL, tabular rows, and insights from local OLAP cache."""
+    from .scrobbles import _ensure_catalog_and_indexes, fetch_firestore_summary
+
     summary = fetch_firestore_summary() or {}
     catalog = _ensure_catalog_and_indexes() or []
     q_low = question.lower()

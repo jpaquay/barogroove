@@ -56,6 +56,24 @@ def reset_gcp_token_cache() -> None:
         _TOKEN_CACHE["auth_fn_id"] = None
 
 
+def _import_google_auth() -> Any | None:
+    """Lazily import ``google.auth`` so module import never pulls in Google Cloud SDKs."""
+    try:
+        import google.auth
+
+        return google.auth
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("google.auth unavailable: %s", exc)
+        return None
+
+
+def _import_google_auth_request_cls() -> Any:
+    """Lazily import ``google.auth.transport.requests.Request`` only when refreshing a token."""
+    import google.auth.transport.requests
+
+    return google.auth.transport.requests.Request
+
+
 def get_gcp_adc_token(
     *,
     scopes: Sequence[str] = DEFAULT_SCOPES,
@@ -68,14 +86,11 @@ def get_gcp_adc_token(
     scope_key = tuple(scopes)
     now = time.monotonic()
 
-    try:
-        import google.auth
-        import google.auth.transport.requests
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("google.auth unavailable: %s", exc)
+    google_auth = _import_google_auth()
+    if google_auth is None:
         return None, ""
 
-    current_auth_fn_id = id(google.auth.default)
+    current_auth_fn_id = id(google_auth.default)
 
     with _TOKEN_LOCK:
         cached_tok = _TOKEN_CACHE["token"]
@@ -93,11 +108,12 @@ def get_gcp_adc_token(
             return (str(cached_tok), cached_proj) if cached_tok else (None, "")
 
     try:
-        creds, project = google.auth.default(scopes=list(scope_key))
+        creds, project = google_auth.default(scopes=list(scope_key))
         if creds is None:
             raise RuntimeError("google.auth.default returned None credentials")
         if not getattr(creds, "valid", False) or not getattr(creds, "token", None):
-            req = google.auth.transport.requests.Request()
+            request_cls = _import_google_auth_request_cls()
+            req = request_cls()
             creds.refresh(req)
         tok = str(getattr(creds, "token", "") or "").strip()
         if not tok:
