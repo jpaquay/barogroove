@@ -22,9 +22,12 @@ from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from statistics import fmean, pstdev
-from typing import Final, TypeVar
+from typing import Final, Literal, TypeVar
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..contracts import (
+    SONIC_DIMS,
     Coordinates,
     SkyVector,
     WeatherObservation,
@@ -34,7 +37,9 @@ from ..contracts import (
 from ..errors import DegradationLedger
 
 __all__ = [
+    "ForecastLookahead",
     "extract_sky_vector",
+    "extract_forecast_lookahead",
     "solar_elevation",
     "solar_declination_deg",
     "equation_of_time_min",
@@ -773,3 +778,120 @@ def summarise(vector: SkyVector) -> str:
 
     summary = ", ".join(parts)
     return summary[:1].upper() + summary[1:] + "."
+
+
+# ---------------------------------------------------------------------------
+# Forecast lookahead — "Storm Approaching" (pure, non-breaking extension)
+# ---------------------------------------------------------------------------
+
+FrontClassification = Literal["front_approaching", "clearing_ridge", "steady"]
+
+#: 6h-equivalent pressure change (hPa) needed to classify an incoming front or ridge.
+LOOKAHEAD_FRONT_THRESHOLD_HPA: Final[float] = 2.5
+
+
+class ForecastLookahead(BaseModel):
+    """Short-horizon forecast lookahead derived from the future tail of ``WeatherWindow``.
+
+    Kept separate from :class:`SkyVector` so the 9-dimension transfer contract
+    remains unchanged while surfaces and telemetry can anticipate an incoming
+    front or clearing ridge 3-6 hours ahead.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    pressure_slope_3h: float | None = None
+    pressure_slope_6h: float | None = None
+    classification: FrontClassification = "steady"
+    projected_sonic_delta: dict[str, float] = Field(default_factory=lambda: {dim: 0.0 for dim in SONIC_DIMS})
+    horizon_hours: int = 0
+    note: str = ""
+
+
+def extract_forecast_lookahead(
+    window: WeatherWindow,
+    at: datetime | None = None,
+) -> ForecastLookahead:
+    """Compute incoming 3h/6h pressure slopes, front classification, and projected sonic delta.
+
+    Pure, synchronous, deterministic, and never raises. Uses only observations
+    in ``window.history`` strictly ahead of ``at`` (Open-Meteo's forecast tail).
+    When no forecast tail is present, returns a neutral ``steady`` lookahead.
+    """
+    zero_delta = {dim: 0.0 for dim in SONIC_DIMS}
+    now_obs: WeatherObservation | None = getattr(window, "now", None)
+    history = _sorted_history(window)
+
+    observed_at: datetime | None = None
+    if now_obs is not None and getattr(now_obs, "time", None) is not None:
+        observed_at = _as_utc(now_obs.time)
+    reference = _as_utc(at) if at is not None else observed_at
+    if reference is None:
+        reference = _as_utc(getattr(window, "generated_at", None) or datetime.now(UTC))
+
+    p_now = _finite(now_obs.pressure) if now_obs is not None else None
+    if p_now is None:
+        recent = _pressure_series(history, since=reference - timedelta(hours=2), until=reference)
+        p_now = recent[-1] if recent else None
+    if p_now is None:
+        return ForecastLookahead(projected_sonic_delta=zero_delta)
+
+    future_rows = [obs for obs in history if _as_utc(obs.time) > reference]
+    if not future_rows:
+        return ForecastLookahead(projected_sonic_delta=zero_delta)
+
+    obs_3h = _nearest(future_rows, reference + timedelta(hours=3))
+    obs_6h = _nearest(future_rows, reference + timedelta(hours=6))
+
+    p_3h = _finite(obs_3h.pressure) if obs_3h is not None else None
+    p_6h = _finite(obs_6h.pressure) if obs_6h is not None else None
+
+    slope_3h = round(p_3h - p_now, 2) if p_3h is not None else None
+    slope_6h = round(p_6h - p_now, 2) if p_6h is not None else None
+
+    if slope_6h is not None:
+        effective_6h = slope_6h
+        horizon = 6
+    elif slope_3h is not None:
+        effective_6h = slope_3h * 2.0
+        horizon = 3
+    else:
+        return ForecastLookahead(projected_sonic_delta=zero_delta)
+
+    classification: FrontClassification
+    if effective_6h <= -LOOKAHEAD_FRONT_THRESHOLD_HPA or (
+        slope_3h is not None and slope_3h <= -LOOKAHEAD_FRONT_THRESHOLD_HPA * 0.6
+    ):
+        classification = "front_approaching"
+        note = f"Storm approaching: pressure projected to fall {abs(effective_6h):.1f} hPa over the next {horizon}h."
+    elif effective_6h >= LOOKAHEAD_FRONT_THRESHOLD_HPA or (
+        slope_3h is not None and slope_3h >= LOOKAHEAD_FRONT_THRESHOLD_HPA * 0.6
+    ):
+        classification = "clearing_ridge"
+        note = f"Clearing ridge ahead: pressure projected to climb {abs(effective_6h):.1f} hPa over the next {horizon}h."
+    else:
+        classification = "steady"
+        note = f"Steady glass ahead ({effective_6h:+.1f} hPa projected over {horizon}h)."
+
+    # Projected sonic delta via the existing 9x7 transfer function without altering SkyVector.
+    projected_delta = dict(zero_delta)
+    try:
+        from ..sonic.matrix import apply_transfer
+
+        current_sky = extract_sky_vector(window, at=reference)
+        projected_trend = _soft(effective_6h, PRESSURE_TREND_KNEE_HPA)
+        projected_sky = current_sky.model_copy(update={"pressure_trend_6h": projected_trend})
+        now_sonic = apply_transfer(current_sky).as_dict()
+        fut_sonic = apply_transfer(projected_sky).as_dict()
+        projected_delta = {dim: round(fut_sonic[dim] - now_sonic[dim], 4) for dim in SONIC_DIMS}
+    except Exception:  # noqa: BLE001 - pure helper must never raise
+        pass
+
+    return ForecastLookahead(
+        pressure_slope_3h=slope_3h,
+        pressure_slope_6h=slope_6h,
+        classification=classification,
+        projected_sonic_delta=projected_delta,
+        horizon_hours=horizon,
+        note=note,
+    )

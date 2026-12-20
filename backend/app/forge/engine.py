@@ -154,14 +154,22 @@ def _playlist_id(request: ForgeRequest, theme_id: str, genre_id: str, sky: SkyVe
     return f"bg_{hashlib.sha1(payload.encode('utf-8')).hexdigest()[:12]}"
 
 
-def _with_degraded(rationale: Rationale, degraded: list[str]) -> Rationale:
+def _with_degraded(
+    rationale: Rationale,
+    degraded: list[str],
+    *,
+    already_counted: int | None = None,
+) -> Rationale:
     """Re-stamp a frozen Rationale with the final degradation list.
 
     The sink and the almanac run *after* the rationale is written, so late
-    failures have to be folded back in. Confidence is discounted at the same
-    time -- a rationale that had to guess should say so numerically.
+    failures have to be folded back in. Confidence is discounted ONLY for
+    newly added degradations so entries already penalised by
+    ``build_rationale`` are never double-counted.
     """
-    penalty = ENGINE_TUNING["confidence_per_degradation"] * len(degraded)
+    baseline = len(rationale.degraded) if already_counted is None else max(0, already_counted)
+    added = max(0, len(degraded) - baseline)
+    penalty = ENGINE_TUNING["confidence_per_degradation"] * added
     updates: dict[str, Any] = {
         "degraded": degraded,
         "confidence": clamp(rationale.confidence - penalty, 0.05, 1.0),
@@ -343,7 +351,8 @@ class PlaylistForge:
         except Exception as exc:  # noqa: BLE001 - contract says it never raises; trust nothing
             ledger.note("corridor", f"corridor lookup failed ({exc}); unconstrained")
             return GenreCorridor.any()
-        if request.genre_id and corridor.id != request.genre_id:
+        raw_id = (request.genre_id or "").strip().lower()
+        if raw_id and corridor.id == "any" and raw_id not in ("any", "none", "all"):
             ledger.note("corridor", f"unknown corridor '{request.genre_id}'; unconstrained")
         return corridor
 
@@ -565,6 +574,7 @@ class PlaylistForge:
         moves: list[str],
         tracks: Sequence[ScoredTrack],
         ledger: DegradationLedger,
+        nudge: list[list[float]] | None = None,
     ) -> Rationale:
         try:
             return build_rationale(
@@ -576,6 +586,7 @@ class PlaylistForge:
                 moves=moves,
                 tracks=list(tracks),
                 degraded=ledger.as_list(),
+                nudge=nudge,
             )
         except Exception as exc:  # noqa: BLE001
             ledger.note("rationale", f"writer failed ({exc}); minimal rationale")
@@ -684,6 +695,7 @@ class PlaylistForge:
         if not ordered:
             ledger.note("forge", "no tracks could be assembled; returning an empty playlist")
 
+        pre_sink_degraded_count = len(ledger.as_list())
         rationale = self._rationale(
             sky=sky,
             target=target,
@@ -693,6 +705,7 @@ class PlaylistForge:
             moves=[*moves, arc_note],
             tracks=ordered,
             ledger=ledger,
+            nudge=nudge,
         )
 
         loc_label = getattr(request.coordinates, "label", None) or "your sky"
@@ -718,17 +731,33 @@ class PlaylistForge:
         )
 
         playlist.sink = await self._write_sink(playlist, request, ledger)
+
+        # Stamp sink degradations onto the playlist BEFORE persisting to the
+        # almanac so recorded playlists preserve sink fallback provenance.
+        post_sink_degraded = ledger.as_list()
+        playlist.rationale = _with_degraded(
+            rationale,
+            post_sink_degraded,
+            already_counted=pre_sink_degraded_count,
+        )
+
         await self._record(playlist, ledger)
 
-        # Late failures (sink, almanac) have to reach the user-visible
-        # rationale too, so it is re-stamped once everything has run.
-        playlist.rationale = _with_degraded(rationale, ledger.as_list())
+        # If almanac recording itself failed, fold that late failure into the
+        # returned rationale without double-counting earlier degradations.
+        final_degraded = ledger.as_list()
+        if len(final_degraded) > len(post_sink_degraded):
+            playlist.rationale = _with_degraded(
+                playlist.rationale,
+                final_degraded,
+                already_counted=len(post_sink_degraded),
+            )
 
         elapsed_ms_float = round((time.perf_counter() - started) * 1000.0, 2)
         traj_id = f"traj_forge_{uuid.uuid4().hex[:12]}"
         sess_id = request.session_id or f"sess_forge_{uuid.uuid4().hex[:8]}"
         conv_id = request.conversation_id or f"conv_forge_{uuid.uuid4().hex[:8]}"
-        uid = request.user_id or "demo"
+        uid = request.user_id or ANONYMOUS_USER_ID
 
         token_usage_dict: dict[str, Any] = {}
         try:
@@ -870,8 +899,9 @@ class PlaylistForge:
         # Degradations recorded during the original forge are part of the
         # story and are preserved alongside anything found while re-explaining.
         previous = list(playlist.rationale.degraded) if playlist.rationale else []
-        merged = previous + [d for d in ledger.as_list() if d not in previous]
-        final_rat = _with_degraded(rationale, merged)
+        ledger_entries = ledger.as_list()
+        merged = previous + [d for d in ledger_entries if d not in previous]
+        final_rat = _with_degraded(rationale, merged, already_counted=len(ledger_entries))
 
         elapsed_ms_float = round((time.perf_counter() - started) * 1000.0, 2)
         traj_id = f"traj_explain_{uuid.uuid4().hex[:12]}"

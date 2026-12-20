@@ -155,7 +155,8 @@ def _clean_tags(tags: Iterable[str] | None) -> list[str]:
     floor = int(POOL_TUNING["min_tag_len"])
     for raw in tags or ():
         t = str(raw).strip().lower()
-        if len(t) < floor or t in seen:
+        # Provenance pseudo-tags ("via:...") are metadata, not musical tags.
+        if not t or t.startswith("via:") or len(t) < floor or t in seen:
             continue
         seen.add(t)
         out.append(t)
@@ -362,23 +363,30 @@ async def gather_candidates(
         pool[cand.key] = _merge(pool[cand.key], cand) if cand.key in pool else cand
 
     # ---- PHASE 2: theme x corridor tag charts --------------------------
-    woven = cross_seed_tags(theme, corridor)
-    if not woven:
+    # Deduplicate corridor tag fan-out: corridor tags are already passed on
+    # ``corridor`` to the oracle, so only chunk the theme seeds (falling back
+    # to corridor tags / theme name when the theme has no seeds) and pass the
+    # full corridor tag list only on the first chunk so live oracles do not
+    # re-query every corridor tag on every chunk.
+    theme_seeds = _clean_tags(theme.seed_tags)
+    seed_plan = theme_seeds or cross_seed_tags(theme, corridor)
+    if not seed_plan:
         # A theme with no seeds and the "any" corridor. Ask for the theme name
         # itself rather than nothing -- some tag graphs will actually resolve it.
-        woven = _clean_tags([theme.id.replace("-", " "), theme.name])
+        seed_plan = _clean_tags([theme.id.replace("-", " "), theme.name])
 
-    chunks = _chunks(woven, int(POOL_TUNING["seed_chunk"]))[: int(POOL_TUNING["max_seed_calls"])]
+    chunks = _chunks(seed_plan, int(POOL_TUNING["seed_chunk"]))[: int(POOL_TUNING["max_seed_calls"])]
     per_call = max(8, int(limit * POOL_TUNING["theme_share"] / max(1, len(chunks))))
 
     theme_failures = 0
-    for chunk in chunks:
+    for idx, chunk in enumerate(chunks):
+        chunk_corridor = corridor if idx == 0 else corridor.model_copy(update={"tags": []})
         try:
             tracks = await _call_oracle(
                 oracle,
                 taste=TasteVector.empty(),
                 seed_tags=chunk,
-                corridor=corridor,
+                corridor=chunk_corridor,
                 limit=per_call,
             )
         except Exception as exc:  # noqa: BLE001 - one bad chart is not fatal

@@ -50,7 +50,7 @@ from ..contracts import (
     Theme,
     clamp,
 )
-from .matrix import BASE_SONIC, COEFFICIENT_NOTES, explain_transfer
+from .matrix import BASE_SONIC, COEFFICIENT_NOTES, apply_transfer, explain_transfer
 
 __all__ = ["build_rationale", "short_headline", "sky_sentences"]
 
@@ -64,18 +64,40 @@ __all__ = ["build_rationale", "short_headline", "sky_sentences"]
 # weather -- which is worse than saying nothing.
 # ---------------------------------------------------------------------------
 
-PRESSURE_TREND_SPAN_HPA: float = 12.0  # |1.0| ~ 12 hPa over six hours
+PRESSURE_TREND_KNEE_HPA: float = 5.0  # matches extract.PRESSURE_TREND_KNEE_HPA (tanh(delta / 5.0))
+PRESSURE_TREND_SPAN_HPA: float = 12.0  # legacy alias: |~0.98| ~ 12 hPa over six hours
 PRESSURE_DEV_SPAN_HPA: float = 18.0  # |1.0| ~ 18 hPa off the local 7-day mean
 TEMP_NORM_SPAN_C: float = 8.0  # |1.0| ~ 8 degC off the local 7-day mean
 GOLDEN_HOUR_WINDOW_MIN: float = 90.0  # proximity decays over +/-90 min
 GUST_SPAN_KMH: float = 35.0  # 1.0 ~ a 35 km/h spread between lull and gust
-SUN_ELEVATION_SPAN_DEG: float = 60.0  # |1.0| ~ 60 degrees from the horizon
-DAYLIGHT_DELTA_SPAN_S: float = 240.0  # |1.0| ~ 4 minutes of day length vs yesterday
+SUN_ELEVATION_NIGHT_DEG: float = 18.0  # matches extract.SUN_NIGHT_DEG (-18 deg)
+SUN_ELEVATION_DAY_DEG: float = 75.0  # matches extract.SUN_MAX_DEG (+75 deg)
+SUN_ELEVATION_SPAN_DEG: float = 75.0  # kept for backwards compatibility
+DAYLIGHT_DELTA_SPAN_S: float = 290.0  # matches extract.DAYLIGHT_DELTA_FULL_S (+/-290 s)
+PRECIP_SCALE_MM: float = 0.6  # matches extract.PRECIP_SCALE_MM
+PRECIP_FULL_MM: float = 10.0  # matches extract.PRECIP_FULL_MM
+
+
+def _pressure_trend_hpa(trend: float) -> float:
+    """Invert extract.py's ``tanh(delta / 5.0)`` via bounded ``atanh``."""
+    bounded = clamp(trend, -0.99, 0.99)
+    return abs(math.atanh(bounded) * PRESSURE_TREND_KNEE_HPA)
 
 
 def _precip_mm_per_hour(intensity: float) -> float:
-    """Undo the extractor's log compression. 0.5 -> ~3.8 mm/h, 1.0 -> ~21 mm/h."""
-    return round((math.exp(3.0 * clamp(intensity)) - 1.0) * 1.1, 1)
+    """Invert extract.py's log compression (0.6 mm/h scale, 10.0 mm/h full)."""
+    clamped = clamp(intensity)
+    if clamped <= 0.0:
+        return 0.0
+    denom = math.log1p(PRECIP_FULL_MM / PRECIP_SCALE_MM)
+    return round(PRECIP_SCALE_MM * math.expm1(clamped * denom), 1)
+
+
+def _sun_elevation_deg(elevation: float) -> float:
+    """Invert extract.py's asymmetric solar elevation scale (-18..0 and 0..75)."""
+    if elevation < 0.0:
+        return abs(elevation) * SUN_ELEVATION_NIGHT_DEG
+    return elevation * SUN_ELEVATION_DAY_DEG
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +152,8 @@ def _sky_facts(sky: SkyVector, seed: int) -> list[tuple[float, str]]:
     # -- pressure trend: the lead fact on most interesting days ---------------
     trend = sky.pressure_trend_6h
     if abs(trend) >= 0.10:
-        hpa = abs(trend) * PRESSURE_TREND_SPAN_HPA
+        hpa = _pressure_trend_hpa(trend)
+        options: tuple[str, ...]
         if trend < 0:
             options = (
                 f"pressure has given up {hpa:.1f} hPa in six hours",
@@ -224,7 +247,7 @@ def _sky_facts(sky: SkyVector, seed: int) -> list[tuple[float, str]]:
     # -- sun elevation --------------------------------------------------------
     elevation = sky.sun_elevation
     if abs(elevation) >= 0.15:
-        degrees = abs(elevation) * SUN_ELEVATION_SPAN_DEG
+        degrees = _sun_elevation_deg(elevation)
         if elevation < 0:
             options = (
                 f"the sun is {degrees:.0f} degrees below the horizon",
@@ -376,14 +399,20 @@ def _landing(sonic: SonicVector, seed: int) -> str:
     return body[0].upper() + body[1:] + "."
 
 
-def _mechanism(sky: SkyVector, sonic: SonicVector, seed: int) -> str:
+def _mechanism(
+    sky: SkyVector,
+    seed: int,
+    *,
+    nudge: Sequence[Sequence[float]] | None = None,
+) -> str:
     """One sentence naming the strongest sky->sonic term, and why it is a claim.
 
     This is where :func:`~.matrix.explain_transfer` earns its keep: rather than
     asserting a vibe, the card cites the single largest term in an additive
     model and the one-clause argument behind that coefficient.
     """
-    terms = explain_transfer(sky, sonic, top_n=1)
+    raw_sonic = apply_transfer(sky, nudge=nudge)
+    terms = explain_transfer(sky, raw_sonic, top_n=1, nudge=nudge)
     if not terms:
         return ""
     sky_dim, sonic_dim, contribution = terms[0]
@@ -566,6 +595,7 @@ def build_rationale(
     moves: Sequence[str] | None = None,
     tracks: Sequence[Any] | None = None,
     degraded: Iterable[str] | None = None,
+    nudge: Sequence[Sequence[float]] | None = None,
 ) -> Rationale:
     """Assemble the hero card.
 
@@ -608,7 +638,7 @@ def build_rationale(
 
     # ---- what moved --------------------------------------------------------
     landing = _landing(sonic, seed)
-    mechanism = _mechanism(sky, sonic, seed)
+    mechanism = _mechanism(sky, seed, nudge=nudge)
 
     # ---- corridor ----------------------------------------------------------
     if corridor.anchor is None or corridor.id == "any":
@@ -714,7 +744,8 @@ def build_rationale(
         sonic_moves = [str(move) for move in moves]
     else:
         sonic_moves = []
-        for sky_dim, sonic_dim, contribution in explain_transfer(sky, sonic, top_n=4):
+        raw_sonic = apply_transfer(sky, nudge=nudge)
+        for sky_dim, sonic_dim, contribution in explain_transfer(sky, raw_sonic, top_n=4, nudge=nudge):
             note = COEFFICIENT_NOTES.get((sky_dim, sonic_dim), "")
             arrow = "up" if contribution > 0 else "down"
             label = _LANDING_LABEL.get(sonic_dim, sonic_dim)

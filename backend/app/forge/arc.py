@@ -40,7 +40,7 @@ Each shape scores itself against the SkyVector; the best score wins. The
 dominant terms are ``pressure_trend_6h`` (which separates collapse / plateau /
 ridge) and ``golden_hour_proximity`` (which lets ``gloaming`` override a mild
 trend, because forty minutes before sunset is a stronger signal than a 2 hPa
-drift). ``wind_energy`` and ``precipitation`` gate ``squall``, which needs a
+drift). ``gust_variance`` and ``precip_intensity`` gate ``squall``, which needs a
 genuinely disturbed sky to beat the pressure-driven shapes.
 
 Golden hour also *modulates* whichever shape wins: the peak slides toward the
@@ -83,6 +83,11 @@ ARC_TUNING: dict[str, float] = {
     "endpoint_tolerance": 0.10,
     # Score improvement required to justify such a swap.
     "endpoint_score_gain": 0.03,
+    # Intensity tolerance for the 2-opt continuity polish pass. Every track in
+    # a reversed subsegment must stay within this much intensity of the sky curve.
+    "continuity_intensity_tolerance": 0.12,
+    # Maximum number of deterministic 2-opt passes over interior slots.
+    "continuity_max_passes": 8.0,
 }
 
 # What "intensity" means when ranking a record against the curve.
@@ -217,11 +222,11 @@ def score_shapes(sky: SkyVector) -> dict[str, float]:
     """Score every shape against the sky. Exposed for tests and the demo."""
     trend = _sky(sky, "pressure_trend_6h", 0.0)
     golden = _sky(sky, "golden_hour_proximity", 0.0)
-    wind = _sky(sky, "wind_energy", 0.3)
-    precip = _sky(sky, "precipitation", 0.0)
+    gust = _sky(sky, "gust_variance", 0.0)
+    precip = _sky(sky, "precip_intensity", 0.0)
     flat_band = ARC_TUNING["flat_band"]
 
-    disturbance = clamp(0.65 * wind + 0.35 * precip)
+    disturbance = clamp(0.65 * gust + 0.35 * precip)
 
     return {
         # Falling glass. Linear in how hard it is falling.
@@ -391,6 +396,81 @@ def _endpoint_polish(
     return ordered
 
 
+def transition_cost(a: SonicVector, b: SonicVector) -> float:
+    """Adjacent transition roughness: tempo jump plus half the timbral distance."""
+    return abs(b.tempo - a.tempo) + 0.5 * a.distance(b)
+
+
+def continuity_cost(
+    tracks: Sequence[ScoredTrack],
+    index: Mapping[str, SonicVector] | None = None,
+) -> float:
+    """Sum of adjacent transition costs across a sequenced playlist."""
+    if len(tracks) < 2:
+        return 0.0
+    vecs = [_vector_for(t, index) for t in tracks]
+    return sum(transition_cost(vecs[i], vecs[i + 1]) for i in range(len(vecs) - 1))
+
+
+def _continuity_polish(
+    ordered: list[ScoredTrack],
+    intensities: list[float],
+    curve: Sequence[float],
+    index: Mapping[str, SonicVector] | None = None,
+) -> list[ScoredTrack]:
+    """Deterministic, bounded 2-opt local polish for DJ-smooth transitions.
+
+    Reverses interior subsegments ``ordered[i : j + 1]`` when doing so strictly
+    reduces total adjacent transition cost ``|tempo[k+1] - tempo[k]| + 0.5 * sonic_dist``
+    while keeping every moved track within the intensity tolerance of the sky curve.
+    Opener (slot 0) and closer (slot n-1) stay pinned.
+    """
+    n = len(ordered)
+    if n < 4:
+        return ordered
+
+    tol = ARC_TUNING["continuity_intensity_tolerance"]
+    max_passes = int(ARC_TUNING["continuity_max_passes"])
+    vecs = [_vector_for(t, index) for t in ordered]
+
+    for _ in range(max_passes):
+        best_gain = 1e-6
+        best_move: tuple[int, int] | None = None
+
+        for i in range(1, n - 2):
+            for j in range(i + 1, n - 1):
+                # Reversing [i..j] preserves all internal edges (distance is symmetric)
+                # and only changes the two boundary edges: (i-1, i) and (j, j+1).
+                old_edges = transition_cost(vecs[i - 1], vecs[i]) + transition_cost(vecs[j], vecs[j + 1])
+                new_edges = transition_cost(vecs[i - 1], vecs[j]) + transition_cost(vecs[i], vecs[j + 1])
+                gain = old_edges - new_edges
+                if gain <= best_gain:
+                    continue
+
+                # Every slot in [i..j] must stay within intensity tolerance of the sky curve
+                # (or no worse than its pre-move deviation if the pool was already skewed).
+                feasible = True
+                for k in range(i, j + 1):
+                    src_k = j - (k - i)
+                    allowed = max(tol, abs(intensities[k] - curve[k]) + 1e-9)
+                    if abs(intensities[src_k] - curve[k]) > allowed:
+                        feasible = False
+                        break
+                if feasible:
+                    best_gain = gain
+                    best_move = (i, j)
+
+        if best_move is None:
+            break
+
+        bi, bj = best_move
+        ordered[bi : bj + 1] = reversed(ordered[bi : bj + 1])
+        intensities[bi : bj + 1] = reversed(intensities[bi : bj + 1])
+        vecs[bi : bj + 1] = reversed(vecs[bi : bj + 1])
+
+    return ordered
+
+
 def shape_playlist(
     chosen: Sequence[ScoredTrack],
     *,
@@ -424,6 +504,7 @@ def shape_playlist(
 
     intensities = [track_intensity(t, index) for t in ordered]
     ordered = _endpoint_polish(ordered, intensities, curve)
+    ordered = _continuity_polish(ordered, intensities, curve, index=index)
 
     roles = _assign_roles(curve)
     return (

@@ -16,8 +16,9 @@ the upstream Google Weather call fails, transparently falls back to
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -25,6 +26,7 @@ import httpx
 from ..config import Settings, get_settings
 from ..contracts import Coordinates, WeatherObservation, WeatherWindow
 from ..errors import DegradationLedger
+from ..gcp_auth import get_gcp_adc_headers
 from .cache import WeatherWindowCache
 from .extract import daylight_seconds_for
 from .open_meteo import OpenMeteoSource
@@ -85,6 +87,8 @@ def _obs_from_google_payload(payload: dict[str, Any], timestamp: datetime) -> We
 class GoogleWeatherSource:
     """Primary WeatherSource backed by Google Cloud Weather API (`weather.googleapis.com`)."""
 
+    name: str = "google_weather"
+
     def __init__(
         self,
         *,
@@ -98,23 +102,7 @@ class GoogleWeatherSource:
         self._project_id = self._settings.gcp_project or ""
 
     def _get_adc_headers(self) -> dict[str, str] | None:
-        try:
-            import google.auth
-            import google.auth.transport.requests
-
-            creds, project = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-            req = google.auth.transport.requests.Request()
-            creds.refresh(req)
-            if not creds.token:
-                return None
-            quota_project = self._project_id or project or ""
-            headers = {"Authorization": f"Bearer {creds.token}"}
-            if quota_project:
-                headers["X-Goog-User-Project"] = quota_project
-            return headers
-        except Exception as exc:
-            logger.debug("Google Weather ADC token unavailable: %s", exc)
-            return None
+        return get_gcp_adc_headers(self._project_id)
 
     async def window(
         self,
@@ -124,10 +112,13 @@ class GoogleWeatherSource:
         ledger: DegradationLedger | None = None,
     ) -> WeatherWindow:
         ref_time = (at or datetime.now(UTC)).astimezone(UTC)
+        if bool(getattr(self._settings, "weather_offline", False)):
+            return await self._fallback.window(coords, ref_time)
+
         cached = await self._cache.get(coords, ref_time)
         if cached is not None:
             return cached
-        headers = self._get_adc_headers()
+        headers = await asyncio.to_thread(self._get_adc_headers)
         if not headers:
             return await self._fallback.window(coords, ref_time)
 
@@ -143,8 +134,10 @@ class GoogleWeatherSource:
 
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
-                cur_resp = await client.get(_CURRENT_URL, params=params_cur, headers=headers)
-                hist_resp = await client.get(_HISTORY_URL, params=params_hist, headers=headers)
+                cur_resp, hist_resp = await asyncio.gather(
+                    client.get(_CURRENT_URL, params=params_cur, headers=headers),
+                    client.get(_HISTORY_URL, params=params_hist, headers=headers),
+                )
 
             if cur_resp.status_code != 200:
                 logger.warning(
@@ -185,10 +178,8 @@ class GoogleWeatherSource:
 
             history_sorted = sorted(merged_by_hour.values(), key=lambda o: o.time)
 
-            daylight_today = daylight_seconds_for(coords.latitude, ref_time.date())
-            from datetime import timedelta
-
-            daylight_yest = daylight_seconds_for(coords.latitude, (ref_time - timedelta(days=1)).date())
+            daylight_today = daylight_seconds_for(coords.latitude, ref_time)
+            daylight_yest = daylight_seconds_for(coords.latitude, ref_time - timedelta(days=1))
 
             win = WeatherWindow(
                 coordinates=coords,

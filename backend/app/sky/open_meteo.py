@@ -205,7 +205,7 @@ class OpenMeteoSource:
             # makes 'daily' legal at all, since daily aggregation needs a zone.
             "timezone": coords.timezone or "auto",
             "past_days": int(getattr(self._settings, "open_meteo_past_days", 7) or 7),
-            "forecast_days": 1,
+            "forecast_days": 2,
         }
         return await get_json(
             str(getattr(self._settings, "open_meteo_base", "https://api.open-meteo.com/v1/forecast")),

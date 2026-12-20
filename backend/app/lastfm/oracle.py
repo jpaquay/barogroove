@@ -34,7 +34,9 @@ to theme-only mode.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import time
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Final
 
@@ -64,6 +66,8 @@ __all__ = [
 #: Taste changes on the scale of weeks. Twenty minutes is generous to the API
 #: and invisible to the listener.
 TASTE_CACHE_TTL_SECONDS: Final[float] = 20 * 60.0
+#: Maximum number of distinct handles retained in the in-memory taste LRU cache.
+TASTE_CACHE_MAX_SIZE: Final[int] = 256
 
 #: How much of the long-run identity to keep versus what they are on right
 #: now. Both matter: a purely "overall" read makes the playlist a museum, a
@@ -219,17 +223,22 @@ class LastfmOracle:
         settings: Settings | None = None,
         ledger: DegradationLedger | None = None,
         cache_ttl: float = TASTE_CACHE_TTL_SECONDS,
+        cache_max_size: int = TASTE_CACHE_MAX_SIZE,
         per_artist_cap: int = _DEFAULT_PER_ARTIST_CAP,
     ) -> None:
         self._settings = settings or get_settings()
         self._client = client or LastfmClient(settings=self._settings)
         self._ledger = ledger or DegradationLedger()
         self._cache_ttl = max(0.0, cache_ttl)
+        self._cache_max_size = max(1, cache_max_size)
         self._per_artist_cap = max(1, per_artist_cap)
-        self._taste_cache: dict[str, _CacheEntry] = {}
+        self._taste_cache: OrderedDict[str, _CacheEntry] = OrderedDict()
         self._cache_lock = asyncio.Lock()
-        #: Provenance for the most recent :meth:`candidates` call, by track key.
-        self._notes: dict[str, CandidateNote] = {}
+        #: Per-request/task provenance for the most recent :meth:`candidates` call.
+        #: Stored in a ContextVar so concurrent requests on a shared oracle never race.
+        self._notes_var: contextvars.ContextVar[dict[str, CandidateNote] | None] = contextvars.ContextVar(
+            f"lastfm_oracle_notes_{id(self)}", default=None
+        )
 
     # -- introspection ----------------------------------------------------
     @property
@@ -238,11 +247,11 @@ class LastfmOracle:
 
     @property
     def notes(self) -> dict[str, CandidateNote]:
-        """Provenance records from the most recent traversal."""
-        return dict(self._notes)
+        """Provenance records from the most recent traversal in this context."""
+        return dict(self._notes_var.get() or {})
 
     def note_for(self, track: Track) -> CandidateNote | None:
-        return self._notes.get(track.key)
+        return (self._notes_var.get() or {}).get(track.key)
 
     def _degrade(self, detail: str) -> None:
         """Record a partial failure. Never raises; that is the whole point."""
@@ -271,13 +280,19 @@ class LastfmOracle:
         now = time.monotonic()
         async with self._cache_lock:
             cached = self._taste_cache.get(key)
-            if cached is not None and cached.expires_at > now:
-                return cached.taste
+            if cached is not None:
+                if cached.expires_at > now:
+                    self._taste_cache.move_to_end(key)
+                    return cached.taste
+                self._taste_cache.pop(key, None)
 
         taste = await self._build_taste(handle)
 
         async with self._cache_lock:
             self._taste_cache[key] = _CacheEntry(taste=taste, expires_at=time.monotonic() + self._cache_ttl)
+            self._taste_cache.move_to_end(key)
+            while len(self._taste_cache) > self._cache_max_size:
+                self._taste_cache.popitem(last=False)
         return taste
 
     async def _build_taste(self, handle: str) -> TasteVector:
@@ -397,7 +412,6 @@ class LastfmOracle:
         limit: int = 400,
     ) -> list[Track]:
         """Traverse the taste graph and return a scored, deduplicated pool."""
-        self._notes = {}
         pool: dict[str, Track] = {}
         notes: dict[str, CandidateNote] = {}
         corridor_tags = list(corridor.tags)
@@ -437,12 +451,13 @@ class LastfmOracle:
 
         if not pool:
             self._degrade("candidates: no stream produced anything; theme-only fallback")
+            self._notes_var.set({})
             return []
 
         ordered = sorted(pool.values(), key=lambda t: notes[t.key].score, reverse=True)
         capped = _cap_per_artist(ordered, self._per_artist_cap)
         selected = capped[: max(0, limit)]
-        self._notes = {t.key: notes[t.key] for t in selected}
+        self._notes_var.set({t.key: notes[t.key] for t in selected})
         return selected
 
     async def _artist_stream(
@@ -515,7 +530,9 @@ class LastfmOracle:
                 continue
             edge = artist.match if artist.match is not None else 0.5
             for raw in result:
-                fit = tag_affinity([artist.name], corridor_tags) if corridor_tags else 1.0
+                # artist.getTopTracks does not return genre tags; never pass artist
+                # names to tag_affinity() (they are not tags and would score 0.0).
+                fit = 0.5 if corridor_tags else 1.0
                 score = _score(
                     base=Provenance.BASE_WEIGHT[provenance],
                     edge=edge,
@@ -575,7 +592,9 @@ class LastfmOracle:
                 continue
             for raw in result:
                 edge = raw.match if raw.match is not None else 0.4
-                fit = tag_affinity([raw.artist], corridor_tags) if corridor_tags else 1.0
+                # track.getSimilar does not return genre tags; never pass artist
+                # names to tag_affinity().
+                fit = 0.5 if corridor_tags else 1.0
                 score = _score(
                     base=Provenance.BASE_WEIGHT[Provenance.TRACK_SIMILAR],
                     edge=edge,
