@@ -81,9 +81,11 @@ spec:
         # ---------------------------------------------------------------
         # gen2: faster cold starts for Python, full Linux syscall compat.
         run.googleapis.com/execution-environment: gen2
-        # CPU is throttled to zero between requests (the default). Correct
-        # here: nothing runs in the background, and it halves the bill.
-        run.googleapis.com/cpu-throttling: "true"
+        # CPU stays allocated between requests (no request-only throttling).
+        # Required because POST /api/forge/jobs runs background forge tasks
+        # between client status polls and async telemetry writes flush after
+        # the HTTP response completes.
+        run.googleapis.com/cpu-throttling: "false"
         # Extra CPU during startup only. Directly attacks the cold start that
         # min-scale 0 buys us, at no steady-state cost.
         run.googleapis.com/startup-cpu-boost: "true"

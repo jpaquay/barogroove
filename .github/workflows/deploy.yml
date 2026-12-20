@@ -164,12 +164,14 @@ jobs:
             --config deploy/cloudbuild.yaml \
             --project "${PROJECT_ID}" \
             --region "${REGION}" \
-            --substitutions "_REGION=${REGION},_REPOSITORY=${REPOSITORY},_SERVICE=${SERVICE},_PROJECT_NUMBER=${{ steps.project.outputs.number }}"
+            --substitutions "_REGION=${REGION},_REPOSITORY=${REPOSITORY},_SERVICE=${SERVICE},_PROJECT_NUMBER=${{ steps.project.outputs.number }},_TAG=${GITHUB_SHA::8}"
 
       - name: Smoke test the new revision
         # Deploying without checking is just moving bytes.
         #
-        # The /mcp assertion tracks `mcp_enabled`, which is currently False:
+        # The /mcp assertion reads BG_MCP_ENABLED from deploy/cloudrun.yaml
+        # (currently "true" -> 401), so it always matches the deployed Cloud Run
+        # revision rather than local Settings() defaults:
         #   disabled -> 404 (not mounted)
         #   enabled  -> 401 (mounted, and refusing anonymous callers)
         # A 200 is a failure either way. That is the shape of "the agent surface
@@ -183,7 +185,15 @@ jobs:
           CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${BASE}/healthz")"
           [[ "${CODE}" == "200" ]] || { echo "::error::/healthz returned ${CODE}"; exit 1; }
 
-          MCP_ENABLED="$(python -c 'from backend.app.config import Settings; print(Settings().mcp_enabled)')"
+          MCP_ENABLED="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          text = Path("deploy/cloudrun.yaml").read_text(encoding="utf-8")
+          match = re.search(r'name:\s*BG_MCP_ENABLED\s*\n\s*value:\s*"?(true|false)"?', text, re.IGNORECASE)
+          print("True" if (match and match.group(1).lower() == "true") else "False")
+          PY
+          )"
           CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
             -X POST "${BASE}/mcp" -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
@@ -191,14 +201,14 @@ jobs:
 
           if [[ "${MCP_ENABLED}" == "True" ]]; then
             if [[ "${CODE}" != "401" ]]; then
-              echo "::error::MCP is enabled and unauthenticated POST /mcp returned ${CODE}, expected 401."
+              echo "::error::MCP is enabled in deploy/cloudrun.yaml and unauthenticated POST /mcp returned ${CODE}, expected 401."
               echo "::error::The guard is not in the request path. Roll back."
               exit 1
             fi
             echo "/healthz 200, MCP enabled, unauthenticated /mcp 401. Correct."
           else
             if [[ "${CODE}" != "404" ]]; then
-              echo "::error::MCP is disabled but /mcp returned ${CODE}, expected 404."
+              echo "::error::MCP is disabled in deploy/cloudrun.yaml but /mcp returned ${CODE}, expected 404."
               echo "::error::Something is serving that path. Investigate before shipping."
               exit 1
             fi

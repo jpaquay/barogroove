@@ -526,8 +526,8 @@ class TestAlmanacStore:
 
 
 class TestFirestoreRules:
-    @staticmethod
     @pytest.fixture(scope="class")
+    @staticmethod
     def rules() -> str:
         path = FIREBASE_CFG / "firestore.rules"
         assert path.is_file(), f"missing {path}"
@@ -638,8 +638,8 @@ class TestFirestoreRules:
 
 
 class TestFirebaseJson:
-    @staticmethod
     @pytest.fixture(scope="class")
+    @staticmethod
     def cfg() -> dict[str, Any]:
         path = FIREBASE_CFG / "firebase.json"
         assert path.is_file(), f"missing {path}"
@@ -736,8 +736,8 @@ class TestFirebaseRc:
 
 
 class TestFirestoreIndexes:
-    @staticmethod
     @pytest.fixture(scope="class")
+    @staticmethod
     def cfg() -> dict[str, Any]:
         path = FIREBASE_CFG / "firestore.indexes.json"
         assert path.is_file(), f"missing {path}"
@@ -815,8 +815,8 @@ class TestFirestoreIndexes:
 
 
 class TestCloudRunManifest:
-    @staticmethod
     @pytest.fixture(scope="class")
+    @staticmethod
     def manifest() -> str:
         path = DEPLOY / "cloudrun.yaml"
         assert path.is_file(), f"missing {path}"
@@ -868,6 +868,42 @@ class TestCloudRunManifest:
         assert "cpu:" in manifest and "memory:" in manifest
         assert "timeoutSeconds:" in manifest
 
+    def test_cpu_throttling_disabled_for_background_jobs_and_telemetry(self, manifest: str) -> None:
+        assert 'run.googleapis.com/cpu-throttling: "false"' in manifest
+        assert "/api/forge/jobs" in manifest
+
+
+class TestWorkflowsAndPwaShell:
+    def test_deploy_workflow_uses_sha_tag_and_matches_cloudrun_mcp_flag(self) -> None:
+        deploy_yml = (REPO_ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+        assert "_TAG=${GITHUB_SHA::8}" in deploy_yml
+        assert "deploy/cloudrun.yaml" in deploy_yml
+        assert "BG_MCP_ENABLED" in deploy_yml
+
+    def test_ci_workflow_runs_trivy_a2ui_drift_and_eval_flywheel(self) -> None:
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        assert "trivy" in ci_yml.lower()
+        assert "python -m scripts.gen_a2ui_fixtures" in ci_yml
+        assert "git diff --exit-code" in ci_yml
+        assert "pytest tests/evals -q" in ci_yml
+
+    def test_pwa_shell_coordinates_cache_prefix_bounds_entries_and_drops_placeholder(self) -> None:
+        web_dir = REPO_ROOT / "frontend" / "web"
+        sw_js = (web_dir / "sw.js").read_text(encoding="utf-8")
+        boot_js = (web_dir / "boot.js").read_text(encoding="utf-8")
+        index_html = (web_dir / "index.html").read_text(encoding="utf-8")
+
+        assert "CACHE_PREFIX = 'barogroove-pwa-'" in sw_js
+        assert "CACHE_PREFIX = 'barogroove-pwa-'" in boot_js
+        assert "barogroove-pwa-v7" not in boot_js
+        assert "MAX_ENTRIES = 120" in sw_js
+        assert "/canvaskit/" in sw_js
+
+        assert "REPLACE_ME_WEB_API_KEY" not in index_html
+        assert 'src="boot.js"' in index_html
+        assert 'src="flutter_bootstrap.js"' in index_html
+        assert "nd-analytics.js" in index_html
+
 
 class TestCloudBuild:
     def test_pipeline_targets_europe_west1_artifact_registry(self) -> None:
@@ -879,8 +915,8 @@ class TestCloudBuild:
 
 
 class TestDeployScript:
-    @staticmethod
     @pytest.fixture(scope="class")
+    @staticmethod
     def script() -> str:
         path = DEPLOY / "deploy.sh"
         assert path.is_file(), f"missing {path}"
@@ -937,8 +973,8 @@ class TestDeployScript:
 
 
 class TestEnvExample:
-    @staticmethod
     @pytest.fixture(scope="class")
+    @staticmethod
     def text() -> str:
         path = REPO_ROOT / ".env.example"
         assert path.is_file(), f"missing {path}"

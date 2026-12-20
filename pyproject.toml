@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "Your sky has a soundtrack. Weather's derivative, converted into a playlist that explains itself."
 requires-python = ">=3.13"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = { text = "CC-BY-NC-SA-4.0" }
 
 # Runtime dependencies are pinned in requirements.txt, which is what the
 # Dockerfile installs. This block mirrors it for `pip install -e .` workflows.
@@ -14,6 +14,7 @@ dependencies = [
     "pydantic>=2.9,<3.0",
     "pydantic-settings>=2.6,<3.0",
     "httpx>=0.27,<1.0",
+    "python-multipart>=0.0.12",
     "mcp>=1.2,<2.0",
 ]
 
@@ -87,5 +88,5 @@ plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
 # These are all imported lazily and are absent in local dev by design.
-module = ["google.cloud.*", "firebase_admin.*", "mcp.*"]
+module = ["google.cloud.*", "google.auth.*", "firebase_admin.*", "mcp.*"]
 ignore_missing_imports = true

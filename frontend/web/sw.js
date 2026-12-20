@@ -2,7 +2,9 @@
 // Enables Chrome Desktop & Mobile "Install App" / "Save as Chrome App" prompt
 // and provides resilient network-first navigation with offline fallback.
 
-const CACHE_NAME = 'barogroove-pwa-v7';
+const CACHE_PREFIX = 'barogroove-pwa-';
+const CACHE_NAME = CACHE_PREFIX + 'v8';
+const MAX_ENTRIES = 120;
 const PRECACHE_URLS = [
   '/',
   '/index.html',
@@ -11,6 +13,31 @@ const PRECACHE_URLS = [
   '/icons/Icon-192.png',
   '/icons/Icon-512.png'
 ];
+const PRECACHE_SET = new Set(PRECACHE_URLS);
+
+function pruneCache(cacheName, maxEntries) {
+  return caches.open(cacheName).then((cache) =>
+    cache.keys().then((keys) => {
+      if (keys.length <= maxEntries) {
+        return;
+      }
+      const overflow = keys.length - maxEntries;
+      const deletions = [];
+      for (let i = 0; i < keys.length && deletions.length < overflow; i += 1) {
+        try {
+          const pathname = new URL(keys[i].url).pathname;
+          if (PRECACHE_SET.has(pathname)) {
+            continue;
+          }
+        } catch (_) {
+          // If URL parsing fails, allow eviction.
+        }
+        deletions.push(cache.delete(keys[i]));
+      }
+      return Promise.all(deletions);
+    })
+  );
+}
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -65,6 +92,31 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Immutable CanvasKit assets: serve cache-first and never force `no-cache`.
+  const isCanvaskit = url.pathname.startsWith('/canvaskit/');
+  if (isCanvaskit) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) {
+          return cached;
+        }
+        return fetch(req).then((res) => {
+          if (res && res.status === 200 && res.type === 'basic') {
+            const copy = res.clone();
+            event.waitUntil(
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put(req, copy))
+                .then(() => pruneCache(CACHE_NAME, MAX_ENTRIES))
+            );
+          }
+          return res;
+        });
+      })
+    );
+    return;
+  }
+
   const isNavigation = req.mode === 'navigate';
   const isCodeOrDoc =
     isNavigation ||
@@ -76,7 +128,12 @@ self.addEventListener('fetch', (event) => {
       .then((res) => {
         if (res && res.status === 200 && res.type === 'basic') {
           const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          event.waitUntil(
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(req, copy))
+              .then(() => pruneCache(CACHE_NAME, MAX_ENTRIES))
+          );
         }
         return res;
       })

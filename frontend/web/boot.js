@@ -9,13 +9,18 @@
     });
   }
 
+  // Shared prefix coordinated with sw.js. Versioned `barogroove-pwa-*` cache
+  // lifecycle is owned exclusively by sw.js's activate handler so bumping
+  // CACHE_NAME in sw.js never triggers a self-wipe on boot.
+  var CACHE_PREFIX = 'barogroove-pwa-';
+
   // Register PWA Service Worker immediately so Chrome Desktop & Mobile offer "Install App"
-  // and immediately purge any stale/poisoned caches from earlier SW versions.
+  // and purge legacy non-prefix caches (e.g. old flutter_service_worker caches).
   if ('serviceWorker' in navigator) {
     if ('caches' in window) {
       caches.keys().then(function (keys) {
         keys.forEach(function (k) {
-          if (k !== 'barogroove-pwa-v7') {
+          if (k.indexOf(CACHE_PREFIX) !== 0) {
             caches.delete(k);
           }
         });
