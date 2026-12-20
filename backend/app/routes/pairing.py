@@ -761,7 +761,7 @@ def _verify_iap_jwt(iap_jwt: str, expected_audience: str) -> str | None:
         return None
     try:
         from google.auth.transport import requests as google_requests  # noqa: PLC0415
-        from google.oauth2 import id_token  # type: ignore[import-not-found]  # noqa: PLC0415
+        from google.oauth2 import id_token  # noqa: PLC0415
 
         claims = id_token.verify_token(
             iap_jwt,

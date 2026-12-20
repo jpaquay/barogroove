@@ -51,6 +51,9 @@ jobs:
       - name: Format check
         run: ruff format --check .
 
+      - name: Type check (mypy)
+        run: mypy backend app.py
+
       - name: Tests
         # BG_WEATHER_OFFLINE keeps the suite hermetic: no Open-Meteo call, no
         # flake when someone else's network is having a bad day.

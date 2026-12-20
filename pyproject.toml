@@ -88,5 +88,5 @@ plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
 # These are all imported lazily and are absent in local dev by design.
-module = ["google.cloud.*", "google.auth.*", "firebase_admin.*", "mcp.*"]
+module = ["google", "google.cloud.*", "google.auth", "google.auth.*", "google.oauth2.*", "firebase_admin.*", "mcp.*"]
 ignore_missing_imports = true
