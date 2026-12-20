@@ -139,7 +139,7 @@ spec:
             - name: BG_GCP_REGION
               value: "europe-west1"
             - name: BG_GEMINI_FAST_MODEL
-              value: "gemini-4-hydrogen"
+              value: "gemini-helium"
             - name: BG_GEMINI_DEEP_MODEL
               value: "gemini-4-neon"
             - name: BG_GEMINI_FAST_THINKING_LEVEL

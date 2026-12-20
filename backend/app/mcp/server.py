@@ -412,7 +412,7 @@ async def _guard(
                 trace_id=get_trace_id(),
                 span_id=get_span_id(),
                 gcp_trace=get_gcp_trace(),
-                requested_model="gemini-4-hydrogen",
+                requested_model="gemini-helium",
                 execution_path="deterministic-fallback",
                 latency_ms=elapsed_ms,
                 token_usage=tu,

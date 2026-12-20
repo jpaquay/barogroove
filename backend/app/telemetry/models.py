@@ -177,7 +177,7 @@ class TrajectoryRecord(TelemetryBaseModel):
     trace_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     span_id: str = Field(default_factory=lambda: f"{uuid.uuid4().int & 0xFFFFFFFFFFFFFFFF:016x}")
     gcp_trace: str = ""
-    requested_model: str = "gemini-4-hydrogen"
+    requested_model: str = "gemini-helium"
     resolved_model: str = ""
     thinking_level: str = ""
     execution_path: str = "semantic-fallback"

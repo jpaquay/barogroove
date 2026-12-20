@@ -171,7 +171,7 @@ def test_r1_advisor_live_records_full_trajectory_and_tool_badges(client: TestCli
         f"Invalid gcp_trace: {traj.get('gcp_trace')}"
     )
 
-    assert traj["requested_model"] in {"gemini-4-hydrogen", "gemini-4-neon"}
+    assert traj["requested_model"] in {"gemini-helium", "gemini-4-neon"}
     assert traj["execution_path"] in {"vertex-ai", "semantic-fallback", "deterministic-fallback"}
 
     # Verify token usage metrics

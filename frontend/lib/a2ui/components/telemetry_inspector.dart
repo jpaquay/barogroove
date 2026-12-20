@@ -225,7 +225,7 @@ class TelemetryEntryA2uiWidget extends StatelessWidget {
     final String surface = node.stringOr('surface', 'advisor');
     final String model = node.stringOr(
       'model',
-      node.stringOr('requested_model', 'gemini-4-hydrogen'),
+      node.stringOr('requested_model', 'gemini-helium'),
     );
     final String executionPath = node.stringOr(
       'executionPath',

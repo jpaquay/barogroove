@@ -9,7 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  group('Gemini 4 Hydrogen & Neon models + thinking telemetry', () {
+  group('Gemini Helium & Neon models + thinking telemetry', () {
     test('TokenUsageModel parses thoughtsTokenCount and cachedContentTokenCount', () {
       final TokenUsageModel usage = TokenUsageModel.fromJson(<String, dynamic>{
         'promptTokenCount': 640,
@@ -24,12 +24,12 @@ void main() {
       expect(usage.totalTokens, 940);
     });
 
-    test('TrajectoryRecordModel defaults to gemini-4-hydrogen and parses thinkingLevel', () {
+    test('TrajectoryRecordModel defaults to gemini-helium and parses thinkingLevel', () {
       final TrajectoryRecordModel traj = TrajectoryRecordModel.fromJson(<String, dynamic>{
         'trajectory_id': 'traj_g4_01',
         'surface': 'dataviz',
         'requested_model': 'gemini-4-neon',
-        'resolved_model': 'gemini-4-hydrogen',
+        'resolved_model': 'gemini-helium',
         'thinking_level': 'medium',
         'token_usage': <String, dynamic>{
           'prompt_tokens': 300,
@@ -39,7 +39,7 @@ void main() {
         },
       });
       expect(traj.requestedModel, 'gemini-4-neon');
-      expect(traj.resolvedModel, 'gemini-4-hydrogen');
+      expect(traj.resolvedModel, 'gemini-helium');
       expect(traj.thinkingLevel, 'medium');
       expect(traj.tokens.thoughtsTokens, 70);
     });

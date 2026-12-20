@@ -1,15 +1,15 @@
-"""Shared Gemini 4 Hydrogen & Gemini 4 Neon Vertex AI client, routing, and guardrails.
+"""Shared Gemini Helium & Gemini 4 Neon Vertex AI client, routing, and guardrails.
 
 Centralizes BAROGROOVE's Gemini 4 integration so every surface (Live Forge Advisor,
 DataViz QnA, Almanac analytics, and AI Observability) follows identical contracts:
 
 1. **Tiered Dual-Model Routing**:
-   - ``gemini-4-hydrogen`` (fast lane, default ``thinkingLevel="low"``): interactive
+   - ``gemini-helium`` (fast lane, default ``thinkingLevel="low"``): interactive
      voice/tap Forge requests, quick vibe shifts, and world street-art teleports.
    - ``gemini-4-neon`` (frontier analytical lane, default ``thinkingLevel="medium"``
      with ``"high"`` escalation): Sonic Almanac & BigQuery DataViz QnA, multi-factor
      atmospheric correlations, and complex multi-constraint curation, with automatic
-     failover to ``gemini-4-hydrogen`` before deterministic semantic fallback.
+     failover to ``gemini-helium`` before deterministic semantic fallback.
 2. **Gemini 4 API Contract Compliance**:
    - Strips deprecated sampling fields (``temperature``, ``top_p``, ``top_k``,
      ``candidate_count``).
@@ -43,7 +43,7 @@ from .errors import BarogrooveError
 
 logger = logging.getLogger("barogroove.gemini")
 
-GEMINI_FAST_MODEL_DEFAULT = "gemini-4-hydrogen"
+GEMINI_FAST_MODEL_DEFAULT = "gemini-helium"
 GEMINI_DEEP_MODEL_DEFAULT = "gemini-4-neon"
 
 ThinkingLevel = Literal["low", "medium", "high", "xhigh"]
@@ -145,7 +145,7 @@ class ModelRoute:
     primary_thinking: ThinkingLevel
     fallback_model: str | None
     fallback_thinking: ThinkingLevel
-    tier: Literal["hydrogen", "neon"]
+    tier: Literal["helium", "neon"]
 
 
 _CLIENT_LOCK = threading.Lock()
@@ -259,7 +259,7 @@ def select_advisor_route(
     history_turns: int = 0,
     settings: Settings | None = None,
 ) -> ModelRoute:
-    """Choose Gemini 4 Hydrogen (fast) vs Gemini 4 Neon (deep synthesis) for Advisor turns."""
+    """Choose Gemini Helium (fast) vs Gemini 4 Neon (deep synthesis) for Advisor turns."""
     s = settings or get_settings()
     fast_model = str(getattr(s, "gemini_fast_model", GEMINI_FAST_MODEL_DEFAULT) or GEMINI_FAST_MODEL_DEFAULT)
     deep_model = str(getattr(s, "gemini_deep_model", GEMINI_DEEP_MODEL_DEFAULT) or GEMINI_DEEP_MODEL_DEFAULT)
@@ -290,7 +290,7 @@ def select_advisor_route(
         primary_thinking=fast_thinking,
         fallback_model=None,
         fallback_thinking=fast_thinking,
-        tier="hydrogen",
+        tier="helium",
     )
 
 
@@ -299,7 +299,7 @@ def select_dataviz_route(
     *,
     settings: Settings | None = None,
 ) -> ModelRoute:
-    """Route DataViz telemetry QnA to Gemini 4 Neon with automatic Hydrogen fallback."""
+    """Route DataViz telemetry QnA to Gemini 4 Neon with automatic Helium fallback."""
     s = settings or get_settings()
     fast_model = str(getattr(s, "gemini_fast_model", GEMINI_FAST_MODEL_DEFAULT) or GEMINI_FAST_MODEL_DEFAULT)
     deep_model = str(getattr(s, "gemini_deep_model", GEMINI_DEEP_MODEL_DEFAULT) or GEMINI_DEEP_MODEL_DEFAULT)

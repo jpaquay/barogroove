@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **System Under Review** | **BAROGROOVE** (`bg.netdev.be` · `Apps/bgwork/BGgroove`) |
-| **Architecture Stack** | FastAPI + Python 3.13 · Google Cloud Run (`europe-west1`) · Firestore + BigQuery OLAP · Gemini 4 Hydrogen (`gemini-4-hydrogen`) + Gemini 4 Neon (`gemini-4-neon`) · Flutter Web Mobile-First PWA (A2UI v1.0) |
+| **Architecture Stack** | FastAPI + Python 3.13 · Google Cloud Run (`europe-west1`) · Firestore + BigQuery OLAP · Gemini Helium (`gemini-helium`) + Gemini 4 Neon (`gemini-4-neon`) · Flutter Web Mobile-First PWA (A2UI v1.0) |
 | **Evaluation Tracks** | **Track 1**: Cross-Repo & Multi-Tenancy Security · **Track 2**: Gemini 4 Dual-Model & Pooled Async Performance · **Track 3**: Mobile-First UX, A2UI v1.0 & Dart 3 `js_interop` |
 | **Review Date** | 2026-12-01 |
 

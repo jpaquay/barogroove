@@ -1362,7 +1362,7 @@ class AdvisorLiveResponse {
         forgeResult: asJsonMap(json['forge_result']) != null
             ? ForgeResult.fromJson(asJsonMap(json['forge_result'])!)
             : null,
-        modelUsed: asStringOrNull(json['model_used']) ?? 'gemini-4-hydrogen',
+        modelUsed: asStringOrNull(json['model_used']) ?? 'gemini-helium',
         trajectoryId: asStringOrNull(json['trajectory_id']),
         sessionId: asStringOrNull(json['session_id']),
         conversationId: asStringOrNull(json['conversation_id']),
@@ -1879,7 +1879,7 @@ class TrajectoryRecordModel {
           '',
       requestedModel: asStringOrNull(json['requested_model']) ??
           asStringOrNull(json['model']) ??
-          'gemini-4-hydrogen',
+          'gemini-helium',
       resolvedModel: asStringOrNull(json['resolved_model']) ?? '',
       thinkingLevel: asStringOrNull(json['thinking_level']) ?? '',
       executionPath: asStringOrNull(json['execution_path']) ??

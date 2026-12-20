@@ -713,7 +713,7 @@ class TestWave1BSecurityAndTelemetryHardening:
                 user_id="alice",
                 surface="advisor",
                 endpoint="POST /api/advisor",
-                requested_model="gemini-4-hydrogen",
+                requested_model="gemini-helium",
                 execution_path="deterministic-fallback",
                 latency_ms=12.0,
             )
@@ -724,7 +724,7 @@ class TestWave1BSecurityAndTelemetryHardening:
                 user_id="bob",
                 surface="advisor",
                 endpoint="POST /api/advisor",
-                requested_model="gemini-4-hydrogen",
+                requested_model="gemini-helium",
                 execution_path="deterministic-fallback",
                 latency_ms=18.0,
             )

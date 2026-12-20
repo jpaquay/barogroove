@@ -47,8 +47,8 @@ void main() {
         'timestamp_utc': '2026-09-12T12:00:00Z',
         'surface': 'advisor',
         'operation': 'advisor_live_turn',
-        'execution_path': 'vertex_gemini_4_hydrogen',
-        'model': 'gemini-4-hydrogen',
+        'execution_path': 'vertex_gemini_helium',
+        'model': 'gemini-helium',
         'system_instruction': 'You are the BaroGroove atmospheric advisor.',
         'prompt': 'Suggest a rainy afternoon set.',
         'output': 'Here is a Petrichor & Rain Front set led by Massive Attack.',
@@ -77,7 +77,7 @@ void main() {
       expect(traj.spanId, '00f067aa0ba902b7');
       expect(traj.gcpTracePath, contains('projects/barogroove-ai/traces/'));
       expect(traj.surface, 'advisor');
-      expect(traj.executionPath, 'vertex_gemini_4_hydrogen');
+      expect(traj.executionPath, 'vertex_gemini_helium');
       expect(traj.tokens.totalTokens, 450);
       expect(traj.toolSteps.length, 1);
       expect(traj.toolSteps.first.name, 'query_weather_scrobbles');
@@ -115,7 +115,7 @@ void main() {
       final resp = AdvisorLiveResponse.fromJson(<String, dynamic>{
         'reply_text': 'Cueing Bristol trip-hop.',
         'spoken_summary': 'Cueing Bristol trip-hop.',
-        'model_used': 'gemini-4-hydrogen',
+        'model_used': 'gemini-helium',
         'trajectory_id': 'traj_live_01',
         'session_id': 'sess_abc',
         'conversation_id': 'conv_xyz',
@@ -147,7 +147,7 @@ void main() {
         'forge': 4,
       },
       trajectoryCountsByPath: <String, int>{
-        'vertex_gemini_4_hydrogen': 28,
+        'vertex_gemini_helium': 28,
       },
       errorCount: 0,
     );
@@ -165,8 +165,8 @@ void main() {
         traceId: 'trace_w3c_000111222333',
         spanId: 'span_0001',
         gcpTrace: 'projects/bgwork/traces/trace_w3c_000111222333',
-        requestedModel: 'gemini-4-hydrogen',
-        executionPath: 'vertex_gemini_4_hydrogen',
+        requestedModel: 'gemini-helium',
+        executionPath: 'vertex_gemini_helium',
         httpStatus: 200,
         tokenUsage: TokenUsageModel(
           promptTokens: 250,
@@ -356,8 +356,8 @@ void main() {
                     'TelemetryEntry': <String, Object?>{
                       'surface': 'advisor',
                       'operation': 'sonic_weather_query',
-                      'executionPath': 'vertex_gemini_4_hydrogen',
-                      'model': 'gemini-4-hydrogen',
+                      'executionPath': 'vertex_gemini_helium',
+                      'model': 'gemini-helium',
                       'latencyMs': 188,
                       'totalTokens': 410,
                       'traceId': 'a2ui_trace_999',

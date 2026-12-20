@@ -5,7 +5,7 @@
 | **Service / Domain** | `barogroove-api` · `https://bg.netdev.be` |
 | **GCP Project / Region** | `barogroove-project` · `europe-west1` (Belgium) |
 | **Git Author Identity** | `jpaquay+github@gmail.com` (`~/.gitconfig-personal`) |
-| **Preferred AI Models** | `gemini-4-hydrogen` (Fast Forge) · `gemini-4-neon` (Deep Analytics) |
+| **Preferred AI Models** | `gemini-helium` (Fast Forge) · `gemini-4-neon` (Deep Analytics) |
 
 ## 1. Security & Operational Guardrails
 1. **Zero Hardcoded Secrets**: Resolve all secrets via Google Cloud Secret Manager (`sm://` / `secretKeyRef`) or runtime env vars. Never commit `.env`, `*.pem`, `*.key`, or `frontend/build/web/` artifacts.

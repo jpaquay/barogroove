@@ -389,5 +389,5 @@ def test_lab_router_wired_and_telemetry_subtitle_updated() -> None:
     messages = build_telemetry_surface([], {}, surface_id="telemetry")
     data_model = next(m["updateDataModel"]["contents"] for m in messages if "updateDataModel" in m)
     subtitle = data_model["telemetry"]["subtitle"]
-    assert subtitle == "Live Vertex AI Gemini 4 Hydrogen & Neon Trace Stream"
+    assert subtitle == "Live Vertex AI Gemini Helium & Neon Trace Stream"
     assert "Gemini 2.5" not in subtitle

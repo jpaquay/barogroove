@@ -1,4 +1,4 @@
-"""Tests for the Gemini 4 Hydrogen & Neon dual-model upgrade, security caps, and PWA headers."""
+"""Tests for the Gemini Helium & Neon dual-model upgrade, security caps, and PWA headers."""
 
 from __future__ import annotations
 
@@ -92,36 +92,36 @@ def test_extract_gemini4_json_skips_thought_parts_and_captures_thoughts_tokens()
     assert metrics.is_estimated is False
 
 
-def test_dual_model_routing_hydrogen_fast_vs_neon_deep() -> None:
+def test_dual_model_routing_helium_fast_vs_neon_deep() -> None:
     fast_route = select_advisor_route("Teleport to Tokyo and play dub techno")
-    assert fast_route.primary_model == "gemini-4-hydrogen"
+    assert fast_route.primary_model == "gemini-helium"
     assert fast_route.primary_thinking == "low"
-    assert fast_route.tier == "hydrogen"
+    assert fast_route.tier == "helium"
 
     voice_route = select_advisor_route(
         "Compare my decades across seasons",
         has_audio=True,
     )
-    assert voice_route.primary_model == "gemini-4-hydrogen"
-    assert voice_route.tier == "hydrogen"
+    assert voice_route.primary_model == "gemini-helium"
+    assert voice_route.tier == "helium"
 
     deep_advisor = select_advisor_route(
         "Compare my winter storm listening across decades and counter-program the falling barometric delta"
     )
     assert deep_advisor.primary_model == "gemini-4-neon"
     assert deep_advisor.primary_thinking == "medium"
-    assert deep_advisor.fallback_model == "gemini-4-hydrogen"
+    assert deep_advisor.fallback_model == "gemini-helium"
     assert deep_advisor.tier == "neon"
 
     dv_standard = select_dataviz_route("What is my dominant weather theme?")
     assert dv_standard.primary_model == "gemini-4-neon"
     assert dv_standard.primary_thinking == "medium"
-    assert dv_standard.fallback_model == "gemini-4-hydrogen"
+    assert dv_standard.fallback_model == "gemini-helium"
 
     dv_deep = select_dataviz_route("Compare my decade BPM correlation vs solar hour")
     assert dv_deep.primary_model == "gemini-4-neon"
     assert dv_deep.primary_thinking == "high"
-    assert dv_deep.fallback_model == "gemini-4-hydrogen"
+    assert dv_deep.fallback_model == "gemini-helium"
 
 
 def test_vertex_endpoint_builder_supports_global_and_regional() -> None:
@@ -130,16 +130,14 @@ def test_vertex_endpoint_builder_supports_global_and_regional() -> None:
         global_url
         == "https://aiplatform.googleapis.com/v1/projects/barogroove-project/locations/global/publishers/google/models/gemini-4-neon:generateContent"
     )
-    regional_url = build_vertex_generate_content_url(
-        "barogroove-project", "gemini-4-hydrogen", "europe-west1"
-    )
+    regional_url = build_vertex_generate_content_url("barogroove-project", "gemini-helium", "europe-west1")
     assert (
         regional_url
-        == "https://europe-west1-aiplatform.googleapis.com/v1/projects/barogroove-project/locations/europe-west1/publishers/google/models/gemini-4-hydrogen:generateContent"
+        == "https://europe-west1-aiplatform.googleapis.com/v1/projects/barogroove-project/locations/europe-west1/publishers/google/models/gemini-helium:generateContent"
     )
 
 
-def test_neon_to_hydrogen_failover_and_pooled_client_reuse() -> None:
+def test_neon_to_helium_failover_and_pooled_client_reuse() -> None:
     c1 = get_vertex_sync_client()
     c2 = get_vertex_sync_client()
     assert c1 is c2
@@ -159,7 +157,7 @@ def test_neon_to_hydrogen_failover_and_pooled_client_reuse() -> None:
                 {
                     "content": {
                         "parts": [
-                            {"thought": True, "text": "Fallback Hydrogen reasoning"},
+                            {"thought": True, "text": "Fallback Helium reasoning"},
                             {
                                 "text": json.dumps(
                                     {
@@ -197,11 +195,11 @@ def test_neon_to_hydrogen_failover_and_pooled_client_reuse() -> None:
         )
 
     assert out is not None
-    assert out["model_used"] == "gemini-4-hydrogen (vertex-ai)"
-    assert out["_resolved_model"] == "gemini-4-hydrogen"
+    assert out["model_used"] == "gemini-helium (vertex-ai)"
+    assert out["_resolved_model"] == "gemini-helium"
     assert out["_thinking_level"] == "low"
     assert any("gemini-4-neon" in u for u in calls)
-    assert any("gemini-4-hydrogen" in u for u in calls)
+    assert any("gemini-helium" in u for u in calls)
 
 
 def test_security_payload_caps_mime_validation_and_prompt_sanitization() -> None:

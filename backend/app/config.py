@@ -57,9 +57,9 @@ class Settings(BaseSettings):
     gcp_region: str = "europe-west1"  # user standard, non-negotiable
     use_secret_manager: bool = False
 
-    # --- gemini 4 (hydrogen + neon) ----------------------------------------
+    # --- gemini 4 (helium + neon) ----------------------------------------
     #: Fast executor for live voice/tap Forge turns and interactive UI prompts.
-    gemini_fast_model: str = "gemini-4-hydrogen"
+    gemini_fast_model: str = "gemini-helium"
     #: Frontier analytical model for DataViz QnA and multi-constraint synthesis.
     gemini_deep_model: str = "gemini-4-neon"
     #: Thinking budgets: low/medium/high/xhigh (never minimal on Gemini 4).

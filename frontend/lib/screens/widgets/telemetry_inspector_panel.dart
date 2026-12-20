@@ -1139,7 +1139,7 @@ class _TelemetryInspectorPanelState
           spanId: '00f067aa0ba902b7',
           gcpTrace:
               'projects/barogroove-project/traces/4bf92f3577b34da6a3ce929d0e0e4736',
-          requestedModel: 'gemini-4-hydrogen',
+          requestedModel: 'gemini-helium',
           executionPath: 'vertex-ai',
           httpStatus: 200,
           tokenUsage: TokenUsageModel(
@@ -1149,7 +1149,7 @@ class _TelemetryInspectorPanelState
             isEstimated: false,
           ),
           systemInstruction:
-              'You are the BaroGroove Gemini 4 Hydrogen Live Forge Advisor. Inject user memories (trip-hop, petrichor, Brussels rain front) and multi-turn context.',
+              'You are the BaroGroove Gemini Helium Live Forge Advisor. Inject user memories (trip-hop, petrichor, Brussels rain front) and multi-turn context.',
           userPrompt:
               'Barometer is dropping fast in Brussels—dial in a dark petrichor trip-hop set with Massive Attack.',
           multimodalMetadata: <String, dynamic>{

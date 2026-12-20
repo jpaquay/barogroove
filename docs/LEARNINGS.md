@@ -58,14 +58,14 @@
 
 ---
 
-## 5. Gemini 4 Hydrogen & Neon + Mobile-First Upgrade Learnings (2026-12-01)
+## 5. Gemini Helium & Neon + Mobile-First Upgrade Learnings (2026-12-01)
 
 ### 5.1 Gemini 4 API Contract: `thinkingConfig`, Thought-Part Filtering & Prefix Caching
-- **Gotcha**: Gemini 4 Hydrogen (`gemini-4-hydrogen`) and Gemini 4 Neon (`gemini-4-neon`) deprecate sampling parameters (`temperature`, `top_p`, `top_k`, `candidate_count`), share a single `maxOutputTokens` budget across thinking + output tokens, and prepend `{"thought": true, "text": "..."}` parts ahead of the JSON answer in `candidates[0].content.parts`. Reading `parts[0]["text"]` crashes `json.loads()`.
+- **Gotcha**: Gemini Helium (`gemini-helium`) and Gemini 4 Neon (`gemini-4-neon`) deprecate sampling parameters (`temperature`, `top_p`, `top_k`, `candidate_count`), share a single `maxOutputTokens` budget across thinking + output tokens, and prepend `{"thought": true, "text": "..."}` parts ahead of the JSON answer in `candidates[0].content.parts`. Reading `parts[0]["text"]` crashes `json.loads()`.
 - **Pattern**: Centralize calls in `backend/app/gemini_client.py`: strip custom sampling fields, emit `thinkingConfig: {"thinkingLevel": ...}` + explicit `responseSchema` with `maxOutputTokens: 8192`, filter `[p for p in parts if not p.get("thought")]`, record `thoughtsTokenCount` / `cachedContentTokenCount` in `TokenUsageMetrics`, and place static instructions/registries before dynamic scrobble state to maximize Gemini 4's automatic 95% implicit prefix cache.
 
 ### 5.2 Dual-Model Routing, Connection Pooling & Input Bounds
-- **Pattern**: Route interactive voice/tap Forge turns to `gemini-4-hydrogen` (`low` thinking) for sub-second response and analytical DataViz/Almanac QnA + multi-constraint synthesis to `gemini-4-neon` (`medium`/`high` thinking) with automatic failover (`Neon -> Hydrogen -> deterministic agent`) across `global` and `europe-west1` Vertex endpoints. Reuse a module-pooled `httpx.Client`, offload sync engine calls via `asyncio.to_thread` / `run_in_threadpool`, cap `audio_base64` (`5.6M` chars, allowlisted audio MIMEs) and prompt lengths, and sanitize untrusted scrobble metadata against prompt injection.
+- **Pattern**: Route interactive voice/tap Forge turns to `gemini-helium` (`low` thinking) for sub-second response and analytical DataViz/Almanac QnA + multi-constraint synthesis to `gemini-4-neon` (`medium`/`high` thinking) with automatic failover (`Neon -> Helium -> deterministic agent`) across `global` and `europe-west1` Vertex endpoints. Reuse a module-pooled `httpx.Client`, offload sync engine calls via `asyncio.to_thread` / `run_in_threadpool`, cap `audio_base64` (`5.6M` chars, allowlisted audio MIMEs) and prompt lengths, and sanitize untrusted scrobble metadata against prompt injection.
 
 ### 5.3 Mobile-First PWA Ergonomics & Dart 3 `dart:js_interop`
 - **Pattern**: Enforce `100dvh` + dual Light/Dark `theme-color` meta tags in `web/index.html`, combine `viewInsets.bottom + viewPadding.bottom` on mobile bottom-sheet composers so virtual keyboards and home indicators never clip inputs, guarantee `>= 48x48dp` touch targets with tactile haptics on `<600dp` screens, and use `dart:js_interop` / `dart:js_interop_unsafe` in `voice_io_web.dart` and `pwa_install_web.dart` (replacing removed `dart:js` `allowInterop`).

@@ -94,7 +94,7 @@ def _record_a2ui_trajectory(endpoint: str, summary: str, user_id: str, latency_m
             trace_id=get_trace_id(),
             span_id=get_span_id(),
             gcp_trace=get_gcp_trace(),
-            requested_model="gemini-4-hydrogen",
+            requested_model="gemini-helium",
             resolved_model="a2ui-v1.0-surface-engine",
             execution_path="deterministic-fallback",
             latency_ms=round(latency_ms, 2),

@@ -1,7 +1,7 @@
 {
   "name": "BAROGROOVE — Atmospheric Soundtracking",
   "short_name": "BAROGROOVE",
-  "description": "Mobile-first atmospheric soundtracking engine powered by Gemini 4 Hydrogen & Neon, World Street-Art Geo-Caches, and Weather-Inspired Daylists.",
+  "description": "Mobile-first atmospheric soundtracking engine powered by Gemini Helium & Neon, World Street-Art Geo-Caches, and Weather-Inspired Daylists.",
   "start_url": "/",
   "scope": "/",
   "id": "/",
@@ -60,7 +60,7 @@
     {
       "name": "Forge a Daylist",
       "short_name": "Forge",
-      "description": "Read the current sky or speak to Gemini 4 Hydrogen to forge an 18-track Daylist.",
+      "description": "Read the current sky or speak to Gemini Helium to forge an 18-track Daylist.",
       "url": "/?screen=forge",
       "icons": [{ "src": "icons/Icon-192.png", "sizes": "192x192" }]
     },

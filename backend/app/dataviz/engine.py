@@ -1,8 +1,8 @@
-"""Data Visualization Telemetry & Gemini 4 Neon / Hydrogen QnA Engine.
+"""Data Visualization Telemetry & Gemini 4 Neon / Helium QnA Engine.
 
 Aggregates the Sonic Almanac scrobble corpus and its cached summary into the
 dashboard models behind ``GET /api/dataviz/dashboard``, and powers the Gemini 4
-Neon (with automatic Gemini 4 Hydrogen failover) Data Viz QnA studio.
+Neon (with automatic Gemini Helium failover) Data Viz QnA studio.
 
 WHAT THIS MODULE MAY AND MAY NOT DO
 -----------------------------------
@@ -963,7 +963,7 @@ def _call_vertex_gemini_qna(
     *,
     route: ModelRoute | None = None,
 ) -> dict[str, Any] | None:
-    """Calls Vertex AI Gemini 4 Neon (with Hydrogen failover) for structured Data Viz QnA JSON."""
+    """Calls Vertex AI Gemini 4 Neon (with Helium failover) for structured Data Viz QnA JSON."""
     from backend.app.gemini_client import (
         DATAVIZ_QNA_RESPONSE_SCHEMA,
         call_vertex_gemini4_json,

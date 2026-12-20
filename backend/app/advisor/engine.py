@@ -1,10 +1,10 @@
-"""Gemini 4 Hydrogen & Neon Live Forge Advisor & Executor Engine.
+"""Gemini Helium & Neon Live Forge Advisor & Executor Engine.
 
 Bridges natural spoken voice/text prompts to BaroGroove's Weathercaster,
 World Street-Art Geo-Caches, Firestore Sonic Almanac Scrobbles, and the
 18-track Weather-Inspired Daylist Forge Engine.
 
-Uses Vertex AI Gemini 4 Hydrogen (`gemini-4-hydrogen`, low-latency interactive
+Uses Vertex AI Gemini Helium (`gemini-helium`, low-latency interactive
 executor) and Gemini 4 Neon (`gemini-4-neon`, frontier multi-constraint
 analytical synthesizer) via Google Cloud ADC with multimodal audio/text support
 and structured JSON schema generation, plus a deterministic Semantic Forge Agent
@@ -143,7 +143,7 @@ class AdvisorLiveResponse(BaseModel):
         description="The newly forged 18-track Weather-Inspired Daylist, ready for playback.",
     )
     model_used: str = Field(
-        default="gemini-4-hydrogen (vertex-ai)",
+        default="gemini-helium (vertex-ai)",
         description="Model that processed the advisor turn.",
     )
     thinking_level: str = Field(
@@ -236,7 +236,7 @@ def _build_system_instruction(
     recent_turns: list[Any] | None = None,
     user_memories: list[Any] | None = None,
 ) -> str:
-    """Build the grounded system prompt for Gemini 4 Hydrogen/Neon with prefix-cache ordering."""
+    """Build the grounded system prompt for Gemini Helium/Neon with prefix-cache ordering."""
     from ..telemetry.memory_extractor import (
         format_memories_for_prompt,
         format_recent_turns_for_prompt,
@@ -264,7 +264,7 @@ def _build_system_instruction(
     if hist_block:
         context_addendum += f"\n\n{hist_block}"
 
-    # Static instructions, schemas, and registries come FIRST so Gemini 4 Hydrogen
+    # Static instructions, schemas, and registries come FIRST so Gemini Helium
     # and Neon achieve maximum implicit prefix-cache hits across sessions/turns.
     return f"""You are the **BaroGroove Gemini 4 Live Forge Advisor & Executor**, an atmospheric sonic meteorologist and expert DJ.
 The user speaks or writes to you from mobile or desktop to explore weather-inspired music, teleport across iconic World Street-Art Landmarks, seed tracks from their Firestore Sonic Almanac (Last.fm scrobble history), and immediately forge an 18-track Weather-Inspired Daylist.
@@ -475,7 +475,7 @@ def _call_vertex_gemini(
     *,
     route: ModelRoute | None = None,
 ) -> dict[str, Any] | None:
-    """Call Vertex AI Gemini 4 Hydrogen/Neon with multimodal parts and structured JSON schema."""
+    """Call Vertex AI Gemini Helium/Neon with multimodal parts and structured JSON schema."""
     clean_prompt, clean_audio, clean_mime = validate_advisor_inputs(
         req.prompt, req.audio_base64, req.audio_mime_type
     )
@@ -570,7 +570,7 @@ def get_advisor_suggestions(user_id: str = "demo") -> list[AdvisorSuggestionItem
             trace_id=get_trace_id(),
             span_id=get_span_id(),
             gcp_trace=get_gcp_trace(),
-            requested_model="gemini-4-hydrogen",
+            requested_model="gemini-helium",
             execution_path="deterministic-fallback",
             latency_ms=elapsed_ms,
             token_usage=tu,

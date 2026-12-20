@@ -1175,7 +1175,7 @@ def build_telemetry_surface(
         "telemetry": {
             "surfaceId": sid,
             "title": "AI Observability & Telemetry Inspector",
-            "subtitle": "Live Vertex AI Gemini 4 Hydrogen & Neon Trace Stream",
+            "subtitle": "Live Vertex AI Gemini Helium & Neon Trace Stream",
             "totalAiCalls": int(sum_dict.get("total_ai_calls", len(entries))),
             "totalTokens": int(tu_sum.get("total_tokens", 0) if isinstance(tu_sum, dict) else 0),
             "activeSessions": int(sum_dict.get("active_sessions", 0)),
