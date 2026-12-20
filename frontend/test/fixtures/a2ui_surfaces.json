@@ -3944,7 +3944,7 @@
             "telemetry": {
               "surfaceId": "telemetry",
               "title": "AI Observability & Telemetry Inspector",
-              "subtitle": "Live Vertex AI Gemini 2.5 Flash & Multi-Surface Trace Stream",
+              "subtitle": "Live Vertex AI Gemini 4 Hydrogen & Neon Trace Stream",
               "totalAiCalls": 2,
               "totalTokens": 1939,
               "activeSessions": 1,
@@ -4188,7 +4188,7 @@
             "telemetry": {
               "surfaceId": "telemetry",
               "title": "AI Observability & Telemetry Inspector",
-              "subtitle": "Live Vertex AI Gemini 2.5 Flash & Multi-Surface Trace Stream",
+              "subtitle": "Live Vertex AI Gemini 4 Hydrogen & Neon Trace Stream",
               "totalAiCalls": 2,
               "totalTokens": 1939,
               "activeSessions": 1,

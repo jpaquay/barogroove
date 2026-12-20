@@ -68,6 +68,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 _OPTIONAL_ROUTERS: list[str] = [
     "backend.app.routes.sky",
+    "backend.app.routes.lab",
     "backend.app.routes.themes",
     "backend.app.routes.forge",
     "backend.app.routes.pairing",
@@ -204,6 +205,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if not getattr(settings, "bridge_only", False):
         # --- built by parallel workers; each may not exist yet ------------
         _mount(app, "backend.app.routes.sky", label="sky")
+        _mount(app, "backend.app.routes.lab", label="lab")
         _mount(app, "backend.app.routes.themes", label="themes")
         _mount(app, "backend.app.routes.forge", label="forge")
         _mount(app, "backend.app.routes.pairing", label="pairing")
