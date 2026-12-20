@@ -36,6 +36,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../api/client.dart';
 import '../../app_theme.dart';
@@ -69,6 +70,36 @@ enum SkyDim {
   /// Signed dims live in [-1, 1] and are drawn bipolar from a centre line.
   /// Magnitude dims live in [0, 1] and are drawn as a fill from the left.
   final bool signed;
+}
+
+/// Barometric pressure trend thresholds (hPa / 6 h) that trigger subtle
+/// tactile detents when scrubbing the [SkyDialComponent].
+const List<double> barometricHapticThresholds = <double>[
+  -6.0,
+  -3.0,
+  0.0,
+  3.0,
+  6.0,
+];
+
+/// Maps a signed 6-hour pressure delta in hPa to a discrete detent bucket:
+///
+/// * `0`: `< -6` hPa
+/// * `1`: `-6 <= delta < -3` hPa
+/// * `2`: `-3 <= delta < 0` hPa
+/// * `3`: `0 <= delta < +3` hPa
+/// * `4`: `+3 <= delta < +6` hPa
+/// * `5`: `>= +6` hPa
+@visibleForTesting
+int barometricHapticBucket(double hpaDelta) {
+  if (!hpaDelta.isFinite) return 3;
+  int bucket = 0;
+  for (final double threshold in barometricHapticThresholds) {
+    if (hpaDelta >= threshold) {
+      bucket++;
+    }
+  }
+  return bucket;
 }
 
 /// Callback used by [SkyDialComponent] to run `POST /api/sky/simulate`.
@@ -117,6 +148,7 @@ class _SkyDialComponentState extends State<SkyDialComponent> {
 
   Timer? _debounceTimer;
   int _requestSeq = 0;
+  int? _lastHapticBucket;
   bool _simulating = false;
   SkySimulationResult? _simulation;
   String? _simulationError;
@@ -208,7 +240,20 @@ class _SkyDialComponentState extends State<SkyDialComponent> {
   }
 
   void _onScrubPressureHpa(JsonMap vector, double hpa) {
-    final double normalized = SkySimulationRequest.hpaToNormalizedTrend(hpa);
+    final double clampedHpa = hpa.clamp(-12.0, 12.0);
+    final int currentBucket = barometricHapticBucket(
+      SkySimulationRequest.normalizedTrendToHpa(
+        _effectiveDim(vector, SkyDim.pressureTrend6h),
+      ),
+    );
+    _lastHapticBucket ??= currentBucket;
+    final int nextBucket = barometricHapticBucket(clampedHpa);
+    if (nextBucket != _lastHapticBucket) {
+      _lastHapticBucket = nextBucket;
+      unawaited(HapticFeedback.selectionClick());
+    }
+    final double normalized =
+        SkySimulationRequest.hpaToNormalizedTrend(clampedHpa);
     setState(() {
       _labOpen = true;
       _scrubPressureTrend6h = normalized;
@@ -235,6 +280,7 @@ class _SkyDialComponentState extends State<SkyDialComponent> {
   void _resetScrub() {
     _debounceTimer?.cancel();
     _requestSeq++;
+    _lastHapticBucket = null;
     setState(() {
       _scrubPressureTrend6h = null;
       _scrubGoldenHour = null;

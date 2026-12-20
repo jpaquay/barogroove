@@ -23,6 +23,7 @@ import '../app_theme.dart';
 import '../auth/auth_service.dart';
 import '../auth/pairing_service.dart';
 import '../auth/sign_in_screen.dart';
+import '../l10n/bg_localizations.dart';
 import '../providers.dart';
 import 'almanac_screen.dart';
 import 'dataviz_screen.dart';
@@ -218,29 +219,47 @@ class AppShellState extends ConsumerState<AppShell> {
     go(BgDestination.settings);
   }
 
+  String _navLabel(BgLocalizations l10n, BgDestination d) => switch (d) {
+        BgDestination.forge => l10n.navForge,
+        BgDestination.playlist => l10n.navSet,
+        BgDestination.almanac => l10n.navAlmanac,
+        BgDestination.dataViz => l10n.navDataViz,
+        BgDestination.settings => l10n.navSettings,
+      };
+
   @override
   Widget build(BuildContext context) {
     final BgBreakpoint breakpoint = BgBreak.of(context);
     final bool expanded = breakpoint == BgBreakpoint.expanded;
+    final BgLocalizations l10n = BgLocalizations.of(ref);
     final ForgeResult? lastForge = ref.watch(lastForgeProvider);
     final bool miniPlayerVisible =
         lastForge != null && _current != BgDestination.playlist;
 
     return Scaffold(
       appBar: AppBar(
-        title: const BarogrooveWordmark(compact: true),
+        title: const FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: BarogrooveWordmark(compact: true),
+        ),
         actions: <Widget>[
           // Badges are desktop-only. On compact and medium the header budget
           // is wordmark + status + avatar, so they live in Settings and in
           // the account sheet instead (spec §7.5).
           if (expanded) ...<Widget>[
             const ServiceBadgeStrip(),
-            const SizedBox(width: BgSpace.md),
+            const SizedBox(width: BgSpace.sm),
+            const LanguageSwitcherChip(),
+            const SizedBox(width: BgSpace.sm),
+          ] else ...<Widget>[
+            const LanguageSwitcherChip(compact: true),
+            const SizedBox(width: BgSpace.xs),
           ],
           const _HealthPip(),
-          const SizedBox(width: BgSpace.sm),
+          SizedBox(width: expanded ? BgSpace.sm : BgSpace.xs),
           const _AccountMenu(),
-          const SizedBox(width: BgSpace.sm),
+          SizedBox(width: expanded ? BgSpace.sm : BgSpace.xs),
         ],
       ),
       body: Stack(
@@ -269,7 +288,7 @@ class AppShellState extends ConsumerState<AppShell> {
                         NavigationRailDestination(
                           icon: Icon(d.icon),
                           selectedIcon: Icon(d.selectedIcon),
-                          label: Text(d.label),
+                          label: Text(_navLabel(l10n, d)),
                         ),
                     ],
                   ),
@@ -363,7 +382,7 @@ class AppShellState extends ConsumerState<AppShell> {
                   NavigationDestination(
                     icon: Icon(d.icon),
                     selectedIcon: Icon(d.selectedIcon),
-                    label: d.label,
+                    label: _navLabel(l10n, d),
                   ),
               ],
             ),

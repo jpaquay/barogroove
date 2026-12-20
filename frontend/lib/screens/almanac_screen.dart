@@ -18,11 +18,26 @@ import '../api/client.dart';
 import '../api/models.dart';
 import '../app_theme.dart';
 import '../config.dart';
+import '../l10n/bg_localizations.dart';
 import '../providers.dart';
+import '../pwa/offline_deck_store.dart';
 import '../widgets/bg_disclosure.dart';
 import 'shell.dart';
 import 'widgets/netdev_footer.dart';
 import 'widgets/nudge_heatmap.dart';
+
+/// Stable widget keys for the offline saved-playlist deck in [AlmanacScreen].
+class AlmanacOfflineDeckKeys {
+  const AlmanacOfflineDeckKeys._();
+
+  static const Key section = Key('almanac.offlineDeck.section');
+  static const Key emptyState = Key('almanac.offlineDeck.empty');
+  static const Key badge = Key('almanac.offlineDeck.badge');
+  static const Key inspectSheet = Key('almanac.offlineDeck.inspectSheet');
+
+  static Key cardFor(String id) => Key('almanac.offlineDeck.card.$id');
+  static Key removeFor(String id) => Key('almanac.offlineDeck.remove.$id');
+}
 
 /// What a KPI shows when the number behind it is not known yet.
 ///
@@ -450,11 +465,20 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
     );
   }
 
+  String _modeLabel(BgLocalizations l10n, _AlmanacMode mode) => switch (mode) {
+        _AlmanacMode.forged => l10n.almanacModeForged,
+        _AlmanacMode.catalog => l10n.almanacModeCatalog,
+        _AlmanacMode.cohort => l10n.almanacModeCohort,
+      };
+
   @override
   Widget build(BuildContext context) {
     final ColorScheme colors = Theme.of(context).colorScheme;
     final TextTheme text = Theme.of(context).textTheme;
+    final BgLocalizations l10n = BgLocalizations.of(ref);
     final Set<String> selectedSeeds = ref.watch(selectedSeedScrobblesProvider);
+    final List<OfflineDeckEntry> offlineEntries =
+        ref.watch(offlineDeckEntriesProvider);
 
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -487,11 +511,11 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
               sliver: SliverList(
                 delegate: SliverChildListDelegate(<Widget>[
                   // 1. Clean Top Header + Data Viz Shortcut
-                  _buildHeader(context, colors, text),
+                  _buildHeader(context, colors, text, l10n),
                   const SizedBox(height: BgSpace.md),
 
                   // 2. Segmented 3-Mode Selector Bar + Action Buttons
-                  _buildModeBar(context, colors, text),
+                  _buildModeBar(context, colors, text, l10n),
                   const SizedBox(height: BgSpace.md),
 
                   // 3. Adaptive KPI Summary Strip (Rung 1 on mobile, Rung 0 on
@@ -501,12 +525,20 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
                   if (_mode == _AlmanacMode.forged) ...<Widget>[
                     const SizedBox(height: BgSpace.sm),
                     _buildPersonalizationDisclosure(context),
+                    const SizedBox(height: BgSpace.md),
+                    _OfflineDeckSection(
+                      entries: offlineEntries,
+                      l10n: l10n,
+                      onRemove: (String id) => unawaited(
+                        ref.read(offlineDeckEntriesProvider.notifier).remove(id),
+                      ),
+                    ),
                   ],
                   const SizedBox(height: BgSpace.lg),
 
                   // 4. Active Mode Content
                   if (_mode == _AlmanacMode.forged)
-                    _buildForgedSetsView(context, colors, text)
+                    _buildForgedSetsView(context, colors, text, l10n)
                   else if (_mode == _AlmanacMode.catalog)
                     _buildCatalogView(context, colors, text, selectedSeeds)
                   else
@@ -580,11 +612,12 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
     return Semantics(
       container: true,
       label: 'Almanac summary metrics disclosure',
-      child: Container(
-        decoration: BoxDecoration(
-          color: colors.surfaceContainerLow,
+      child: Material(
+        color: colors.surfaceContainerLow,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
           borderRadius: BgSpace.br,
-          border: Border.all(
+          side: BorderSide(
             color: colors.outlineVariant.withValues(alpha: 0.7),
           ),
         ),
@@ -623,55 +656,71 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
     BuildContext context,
     ColorScheme colors,
     TextTheme text,
+    BgLocalizations l10n,
   ) {
-    return Row(
+    final Widget heading = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Semantics(
-                header: true,
-                child: Text(
-                  'Sonic Almanac',
-                  style: text.headlineMedium?.copyWith(
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.5,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Your forged weather-inspired sets, 15-year listening catalog, and cohort matcher.',
-                style:
-                    text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
-              ),
-            ],
+        Semantics(
+          header: true,
+          child: Text(
+            l10n.almanacHeading,
+            style: text.headlineMedium?.copyWith(
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.5,
+            ),
           ),
         ),
-        const SizedBox(width: BgSpace.sm),
-        // Direct shortcut pill to the main-menu Data Viz & Gemini Live QnA Studio
-        Tooltip(
-          message: 'Open Data Viz natural language analytics',
-          child: ActionChip(
-            // UX_IA_SPEC §1.3: Data Viz is `query_stats`. `insights` is the
-            // placeholder glyph with the sparkle in it, and this pill navigates
-            // to Data Viz, so it must wear the destination's frozen icon.
-            avatar: Icon(Icons.query_stats, size: 16, color: colors.primary),
-            label: Text(
-              'Data Viz & Live QnA →',
-              style: text.labelMedium?.copyWith(
-                color: colors.primary,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            backgroundColor: colors.primary.withValues(alpha: 0.1),
-            side: BorderSide(color: colors.primary.withValues(alpha: 0.35)),
-            onPressed: () => AppShell.of(context)?.go(BgDestination.dataViz),
-          ),
+        const SizedBox(height: 4),
+        Text(
+          l10n.almanacSubtitle,
+          style: text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
         ),
       ],
+    );
+
+    final Widget shortcut = Tooltip(
+      message: 'Open Data Viz natural language analytics',
+      child: ActionChip(
+        // UX_IA_SPEC §1.3: Data Viz is `query_stats`. `insights` is the
+        // placeholder glyph with the sparkle in it, and this pill navigates
+        // to Data Viz, so it must wear the destination's frozen icon.
+        avatar: Icon(Icons.query_stats, size: 16, color: colors.primary),
+        label: Text(
+          l10n.dataVizShortcut,
+          overflow: TextOverflow.ellipsis,
+          style: text.labelMedium?.copyWith(
+            color: colors.primary,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        backgroundColor: colors.primary.withValues(alpha: 0.1),
+        side: BorderSide(color: colors.primary.withValues(alpha: 0.35)),
+        onPressed: () => AppShell.of(context)?.go(BgDestination.dataViz),
+      ),
+    );
+
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        if (constraints.maxWidth < BgBreak.compact) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              heading,
+              const SizedBox(height: BgSpace.sm),
+              shortcut,
+            ],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Expanded(child: heading),
+            const SizedBox(width: BgSpace.sm),
+            shortcut,
+          ],
+        );
+      },
     );
   }
 
@@ -679,6 +728,7 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
     BuildContext context,
     ColorScheme colors,
     TextTheme text,
+    BgLocalizations l10n,
   ) {
     final BgColors roles = Theme.of(context).bg;
     return Wrap(
@@ -695,75 +745,80 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
             padding: const EdgeInsets.all(4),
             decoration: BoxDecoration(
               color: colors.surfaceContainerHighest.withValues(alpha: 0.5),
-              borderRadius: BorderRadius.circular(14),
+              borderRadius: BgSpace.br,
               border: Border.all(
                 color: colors.outlineVariant.withValues(alpha: 0.6),
               ),
             ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: _AlmanacMode.values.map((_AlmanacMode m) {
-                final bool active = _mode == m;
-                final String labelText =
-                    m == _AlmanacMode.forged && _history.isNotEmpty
-                        ? '${m.label} (${_history.length})'
-                        : m.label;
-                return Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 2),
-                  child: Semantics(
-                    button: true,
-                    selected: active,
-                    label: labelText,
-                    child: Tooltip(
-                      message: 'Switch to ${m.label}',
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: () {
-                          HapticFeedback.selectionClick();
-                          setState(() => _mode = m);
-                        },
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            // §7.3 rule 3 — the accent budget is one filled element
-                            // per viewport, and it is the primary CTA. Selection is
-                            // a wash with an accent label, not a filled block.
-                            color:
-                                active ? roles.accentWash : Colors.transparent,
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                m.icon,
-                                size: 16,
-                                color: active
-                                    ? roles.accent
-                                    : colors.onSurfaceVariant,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                labelText,
-                                style: text.labelMedium?.copyWith(
-                                  fontWeight: FontWeight.w600,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: _AlmanacMode.values.map((_AlmanacMode m) {
+                  final bool active = _mode == m;
+                  final String baseLabel = _modeLabel(l10n, m);
+                  final String labelText =
+                      m == _AlmanacMode.forged && _history.isNotEmpty
+                          ? '$baseLabel (${_history.length})'
+                          : baseLabel;
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    child: Semantics(
+                      button: true,
+                      selected: active,
+                      label: labelText,
+                      child: Tooltip(
+                        message: baseLabel,
+                        child: InkWell(
+                          borderRadius: BgSpace.br,
+                          onTap: () {
+                            unawaited(HapticFeedback.selectionClick());
+                            setState(() => _mode = m);
+                          },
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 180),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              // §7.3 rule 3 — the accent budget is one filled element
+                              // per viewport, and it is the primary CTA. Selection is
+                              // a wash with an accent label, not a filled block.
+                              color: active
+                                  ? roles.accentWash
+                                  : Colors.transparent,
+                              borderRadius: BgSpace.br,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  m.icon,
+                                  size: 16,
                                   color: active
                                       ? roles.accent
                                       : colors.onSurfaceVariant,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 6),
+                                Text(
+                                  labelText,
+                                  style: text.labelMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    color: active
+                                        ? roles.accent
+                                        : colors.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                );
-              }).toList(),
+                  );
+                }).toList(),
+              ),
             ),
           ),
         ),
@@ -962,6 +1017,7 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
     BuildContext context,
     ColorScheme colors,
     TextTheme text,
+    BgLocalizations l10n,
   ) {
     if (_loadingHistory) {
       return const Padding(
@@ -986,7 +1042,7 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
       return Card(
         elevation: 0,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BgSpace.br,
           side: BorderSide(color: colors.outlineVariant),
         ),
         child: Padding(
@@ -996,12 +1052,13 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
               Icon(Icons.explore_outlined, size: 44, color: colors.primary),
               const SizedBox(height: BgSpace.md),
               Text(
-                'No forged sets in your Almanac yet',
+                l10n.emptyForgedTitle,
+                textAlign: TextAlign.center,
                 style: text.titleMedium?.copyWith(fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 6),
               Text(
-                'Head to the Forge screen or speak to the Gemini Live Advisor to craft your first weather-inspired Daylist.',
+                l10n.emptyForgedBody,
                 textAlign: TextAlign.center,
                 style:
                     text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
@@ -1012,7 +1069,7 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
                 // Navigation, not production: wear the Forge destination's own
                 // glyph (UX_IA_SPEC §1.3) rather than the banned bolt.
                 icon: const Icon(Icons.explore_outlined, size: BgIcon.inline),
-                label: const Text('Go to Forge'),
+                label: Text(l10n.emptyForgedCta),
               ),
             ],
           ),
@@ -1447,6 +1504,412 @@ class _AlmanacScreenState extends ConsumerState<AlmanacScreen> {
       ],
     );
   }
+}
+
+// =============================================================================
+// OFFLINE SAVED-PLAYLIST DECK
+// =============================================================================
+
+class _OfflineDeckSection extends StatelessWidget {
+  const _OfflineDeckSection({
+    required this.entries,
+    required this.l10n,
+    required this.onRemove,
+  });
+
+  final List<OfflineDeckEntry> entries;
+  final BgLocalizations l10n;
+  final ValueChanged<String> onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final BgColors bg = Theme.of(context).bg;
+    return Semantics(
+      container: true,
+      label: l10n.offlineDeckHeading,
+      child: Container(
+        key: AlmanacOfflineDeckKeys.section,
+        padding: const EdgeInsets.all(BgSpace.md),
+        decoration: BoxDecoration(
+          color: bg.surfaceRaised,
+          borderRadius: BgSpace.br,
+          border: Border.all(color: bg.hairline),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Wrap(
+              spacing: BgSpace.sm,
+              runSpacing: BgSpace.xs,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                Text(
+                  l10n.offlineDeckHeading.toUpperCase(),
+                  style: BgText.eyebrow(context)?.copyWith(
+                    color: bg.inkSecondary,
+                  ),
+                ),
+                Container(
+                  key: AlmanacOfflineDeckKeys.badge,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: BgSpace.sm,
+                    vertical: BgSpace.xxs,
+                  ),
+                  decoration: BoxDecoration(
+                    color: bg.surfaceSunken,
+                    borderRadius: BgSpace.brSm,
+                    border: Border.all(color: bg.hairline),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.offline_pin_outlined,
+                        size: 13,
+                        color: bg.statusWarn,
+                      ),
+                      const SizedBox(width: BgSpace.xs),
+                      Flexible(
+                        child: Text(
+                          l10n.offlineSnapshotBadge,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: BgText.meta(context)?.copyWith(
+                            color: bg.statusWarn,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (entries.isNotEmpty)
+                  Text(
+                    '${entries.length}/${OfflineDeckStore.defaultMaxEntries}',
+                    style: BgText.numeric(
+                      BgText.meta(context)?.copyWith(color: bg.inkTertiary),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: BgSpace.sm),
+            if (entries.isEmpty)
+              Padding(
+                key: AlmanacOfflineDeckKeys.emptyState,
+                padding: const EdgeInsets.symmetric(vertical: BgSpace.xs),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      l10n.offlineDeckEmptyTitle,
+                      style: BgText.rowTitle(context),
+                    ),
+                    const SizedBox(height: BgSpace.xxs),
+                    Text(
+                      l10n.offlineDeckEmptyBody,
+                      style: BgText.caption(context)?.copyWith(
+                        color: bg.inkSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else
+              Column(
+                children: <Widget>[
+                  for (int i = 0; i < entries.length; i++) ...<Widget>[
+                    if (i > 0) const SizedBox(height: BgSpace.sm),
+                    _OfflineDeckCard(
+                      entry: entries[i],
+                      l10n: l10n,
+                      onInspect: () => _showOfflineSnapshotSheet(
+                        context,
+                        entry: entries[i],
+                        l10n: l10n,
+                        onRemove: () => onRemove(entries[i].id),
+                      ),
+                      onRemove: () => onRemove(entries[i].id),
+                    ),
+                  ],
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _OfflineDeckCard extends StatelessWidget {
+  const _OfflineDeckCard({
+    required this.entry,
+    required this.l10n,
+    required this.onInspect,
+    required this.onRemove,
+  });
+
+  final OfflineDeckEntry entry;
+  final BgLocalizations l10n;
+  final VoidCallback onInspect;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final BgColors bg = Theme.of(context).bg;
+    final String themeLabel = _formatThemeName(entry.themeId);
+    final String timestamp = _formatShortTimestamp(entry.savedAtIso);
+
+    return Semantics(
+      button: true,
+      label:
+          '${entry.title}, ${l10n.offlineSnapshotBadge}, ${l10n.offlineDeckTracksLabel(entry.trackCount)}',
+      child: Material(
+        key: AlmanacOfflineDeckKeys.cardFor(entry.id),
+        color: bg.surfaceSunken,
+        shape: RoundedRectangleBorder(
+          borderRadius: BgSpace.brSm,
+          side: BorderSide(color: bg.hairline),
+        ),
+        child: InkWell(
+          borderRadius: BgSpace.brSm,
+          onTap: onInspect,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(
+              BgSpace.md,
+              BgSpace.sm,
+              BgSpace.xs,
+              BgSpace.sm,
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        entry.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: BgText.rowTitle(context),
+                      ),
+                      const SizedBox(height: BgSpace.xs),
+                      Wrap(
+                        spacing: BgSpace.sm,
+                        runSpacing: BgSpace.xxs,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          Text(
+                            themeLabel,
+                            style: BgText.meta(context)?.copyWith(
+                              color: bg.inkPrimary,
+                            ),
+                          ),
+                          Text(
+                            l10n.offlineDeckTracksLabel(entry.trackCount),
+                            style: BgText.numeric(BgText.meta(context)),
+                          ),
+                          if (entry.durationMin > 0)
+                            Text(
+                              l10n.offlineDeckMinutesLabel(entry.durationMin),
+                              style: BgText.numeric(BgText.meta(context)),
+                            ),
+                          if (entry.bpmAvg != null)
+                            Text(
+                              '${entry.bpmAvg!.toStringAsFixed(0)} BPM',
+                              style: BgText.numeric(BgText.meta(context)),
+                            ),
+                          if (entry.postcardSvg != null &&
+                              entry.postcardSvg!.isNotEmpty)
+                            Text(
+                              l10n.offlinePostcardCached,
+                              style: BgText.meta(context)?.copyWith(
+                                color: bg.inkTertiary,
+                              ),
+                            ),
+                          if (timestamp.isNotEmpty)
+                            Text(
+                              timestamp,
+                              style: BgText.meta(context)?.copyWith(
+                                color: bg.inkTertiary,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                Tooltip(
+                  message: l10n.offlineDeckRemove,
+                  child: IconButton(
+                    key: AlmanacOfflineDeckKeys.removeFor(entry.id),
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
+                    icon: Icon(
+                      Icons.delete_outline,
+                      size: BgIcon.inline,
+                      color: bg.inkSecondary,
+                    ),
+                    onPressed: onRemove,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+void _showOfflineSnapshotSheet(
+  BuildContext context, {
+  required OfflineDeckEntry entry,
+  required BgLocalizations l10n,
+  required VoidCallback onRemove,
+}) {
+  unawaited(
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (BuildContext sheetContext) {
+        final BgColors bg = Theme.of(sheetContext).bg;
+        return SafeArea(
+          child: SingleChildScrollView(
+            key: AlmanacOfflineDeckKeys.inspectSheet,
+            padding: const EdgeInsets.fromLTRB(
+              BgSpace.xl,
+              BgSpace.sm,
+              BgSpace.xl,
+              BgSpace.xl,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: BgSpace.sm,
+                    vertical: BgSpace.xxs,
+                  ),
+                  decoration: BoxDecoration(
+                    color: bg.surfaceSunken,
+                    borderRadius: BgSpace.brSm,
+                    border: Border.all(color: bg.hairline),
+                  ),
+                  child: Text(
+                    l10n.offlineSnapshotBadge,
+                    style: BgText.meta(sheetContext)?.copyWith(
+                      color: bg.statusWarn,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: BgSpace.sm),
+                Text(entry.title, style: BgText.cardTitle(sheetContext)),
+                const SizedBox(height: BgSpace.xs),
+                Wrap(
+                  spacing: BgSpace.sm,
+                  runSpacing: BgSpace.xxs,
+                  children: <Widget>[
+                    Text(
+                      _formatThemeName(entry.themeId),
+                      style: BgText.caption(sheetContext),
+                    ),
+                    Text(
+                      l10n.offlineDeckTracksLabel(entry.trackCount),
+                      style: BgText.numeric(BgText.caption(sheetContext)),
+                    ),
+                    if (entry.durationMin > 0)
+                      Text(
+                        l10n.offlineDeckMinutesLabel(entry.durationMin),
+                        style: BgText.numeric(BgText.caption(sheetContext)),
+                      ),
+                    if (entry.bpmAvg != null)
+                      Text(
+                        '${entry.bpmAvg!.toStringAsFixed(0)} BPM',
+                        style: BgText.numeric(BgText.caption(sheetContext)),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: BgSpace.md),
+                Divider(color: bg.hairline),
+                const SizedBox(height: BgSpace.md),
+                if (entry.tracks.isEmpty)
+                  Text(
+                    l10n.offlineNoTracksSaved,
+                    style: BgText.caption(sheetContext),
+                  )
+                else
+                  for (final OfflineTrackSummary t in entry.tracks)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: BgSpace.sm),
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  t.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: BgText.rowTitle(sheetContext),
+                                ),
+                                Text(
+                                  t.album.isNotEmpty
+                                      ? '${t.artist} · ${t.album}'
+                                      : t.artist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: BgText.caption(sheetContext),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (t.role.isNotEmpty) ...<Widget>[
+                            const SizedBox(width: BgSpace.sm),
+                            Text(
+                              t.role,
+                              style: BgText.meta(sheetContext)?.copyWith(
+                                color: bg.inkTertiary,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                const SizedBox(height: BgSpace.lg),
+                Wrap(
+                  spacing: BgSpace.sm,
+                  runSpacing: BgSpace.sm,
+                  children: <Widget>[
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.of(sheetContext).pop();
+                        onRemove();
+                      },
+                      icon: const Icon(
+                        Icons.delete_outline,
+                        size: BgIcon.inline,
+                      ),
+                      label: Text(l10n.offlineDeckRemove),
+                    ),
+                    FilledButton(
+                      onPressed: () => Navigator.of(sheetContext).pop(),
+                      child: Text(l10n.offlineDeckClose),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ),
+  );
 }
 
 // =============================================================================

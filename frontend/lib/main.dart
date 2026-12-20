@@ -20,6 +20,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app_theme.dart';
 import 'auth/sign_in_screen.dart';
 import 'firebase_options.dart';
+import 'l10n/bg_localizations.dart';
 import 'providers.dart';
 import 'screens/shell.dart';
 
@@ -63,9 +64,14 @@ class BarogrooveApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final ThemeMode mode = ref.watch(themeModeProvider);
+    final BgLocale bgLocale = ref.watch(localeProvider);
     return MaterialApp(
       title: 'BAROGROOVE',
       debugShowCheckedModeBanner: false,
+
+      locale: bgLocale.flutterLocale,
+      supportedLocales: BgLocale.supportedLocales,
+      localizationsDelegates: BgLocalizations.delegates,
 
       theme: BgTheme.light(),
       darkTheme: BgTheme.dark(),
