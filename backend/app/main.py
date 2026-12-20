@@ -76,6 +76,7 @@ _OPTIONAL_ROUTERS: list[str] = [
     "backend.app.routes.surfaces",
     "backend.app.routes.advisor",
     "backend.app.routes.dataviz",
+    "backend.app.routes.share",
 ]
 
 
@@ -213,6 +214,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _mount(app, "backend.app.routes.surfaces", label="surfaces")
         _mount(app, "backend.app.routes.advisor", label="advisor")
         _mount(app, "backend.app.routes.dataviz", label="dataviz")
+        _mount(app, "backend.app.routes.share", label="share")
 
         try:
             from .routes.telemetry import router as telemetry_router

@@ -62,6 +62,13 @@
         }
       },
       {
+        "source": "/share/**",
+        "run": {
+          "serviceId": "barogroove-api",
+          "region": "europe-west1"
+        }
+      },
+      {
         "source": "/favicon.ico",
         "destination": "/favicon.png"
       },

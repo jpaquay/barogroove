@@ -15,10 +15,15 @@ untrusted playlist titles, locations, or headlines can never inject markup.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import math
 import textwrap
-from collections.abc import Sequence
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 from ..contracts import SONIC_DIMS, Playlist, SkyVector, SonicVector, clamp, resolve_theme_id
@@ -32,12 +37,23 @@ from .palette import BASE, THEME_PALETTES, is_hex
 __all__ = [
     "POSTCARD_WIDTH",
     "POSTCARD_HEIGHT",
+    "POSTCARD_CACHE_MAXSIZE",
+    "POSTCARD_CACHE_TTL_S",
+    "CachedPostcard",
+    "PostcardCache",
+    "compute_postcard_etag",
+    "etag_matches",
+    "get_public_postcard_cache",
+    "clear_public_postcard_cache",
     "render_postcard_svg",
     "render_playlist_postcard_svg",
+    "render_public_playlist_postcard",
 ]
 
 POSTCARD_WIDTH: Final[int] = 1200
 POSTCARD_HEIGHT: Final[int] = 630
+POSTCARD_CACHE_MAXSIZE: Final[int] = 128
+POSTCARD_CACHE_TTL_S: Final[float] = 3600.0
 
 _SONIC_LABELS: Final[dict[str, str]] = {
     "valence": "Valence",
@@ -385,3 +401,158 @@ def render_playlist_postcard_svg(
         location_label=location,
         pressure_series=pressure_series,
     )
+
+
+# ---------------------------------------------------------------------------
+# Bounded LRU + TTL cache and ETag helpers for public Barograph Postcards
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class CachedPostcard:
+    """Cached SVG Barograph Postcard along with its strong ETag and expiry."""
+
+    svg: str
+    etag: str
+    expires_at: float
+
+
+def compute_postcard_etag(payload: str | bytes) -> str:
+    """Return a strong quoted SHA-256 ETag for an SVG or HTML payload."""
+    raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+    digest = hashlib.sha256(raw).hexdigest()[:32]
+    return f'"{digest}"'
+
+
+def _normalize_etag(tag: str) -> str:
+    cleaned = tag.strip()
+    if cleaned.startswith(("W/", "w/")):
+        cleaned = cleaned[2:].strip()
+    return cleaned
+
+
+def etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Evaluate an HTTP ``If-None-Match`` header against ``etag`` (RFC 9110 §13.1.2)."""
+    if not if_none_match or not etag:
+        return False
+    target = _normalize_etag(etag)
+    for part in if_none_match.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token == "*":
+            return True
+        if _normalize_etag(token) == target:
+            return True
+    return False
+
+
+class PostcardCache:
+    """Thread-safe bounded LRU + TTL cache (<= 128 cards, 1h TTL by default)."""
+
+    def __init__(
+        self,
+        *,
+        maxsize: int = POSTCARD_CACHE_MAXSIZE,
+        ttl_seconds: float = POSTCARD_CACHE_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._maxsize: int = max(1, min(int(maxsize), POSTCARD_CACHE_MAXSIZE))
+        self._ttl_seconds: float = max(0.0, float(ttl_seconds))
+        self._clock: Callable[[], float] = clock
+        self._entries: OrderedDict[str, CachedPostcard] = OrderedDict()
+        self._lock = threading.RLock()
+
+    @property
+    def maxsize(self) -> int:
+        return self._maxsize
+
+    @property
+    def ttl_seconds(self) -> float:
+        return self._ttl_seconds
+
+    def _evict_expired_locked(self, now: float) -> None:
+        expired = [k for k, entry in self._entries.items() if now >= entry.expires_at]
+        for k in expired:
+            self._entries.pop(k, None)
+
+    def get(self, key: str) -> CachedPostcard | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            if self._clock() >= entry.expires_at:
+                self._entries.pop(key, None)
+                return None
+            self._entries.move_to_end(key)
+            return entry
+
+    def set(self, key: str, svg: str, *, etag: str | None = None) -> CachedPostcard:
+        now = self._clock()
+        entry = CachedPostcard(
+            svg=svg,
+            etag=etag if etag is not None else compute_postcard_etag(svg),
+            expires_at=now + self._ttl_seconds,
+        )
+        with self._lock:
+            self._evict_expired_locked(now)
+            if key in self._entries:
+                self._entries.move_to_end(key)
+            else:
+                while len(self._entries) >= self._maxsize:
+                    self._entries.popitem(last=False)
+            self._entries[key] = entry
+        return entry
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            self._evict_expired_locked(self._clock())
+            return len(self._entries)
+
+
+_PUBLIC_POSTCARD_CACHE = PostcardCache(
+    maxsize=POSTCARD_CACHE_MAXSIZE,
+    ttl_seconds=POSTCARD_CACHE_TTL_S,
+)
+
+
+def get_public_postcard_cache() -> PostcardCache:
+    """Return the process-wide bounded LRU+TTL cache for public postcards."""
+    return _PUBLIC_POSTCARD_CACHE
+
+
+def clear_public_postcard_cache() -> None:
+    """Clear the process-wide public postcard cache (useful in tests)."""
+    _PUBLIC_POSTCARD_CACHE.clear()
+
+
+def _public_postcard_cache_key(
+    playlist: Playlist,
+    pressure_series: Sequence[float] | None = None,
+) -> str:
+    if not pressure_series:
+        return str(playlist.id)
+    series_sig = hashlib.sha256(
+        ",".join(f"{float(v):.2f}" for v in pressure_series if math.isfinite(float(v))).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"{playlist.id}:{series_sig}"
+
+
+def render_public_playlist_postcard(
+    playlist: Playlist,
+    *,
+    pressure_series: Sequence[float] | None = None,
+    cache: PostcardCache | None = None,
+) -> CachedPostcard:
+    """Render (or fetch from bounded LRU+TTL cache) a public playlist postcard + ETag."""
+    store = cache if cache is not None else _PUBLIC_POSTCARD_CACHE
+    key = _public_postcard_cache_key(playlist, pressure_series)
+    cached = store.get(key)
+    if cached is not None:
+        return cached
+    svg = render_playlist_postcard_svg(playlist, pressure_series=pressure_series)
+    return store.set(key, svg)
