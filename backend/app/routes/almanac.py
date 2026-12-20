@@ -324,10 +324,12 @@ async def get_scrobbles_complex_analytics(
     weekday: int | None = Query(default=None, ge=0, le=6, description="Weekday (0=Mon .. 6=Sun)"),
     artist_query: str | None = Query(default=None, description="Filter by artist substring"),
     limit: int = Query(default=15, ge=1, le=50),
+    user: AuthUser = Depends(_resolve_user),
 ) -> ComplexAnalyticsResponse:
-    """Execute sub-200ms multi-dimensional analytical slicing on 160,717 scrobbles in BigQuery."""
+    """Execute sub-200ms multi-dimensional analytical slicing scoped to the caller's corpus."""
     return await run_in_threadpool(
         query_complex_analytics,
+        user_id=user.uid,
         year_start=year_start,
         year_end=year_end,
         weather_theme=weather_theme,
@@ -348,8 +350,8 @@ async def post_playlist_cohort_check(
     req: PlaylistCohortRequest,
     user: AuthUser = Depends(_resolve_user),
 ) -> PlaylistCohortResponse:
-    """Cross-checks any pasted Spotify/Last.fm/Forged playlist or song against the 15-year scrobble cohort."""
-    return await run_in_threadpool(analyze_playlist_cohort, req)
+    """Cross-checks any pasted Spotify/Last.fm/Forged playlist or song against the caller's scrobble cohort."""
+    return await run_in_threadpool(analyze_playlist_cohort, req, user_id=user.uid)
 
 
 @router.get(

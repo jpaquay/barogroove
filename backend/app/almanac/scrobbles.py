@@ -16,6 +16,7 @@ Stores, indexes, and queries user scrobbles across:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import json
@@ -30,6 +31,7 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ from pydantic import BaseModel, Field
 
 from ..contracts import THEME_IDS, resolve_theme_id
 from ..gcp_auth import get_gcp_adc_token, reset_gcp_token_cache
+from ..identity import ANONYMOUS_USER_ID
 from . import seed_corpus
 
 logger = logging.getLogger(__name__)
@@ -53,36 +56,22 @@ _SPOTIFY_URL_RE = re.compile(
 )
 
 # ===========================================================================
-# TENANCY: this module is single-tenant by construction (audit finding 9)
+# TENANCY: Multi-tenant per-user corpus isolation (resolves audit finding 9)
 # ===========================================================================
 #
-# WHAT THIS MODULE IS. ``data/scrobbles/`` holds one real listening history --
-# 160,717 scrobbles over 15 years, hydrated from one Last.fm account. It is the
-# **seed corpus**: the demo data, the thing that makes an empty install look
-# like an almanac instead of a blank page. Every catalog index below
-# (``_CATALOG_DICTS_CACHE``, ``_CATALOG_INDEX_BY_NORM``, ``_ARTIST_PLAYS_INDEX``,
-# ``_SUMMARY_CACHE``, the BigQuery caches) is process-global with no uid in any
-# key, because there is exactly one corpus to index.
-#
-# WHAT WAS WRONG. The uid of the human whose history this is was spelled
-# ``"jpaquay"`` as a silent default in four places -- a model field default, a
-# dict-read fallback, and two function signatures. Read in passing, each looked
-# like "the current user"; what it actually meant was "the seed corpus owner".
-# A caller that forgot to pass a uid therefore got somebody's real listening
-# history back under the impression it was getting their own.
-#
-# WHAT CHANGED. Nothing about the data, the indexes or the single-tenancy. The
-# defaults are gone: ``search_scrobbles`` now *requires* a caller-supplied uid,
-# and the two remaining occurrences name this constant, so the choice reads as
-# deliberate at every site.
-#
-# WHAT DID **NOT** CHANGE, DELIBERATELY. This is not a multi-corpus rewrite.
-# The corpus is still shared and still returned to every caller regardless of
-# their uid -- ``search_scrobbles`` takes a uid for attribution and API
-# symmetry, it does not filter by it, and the indexes are still global. Another
-# item of this rework depends on this corpus staying readable as a seed, so
-# partitioning it per user is explicitly out of scope here. The honest summary
-# is: the seed corpus is now *labelled* rather than *disguised*.
+# - ``data/scrobbles/`` is strictly the **immutable, read-only seed corpus**
+#   fallback for anonymous or unimported callers. Responses backed by it are
+#   explicitly flagged ``is_seed_corpus=True``.
+# - Every user who imports or syncs their own listening history gets a strictly
+#   isolated namespace on disk (``.cache/scrobbles/users/<slug>/``) and in
+#   memory (bounded LRU+TTL stores keyed strictly by ``user_id``):
+#     * ``_USER_CORPUS_CACHE``  (catalog + norm/artist/temporal indices)
+#     * ``_USER_SUMMARY_CACHE`` (per-user summary rollup)
+#     * ``_USER_QUERY_CACHE``   (per-user search response cache)
+#     * ``_BQ_MEM_CACHE``       (BigQuery REST cache keyed by ``user_id``)
+# - ``sync_scrobbles_from_lastfm(user_id, ...)`` and ``import_user_scrobbles``
+#   write ONLY into the authenticated user's isolated namespace and never touch
+#   ``data/scrobbles/``, ``_SEED_CORPUS_INDEX``, or another user's caches.
 SEED_CORPUS_USER_ID = "jpaquay"
 
 # The Last.fm account the seed corpus was hydrated from. Used to build the
@@ -151,6 +140,7 @@ class ScrobbleSearchResponse(BaseModel):
     count: int
     scrobbles: list[ScrobbleEntry]
     analytics: ScrobbleAnalytics
+    is_seed_corpus: bool = False
     synced_from_firestore: bool = True
     query_engine: str = "BigQuery OLAP + Firestore Dual-Store Cache"
     cache_status: str = "MEMORY_HIT"
@@ -160,7 +150,7 @@ class ScrobbleSearchResponse(BaseModel):
 
 
 class ComplexAnalyticsResponse(BaseModel):
-    """Result of a multi-dimensional OLAP slice query over 160,717 scrobbles."""
+    """Result of a multi-dimensional OLAP slice query over scrobbles."""
 
     matching_scrobbles: int
     matching_unique_tracks: int
@@ -172,6 +162,7 @@ class ComplexAnalyticsResponse(BaseModel):
     yearly_breakdown: dict[str, int]
     hourly_breakdown: dict[str, int]
     weather_breakdown: list[dict[str, Any]]
+    is_seed_corpus: bool = False
     query_engine: str
     cache_status: str = "MEMORY_HIT"
     bytes_billed: int = 0
@@ -239,6 +230,7 @@ class PlaylistCohortResponse(BaseModel):
     yearly_cohort_graph: dict[str, int]
     hourly_cohort_graph: dict[str, int]
     track_matches: list[PlaylistTrackMatch]
+    is_seed_corpus: bool = False
     degraded: bool = False
     warnings: list[str] = Field(default_factory=list)
     query_engine: str = "BigQuery OLAP Cohort Engine + Two-Tier Cache"
@@ -358,21 +350,37 @@ class _BoundedLRUTTLCache(OrderedDict):
             return iter(list(super().keys()))
 
 
+@dataclass
+class _CorpusIndex:
+    """Isolated per-tenant (or read-only seed) scrobble catalog & lookup indices."""
+
+    user_id: str
+    is_seed_corpus: bool
+    catalog_dicts: list[dict[str, Any]]
+    catalog_by_norm: dict[tuple[str, str], dict[str, Any]]
+    artist_plays: dict[str, int]
+    artist_yearly: dict[str, dict[str, int]]
+    artist_hourly: dict[str, dict[str, int]]
+    loaded_at: float
+
+
 # Synchronization locks for thread-safe in-memory caches & catalog indexes
 _TOKEN_LOCK = threading.RLock()
 _SUMMARY_LOCK = threading.RLock()
 _CATALOG_LOCK = threading.RLock()
 _BQ_CACHE_LOCK = threading.RLock()
+_QUERY_CACHE_LOCK = threading.RLock()
 
-# In-memory caches & telemetry counters
+# In-memory caches & telemetry counters — strictly keyed by user_id inside bounded LRU+TTL stores.
 _LASTFM_KEY_CACHE: dict[str, Any] = {"key": None, "ts": 0.0}
-_SUMMARY_CACHE: dict[str, Any] = {"data": None, "ts": 0.0}
-_CATALOG_DICTS_CACHE: list[dict[str, Any]] = []
-_CATALOG_INDEX_BY_NORM: dict[tuple[str, str], dict[str, Any]] = {}
-_ARTIST_PLAYS_INDEX: dict[str, int] = {}
-_ARTIST_YEARLY_INDEX: dict[str, dict[str, int]] = {}
-_ARTIST_HOURLY_INDEX: dict[str, dict[str, int]] = {}
+_SEED_SUMMARY_CACHE: dict[str, Any] = {"data": None, "ts": 0.0}
+_SEED_CORPUS_INDEX: _CorpusIndex | None = None
+
+_USER_SUMMARY_CACHE: _BoundedLRUTTLCache = _BoundedLRUTTLCache(maxsize=128, ttl_seconds=300.0)
+_USER_CORPUS_CACHE: _BoundedLRUTTLCache = _BoundedLRUTTLCache(maxsize=64, ttl_seconds=3600.0)
+_USER_QUERY_CACHE: _BoundedLRUTTLCache = _BoundedLRUTTLCache(maxsize=256, ttl_seconds=300.0)
 _BQ_MEM_CACHE: _BoundedLRUTTLCache = _BoundedLRUTTLCache(maxsize=256, ttl_seconds=86400.0)
+_USER_BQ_KEYS: dict[str, set[str]] = {}
 
 _CACHE_STATS: dict[str, Any] = {
     "memory_hits": 0,
@@ -604,223 +612,400 @@ def _read_json_file_cached(path_str: str, mtime_ns: int) -> dict[str, Any]:
     return json.loads(Path(path_str).read_text(encoding="utf-8"))
 
 
-def fetch_firestore_summary() -> dict[str, Any] | None:
-    """Fetches `scrobble_summaries/jpaquay` from disk cache or Firestore REST API."""
+def _is_anonymous_or_seed_only(user_id: str | None) -> bool:
+    """True when ``user_id`` is absent or a reserved anonymous/demo scope that only reads the seed corpus."""
+    cleaned = (user_id or "").strip()
+    return not cleaned or cleaned in (ANONYMOUS_USER_ID, "demo")
+
+
+def _load_seed_summary() -> dict[str, Any] | None:
+    """Loads the immutable read-only seed corpus summary from ``data/scrobbles/summary_cache.json``."""
     now = time.time()
     with _SUMMARY_LOCK:
-        if _SUMMARY_CACHE["data"] and (now - float(_SUMMARY_CACHE["ts"] or 0.0) < 300.0):
-            return _SUMMARY_CACHE["data"]
+        if _SEED_SUMMARY_CACHE["data"] and (now - float(_SEED_SUMMARY_CACHE["ts"] or 0.0) < 300.0):
+            return _SEED_SUMMARY_CACHE["data"]
 
-    # Item 5: read from the runtime cache if a refresh has landed there,
-    # otherwise from the shipped read-only seed. Writes go to the former only.
-    summary_cache_read = seed_corpus.readable_path("summary_cache.json")
-    with _SUMMARY_LOCK:
-        has_summary_data = bool(_SUMMARY_CACHE["data"])
-    if summary_cache_read is not None and not has_summary_data:
+    summary_path = seed_corpus.seed_readable_path("summary_cache.json")
+    if summary_path is not None:
         try:
-            cached = _read_json_file_cached(str(summary_cache_read), summary_cache_read.stat().st_mtime_ns)
+            cached = _read_json_file_cached(str(summary_path), summary_path.stat().st_mtime_ns)
             with _SUMMARY_LOCK:
-                _SUMMARY_CACHE["data"] = cached
-                _SUMMARY_CACHE["ts"] = now
+                _SEED_SUMMARY_CACHE["data"] = cached
+                _SEED_SUMMARY_CACHE["ts"] = now
             return cached
+        except Exception:
+            pass
+    with _SUMMARY_LOCK:
+        return _SEED_SUMMARY_CACHE["data"]
+
+
+def fetch_firestore_summary(
+    user_id: str | None = None, *, allow_seed_fallback: bool = True
+) -> dict[str, Any] | None:
+    """Fetches a user's isolated summary rollup, or the read-only seed summary when unimported.
+
+    - For an authenticated ``user_id``, checks ONLY that user's in-memory cache,
+      isolated disk namespace (``users/<slug>/summary_cache.json``), and Firestore
+      document (``scrobble_summaries/{user_id}``).
+    - Never reads or writes another user's summary, and never writes into
+      ``data/scrobbles/``.
+    - When ``allow_seed_fallback=True`` (default) and no personal summary exists,
+      returns the read-only seed summary.
+    """
+    now = time.time()
+    if _is_anonymous_or_seed_only(user_id):
+        return _load_seed_summary() if allow_seed_fallback else None
+
+    uid = str(user_id).strip()
+    with _SUMMARY_LOCK:
+        cached_entry = _USER_SUMMARY_CACHE.get(uid)
+        if cached_entry and cached_entry.get("data") and (now - float(cached_entry.get("ts") or 0.0) < 300.0):
+            return cached_entry["data"]
+
+    user_summary_path = seed_corpus.user_readable_path(uid, "summary_cache.json")
+    if user_summary_path is not None:
+        try:
+            disk_cached = _read_json_file_cached(str(user_summary_path), user_summary_path.stat().st_mtime_ns)
+            with _SUMMARY_LOCK:
+                _USER_SUMMARY_CACHE[uid] = {"data": disk_cached, "ts": now}
+            return disk_cached
         except Exception:
             pass
 
     token = _get_gcp_token()
-    if not token:
-        with _SUMMARY_LOCK:
-            return _SUMMARY_CACHE["data"]
-
-    url = f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}/databases/(default)/documents/scrobble_summaries/{LASTFM_USER}"
-    try:
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(req, timeout=6.0) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-        fields = raw.get("fields", {})
-        parsed = {k: _fs_val(v) for k, v in fields.items()}
-        with _SUMMARY_LOCK:
-            _SUMMARY_CACHE["data"] = parsed
-            _SUMMARY_CACHE["ts"] = now
+    if token:
+        q_uid = urllib.parse.quote(uid, safe="")
+        url = (
+            f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}"
+            f"/databases/(default)/documents/scrobble_summaries/{q_uid}"
+        )
         try:
-            seed_corpus.write_text(seed_corpus.writable_path("summary_cache.json"), json.dumps(parsed))
-        except seed_corpus.SeedCorpusWriteRefused:
-            raise
-        except Exception:
-            pass
-        return parsed
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            _invalidate_gcp_token()
-        logger.debug("Firestore REST summary read fallback: %s", exc)
-        with _SUMMARY_LOCK:
-            return _SUMMARY_CACHE["data"]
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            fields = raw.get("fields", {})
+            parsed = {k: _fs_val(v) for k, v in fields.items()}
+            if parsed:
+                with _SUMMARY_LOCK:
+                    _USER_SUMMARY_CACHE[uid] = {"data": parsed, "ts": now}
+                try:
+                    seed_corpus.write_text(
+                        seed_corpus.user_writable_path(uid, "summary_cache.json"),
+                        json.dumps(parsed),
+                    )
+                except seed_corpus.SeedCorpusWriteRefused:
+                    raise
+                except Exception:
+                    pass
+                return parsed
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                _invalidate_gcp_token()
+            logger.debug("Firestore REST summary read fallback for %s: %s", uid, exc)
+        except Exception as exc:
+            logger.debug("Firestore REST summary read fallback for %s: %s", uid, exc)
+
+    return _load_seed_summary() if allow_seed_fallback else None
+
+
+def _build_corpus_index_from_rows(
+    raw_rows: list[dict[str, Any]],
+    *,
+    user_id: str,
+    is_seed_corpus: bool,
+    artist_yearly: dict[str, dict[str, int]] | None = None,
+    artist_hourly: dict[str, dict[str, int]] | None = None,
+    summary_data: dict[str, Any] | None = None,
+) -> _CorpusIndex:
+    """Build an isolated :class:`_CorpusIndex` from raw catalog row dicts."""
+    rows: list[dict[str, Any]] = []
+    norm_index: dict[tuple[str, str], dict[str, Any]] = {}
+    artist_plays: dict[str, int] = {}
+
+    for src in raw_rows:
+        d = dict(src)
+        title = str(d.get("title") or d.get("track") or "")
+        artist = str(d.get("artist") or "")
+        pc = int(d.get("play_count") or d.get("scrobble_count") or 1)
+        anorm = _norm(artist)
+        tnorm = _norm(title)
+        if not is_seed_corpus:
+            d["user_id"] = user_id
+        else:
+            d["user_id"] = str(d.get("user_id") or SEED_CORPUS_USER_ID)
+        d["_search_text"] = f"{title} {artist} {d.get('album') or ''} {' '.join(d.get('tags') or [])}".lower()
+        d["_play_count"] = pc
+        d["_anorm"] = anorm
+        d["_tnorm"] = tnorm
+        rows.append(d)
+        if (anorm, tnorm) not in norm_index or pc > norm_index[(anorm, tnorm)]["_play_count"]:
+            norm_index[(anorm, tnorm)] = d
+        artist_plays[anorm] = artist_plays.get(anorm, 0) + pc
+
+    rows.sort(key=lambda r: r["_play_count"], reverse=True)
+
+    yr_idx: dict[str, dict[str, int]] = artist_yearly if artist_yearly is not None else {}
+    hr_idx: dict[str, dict[str, int]] = artist_hourly if artist_hourly is not None else {}
+
+    if not yr_idx and summary_data:
+        global_yearly = {str(k): int(v) for k, v in (summary_data.get("yearly_counts") or {}).items()}
+        global_hourly = {str(k): int(v) for k, v in (summary_data.get("hourly_histogram_utc") or {}).items()}
+        total_global = max(sum(global_yearly.values()), 1)
+        for anorm, total_p in artist_plays.items():
+            ratio = total_p / total_global
+            yr_idx[anorm] = {
+                y: max(int(round(cnt * ratio)), 1 if total_p > 50 else 0) for y, cnt in global_yearly.items()
+            }
+            hr_idx[anorm] = {h: max(int(round(cnt * ratio)), 0) for h, cnt in global_hourly.items()}
+
+    return _CorpusIndex(
+        user_id=user_id,
+        is_seed_corpus=is_seed_corpus,
+        catalog_dicts=rows,
+        catalog_by_norm=norm_index,
+        artist_plays=artist_plays,
+        artist_yearly=yr_idx,
+        artist_hourly=hr_idx,
+        loaded_at=time.time(),
+    )
+
+
+def _load_temporal_indices_from_scrobbles_jsonl(
+    scrobbles_jsonl: Path,
+) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]]]:
+    yr_idx: dict[str, dict[str, int]] = {}
+    hr_idx: dict[str, dict[str, int]] = {}
+    try:
+        with scrobbles_jsonl.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                s = json.loads(line)
+                anorm = _norm(str(s.get("artist") or s.get("artist_norm") or ""))
+                yr = str(s.get("year") or "2020")
+                hr = str(s.get("hour_utc") or "12")
+                if anorm not in yr_idx:
+                    yr_idx[anorm] = {}
+                    hr_idx[anorm] = {}
+                yr_idx[anorm][yr] = yr_idx[anorm].get(yr, 0) + 1
+                hr_idx[anorm][hr] = hr_idx[anorm].get(hr, 0) + 1
     except Exception as exc:
-        logger.debug("Firestore REST summary read fallback: %s", exc)
-        with _SUMMARY_LOCK:
-            return _SUMMARY_CACHE["data"]
+        logger.debug("Error building artist temporal index from %s: %s", scrobbles_jsonl, exc)
+    return yr_idx, hr_idx
 
 
-def _ensure_catalog_and_indexes() -> list[dict[str, Any]]:
-    """Loads the 44,361 enriched catalog tracks and builds fast O(1) cohort lookup indexes."""
-    global _CATALOG_DICTS_CACHE, _CATALOG_INDEX_BY_NORM, _ARTIST_PLAYS_INDEX
-    global _ARTIST_YEARLY_INDEX, _ARTIST_HOURLY_INDEX
+def _load_seed_corpus_index() -> _CorpusIndex:
+    """Loads the immutable read-only seed corpus from ``data/scrobbles/`` once."""
+    global _SEED_CORPUS_INDEX
 
-    if _CATALOG_DICTS_CACHE and len(_CATALOG_DICTS_CACHE) > 50 and _CATALOG_INDEX_BY_NORM:
-        return _CATALOG_DICTS_CACHE
+    if _SEED_CORPUS_INDEX is not None and _SEED_CORPUS_INDEX.catalog_dicts:
+        return _SEED_CORPUS_INDEX
 
     with _CATALOG_LOCK:
-        if _CATALOG_DICTS_CACHE and len(_CATALOG_DICTS_CACHE) > 50 and _CATALOG_INDEX_BY_NORM:
-            return _CATALOG_DICTS_CACHE
+        if _SEED_CORPUS_INDEX is not None and _SEED_CORPUS_INDEX.catalog_dicts:
+            return _SEED_CORPUS_INDEX
 
         candidates = [
-            CACHE_DIR / "track_catalog.jsonl",
-            CACHE_DIR / "bigquery/track_catalog.jsonl",
-            REPO_ROOT / "data/scrobbles/track_catalog.jsonl",
+            seed_corpus.SEED_CORPUS_DIR / "track_catalog.jsonl",
+            seed_corpus.SEED_CORPUS_DIR / "bigquery/track_catalog.jsonl",
         ]
         jsonl_path = next((p for p in candidates if p.exists()), None)
-        rows: list[dict[str, Any]] = []
-        norm_index: dict[tuple[str, str], dict[str, Any]] = {}
-        artist_plays: dict[str, int] = {}
+        raw_rows: list[dict[str, Any]] = []
 
-        if jsonl_path and jsonl_path.exists():
+        if jsonl_path is not None:
             try:
                 with jsonl_path.open("r", encoding="utf-8") as f:
                     for line in f:
-                        if not line.strip():
-                            continue
-                        d = json.loads(line)
-                        title = str(d.get("title") or d.get("track") or "")
-                        artist = str(d.get("artist") or "")
-                        pc = int(d.get("play_count") or d.get("scrobble_count") or 1)
-                        anorm = _norm(artist)
-                        tnorm = _norm(title)
-                        d["_search_text"] = (
-                            f"{title} {artist} {d.get('album') or ''} {' '.join(d.get('tags') or [])}".lower()
-                        )
-                        d["_play_count"] = pc
-                        d["_anorm"] = anorm
-                        d["_tnorm"] = tnorm
-                        rows.append(d)
-                        if (anorm, tnorm) not in norm_index or pc > norm_index[(anorm, tnorm)]["_play_count"]:
-                            norm_index[(anorm, tnorm)] = d
-                        artist_plays[anorm] = artist_plays.get(anorm, 0) + pc
-                rows.sort(key=lambda r: r["_play_count"], reverse=True)
-                _CATALOG_DICTS_CACHE = rows
-                _CATALOG_INDEX_BY_NORM = norm_index
-                _ARTIST_PLAYS_INDEX = artist_plays
+                        if line.strip():
+                            raw_rows.append(json.loads(line))
             except Exception as exc:
-                logger.debug("Error loading local catalog JSONL: %s", exc)
+                logger.debug("Error loading seed catalog JSONL: %s", exc)
 
-        # Build fast artist yearly/hourly index from scrobbles.jsonl or proportionally from summary_cache.json
-        scrobbles_jsonl = CACHE_DIR / "bigquery/scrobbles.jsonl"
-        if scrobbles_jsonl.exists() and not _ARTIST_YEARLY_INDEX:
-            yr_idx: dict[str, dict[str, int]] = {}
-            hr_idx: dict[str, dict[str, int]] = {}
-            try:
-                with scrobbles_jsonl.open("r", encoding="utf-8") as f:
-                    for line in f:
-                        if not line.strip():
-                            continue
-                        s = json.loads(line)
-                        anorm = _norm(str(s.get("artist") or s.get("artist_norm") or ""))
-                        yr = str(s.get("year") or "2020")
-                        hr = str(s.get("hour_utc") or "12")
-                        if anorm not in yr_idx:
-                            yr_idx[anorm] = {}
-                            hr_idx[anorm] = {}
-                        yr_idx[anorm][yr] = yr_idx[anorm].get(yr, 0) + 1
-                        hr_idx[anorm][hr] = hr_idx[anorm].get(hr, 0) + 1
-                _ARTIST_YEARLY_INDEX = yr_idx
-                _ARTIST_HOURLY_INDEX = hr_idx
-            except Exception as exc:
-                logger.debug("Error building artist temporal index: %s", exc)
-        elif not _ARTIST_YEARLY_INDEX:
-            summary_data = fetch_firestore_summary() or {}
-            global_yearly = {str(k): int(v) for k, v in (summary_data.get("yearly_counts") or {}).items()}
-            global_hourly = {
-                str(k): int(v) for k, v in (summary_data.get("hourly_histogram_utc") or {}).items()
-            }
-            total_global = max(sum(global_yearly.values()), 1)
-            yr_idx = {}
-            hr_idx = {}
-            for anorm, total_p in artist_plays.items():
-                ratio = total_p / total_global
-                yr_idx[anorm] = {
-                    y: max(int(round(cnt * ratio)), 1 if total_p > 50 else 0)
-                    for y, cnt in global_yearly.items()
-                }
-                hr_idx[anorm] = {h: max(int(round(cnt * ratio)), 0) for h, cnt in global_hourly.items()}
-            _ARTIST_YEARLY_INDEX = yr_idx
-            _ARTIST_HOURLY_INDEX = hr_idx
+        yr_idx: dict[str, dict[str, int]] | None = None
+        hr_idx: dict[str, dict[str, int]] | None = None
+        scrobbles_jsonl = seed_corpus.SEED_CORPUS_DIR / "bigquery/scrobbles.jsonl"
+        if scrobbles_jsonl.exists():
+            yr_idx, hr_idx = _load_temporal_indices_from_scrobbles_jsonl(scrobbles_jsonl)
 
-        if _CATALOG_DICTS_CACHE:
-            return _CATALOG_DICTS_CACHE
-
-        summary = fetch_firestore_summary()
-        if summary and "top_tracks_overall" in summary:
+        summary = _load_seed_summary() or {}
+        if not raw_rows and "top_tracks_overall" in summary:
             for idx, t in enumerate(summary["top_tracks_overall"] or []):
-                title = str(t.get("title") or t.get("track") or "")
-                artist = str(t.get("artist") or "")
-                pc = int(t.get("play_count") or t.get("scrobble_count") or 1)
-                anorm = _norm(artist)
-                tnorm = _norm(title)
-                row = {
-                    "catalog_id": t.get("id") or f"top_{idx}",
-                    "title": title,
-                    "artist": artist,
-                    "album": t.get("album"),
-                    "tags": t.get("tags") or ["chanson-francaise", "poetic-acoustic"],
-                    "weather_theme": t.get("weather_theme", "warm_front_haze"),
-                    "bpm_estimate": int(t.get("bpm_estimate", 102)),
-                    "energy_estimate": float(t.get("energy_estimate", 0.54)),
-                    "play_count": pc,
-                    "_play_count": pc,
-                    "_anorm": anorm,
-                    "_tnorm": tnorm,
-                    "_search_text": f"{title} {artist}".lower(),
-                }
-                rows.append(row)
-                norm_index[(anorm, tnorm)] = row
-                artist_plays[anorm] = artist_plays.get(anorm, 0) + pc
-            _CATALOG_DICTS_CACHE = rows
-            _CATALOG_INDEX_BY_NORM = norm_index
-            _ARTIST_PLAYS_INDEX = artist_plays
+                raw_rows.append(
+                    {
+                        "catalog_id": t.get("id") or f"top_{idx}",
+                        "title": str(t.get("title") or t.get("track") or ""),
+                        "artist": str(t.get("artist") or ""),
+                        "album": t.get("album"),
+                        "tags": t.get("tags") or ["chanson-francaise", "poetic-acoustic"],
+                        "weather_theme": t.get("weather_theme", "warm_front_haze"),
+                        "bpm_estimate": int(t.get("bpm_estimate", 102)),
+                        "energy_estimate": float(t.get("energy_estimate", 0.54)),
+                        "play_count": int(t.get("play_count") or t.get("scrobble_count") or 1),
+                    }
+                )
 
-        if not _CATALOG_DICTS_CACHE:
+        if not raw_rows:
             themes_cycle = list(THEME_IDS)
+            seen_keys: set[tuple[str, str]] = set()
             idx_counter = 0
             for _preset_key, preset_data in _COHORT_PRESETS.items():
                 for artist, title in preset_data.get("tracks", []):
-                    anorm = _norm(artist)
-                    tnorm = _norm(title)
-                    if (anorm, tnorm) in norm_index:
+                    key = (_norm(artist), _norm(title))
+                    if key in seen_keys:
                         continue
+                    seen_keys.add(key)
                     theme_assigned = themes_cycle[idx_counter % len(themes_cycle)]
                     pc = max(120 - idx_counter * 3, 18)
-                    row = {
-                        "catalog_id": f"offline_{idx_counter}",
-                        "title": title,
-                        "artist": artist,
-                        "album": f"{artist} Anthology",
-                        "tags": ["chanson-francaise", "poetic-acoustic", "trip-hop"],
-                        "weather_theme": theme_assigned,
-                        "bpm_estimate": 96 + (idx_counter % 28),
-                        "energy_estimate": 0.48 + (idx_counter % 5) * 0.08,
-                        "play_count": pc,
-                        "_play_count": pc,
-                        "_anorm": anorm,
-                        "_tnorm": tnorm,
-                        "_search_text": f"{title} {artist}".lower(),
-                    }
-                    rows.append(row)
-                    norm_index[(anorm, tnorm)] = row
-                    artist_plays[anorm] = artist_plays.get(anorm, 0) + pc
+                    raw_rows.append(
+                        {
+                            "catalog_id": f"offline_{idx_counter}",
+                            "title": title,
+                            "artist": artist,
+                            "album": f"{artist} Anthology",
+                            "tags": ["chanson-francaise", "poetic-acoustic", "trip-hop"],
+                            "weather_theme": theme_assigned,
+                            "bpm_estimate": 96 + (idx_counter % 28),
+                            "energy_estimate": 0.48 + (idx_counter % 5) * 0.08,
+                            "play_count": pc,
+                        }
+                    )
                     idx_counter += 1
-            _CATALOG_DICTS_CACHE = rows
-            _CATALOG_INDEX_BY_NORM = norm_index
-            _ARTIST_PLAYS_INDEX = artist_plays
 
-        return _CATALOG_DICTS_CACHE
+        _SEED_CORPUS_INDEX = _build_corpus_index_from_rows(
+            raw_rows,
+            user_id=SEED_CORPUS_USER_ID,
+            is_seed_corpus=True,
+            artist_yearly=yr_idx,
+            artist_hourly=hr_idx,
+            summary_data=summary,
+        )
+        return _SEED_CORPUS_INDEX
+
+
+def _load_user_corpus_index(user_id: str) -> _CorpusIndex | None:
+    """Loads ``user_id``'s isolated personal corpus from LRU+TTL cache or disk, or ``None`` if unimported."""
+    if _is_anonymous_or_seed_only(user_id):
+        return None
+    uid = user_id.strip()
+
+    with _CATALOG_LOCK:
+        cached = _USER_CORPUS_CACHE.get(uid)
+        if cached is not None:
+            return cached
+
+    catalog_path = seed_corpus.user_readable_path(uid, "track_catalog.jsonl")
+    if catalog_path is None:
+        return None
+
+    raw_rows: list[dict[str, Any]] = []
+    try:
+        with catalog_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    raw_rows.append(json.loads(line))
+    except Exception as exc:
+        logger.debug("Error loading user catalog JSONL for %s: %s", uid, exc)
+        return None
+
+    yr_idx: dict[str, dict[str, int]] | None = None
+    hr_idx: dict[str, dict[str, int]] | None = None
+    scrobbles_path = seed_corpus.user_readable_path(uid, "scrobbles.jsonl")
+    if scrobbles_path is not None:
+        yr_idx, hr_idx = _load_temporal_indices_from_scrobbles_jsonl(scrobbles_path)
+
+    user_summary = fetch_firestore_summary(user_id=uid, allow_seed_fallback=False) or {}
+    corpus = _build_corpus_index_from_rows(
+        raw_rows,
+        user_id=uid,
+        is_seed_corpus=False,
+        artist_yearly=yr_idx,
+        artist_hourly=hr_idx,
+        summary_data=user_summary,
+    )
+    with _CATALOG_LOCK:
+        _USER_CORPUS_CACHE[uid] = corpus
+    return corpus
+
+
+def _get_corpus_index(user_id: str | None = None) -> _CorpusIndex:
+    """Resolve the caller's isolated personal corpus, or fall back to the read-only seed corpus."""
+    if not _is_anonymous_or_seed_only(user_id):
+        personal = _load_user_corpus_index(str(user_id).strip())
+        if personal is not None:
+            return personal
+    return _load_seed_corpus_index()
+
+
+def _ensure_catalog_and_indexes(user_id: str | None = None) -> list[dict[str, Any]]:
+    """Loads the caller's isolated catalog tracks (or read-only seed fallback) and builds O(1) indexes."""
+    return _get_corpus_index(user_id).catalog_dicts
+
+
+def _invalidate_user_caches(user_id: str, *, include_corpus: bool = False) -> None:
+    """Invalidates ONLY ``user_id``'s cached summary, queries, and optional corpus index."""
+    uid = user_id.strip()
+    if not uid:
+        return
+    with _SUMMARY_LOCK:
+        _USER_SUMMARY_CACHE.pop(uid, None)
+    if include_corpus:
+        with _CATALOG_LOCK:
+            _USER_CORPUS_CACHE.pop(uid, None)
+    with _QUERY_CACHE_LOCK:
+        prefix = f"user:{uid}"
+        for key in list(_USER_QUERY_CACHE):
+            if isinstance(key, tuple) and key and key[0] == prefix:
+                _USER_QUERY_CACHE.pop(key, None)
+    with _BQ_CACHE_LOCK:
+        bq_keys = _USER_BQ_KEYS.pop(uid, set())
+        for k in bq_keys:
+            _BQ_MEM_CACHE.pop(k, None)
+    try:
+        user_bq_dir = seed_corpus.user_cache_dir(uid) / "bq_query_cache"
+        if user_bq_dir.exists():
+            for f in user_bq_dir.glob("*.json"):
+                with contextlib.suppress(Exception):
+                    f.unlink()
+    except Exception:
+        pass
+
+
+def clear_user_corpus(user_id: str) -> None:
+    """Removes ``user_id``'s imported personal corpus from memory and runtime cache (never touches seed)."""
+    if _is_anonymous_or_seed_only(user_id):
+        return
+    uid = user_id.strip()
+    _invalidate_user_caches(uid, include_corpus=True)
+    user_dir = seed_corpus.user_cache_dir(uid)
+    seed_corpus.refuse_if_seed(user_dir, operation="delete")
+    if user_dir.exists():
+        for path in sorted(user_dir.rglob("*"), reverse=True):
+            try:
+                if path.is_file():
+                    path.unlink()
+                elif path.is_dir():
+                    path.rmdir()
+            except Exception:
+                pass
+        with contextlib.suppress(Exception):
+            user_dir.rmdir()
+
+
+def reset_corpus_caches() -> None:
+    """Resets all in-memory scrobble corpus, summary, and query caches (for tests)."""
+    global _SEED_CORPUS_INDEX
+    with _CATALOG_LOCK:
+        _SEED_CORPUS_INDEX = None
+        _USER_CORPUS_CACHE.clear()
+    with _SUMMARY_LOCK:
+        _SEED_SUMMARY_CACHE["data"] = None
+        _SEED_SUMMARY_CACHE["ts"] = 0.0
+        _USER_SUMMARY_CACHE.clear()
+    with _QUERY_CACHE_LOCK:
+        _USER_QUERY_CACHE.clear()
+    with _BQ_CACHE_LOCK:
+        _BQ_MEM_CACHE.clear()
+        _USER_BQ_KEYS.clear()
 
 
 def _opt_float(val: Any) -> float | None:
@@ -832,11 +1017,10 @@ def _opt_float(val: Any) -> float | None:
         return None
 
 
-def _dict_to_entry(d: dict[str, Any]) -> ScrobbleEntry:
+def _dict_to_entry(d: dict[str, Any], *, default_user_id: str = SEED_CORPUS_USER_ID) -> ScrobbleEntry:
     return ScrobbleEntry(
         id=str(d.get("catalog_id") or d.get("id") or ""),
-        # A catalog row with no uid is a seed corpus row; say so by name.
-        user_id=str(d.get("user_id") or SEED_CORPUS_USER_ID),
+        user_id=str(d.get("user_id") or default_user_id),
         title=str(d.get("title") or d.get("track") or ""),
         artist=str(d.get("artist") or ""),
         album=d.get("album"),
@@ -885,11 +1069,16 @@ def _run_bigquery_rest_query_cached(
     *,
     ttl_seconds: float = 86400.0,
     query_parameters: list[dict[str, Any]] | None = None,
+    user_id: str | None = None,
 ) -> tuple[list[dict[str, Any]] | None, str, int, float]:
     """Executes SQL against BigQuery REST API with Two-Tier Cache & Cost Guardrails.
 
     Supports BigQuery Standard SQL named query parameters (``parameterMode: "NAMED"``)
     so untrusted filter values are never interpolated into SQL literals.
+
+    When ``user_id`` is provided, both the in-memory and disk cache keys are
+    strictly scoped to that ``user_id`` so cached OLAP results can never cross
+    tenant boundaries.
 
     Returns:
         (rows, cache_status, bytes_billed, estimated_cost_usd)
@@ -900,6 +1089,9 @@ def _run_bigquery_rest_query_cached(
         cache_key_payload = (
             f"{normalized_sql}\x00{json.dumps(query_parameters, sort_keys=True, separators=(',', ':'))}"
         )
+    scoped_uid = None if _is_anonymous_or_seed_only(user_id) else str(user_id).strip()
+    if scoped_uid is not None:
+        cache_key_payload = f"uid:{scoped_uid}\x00{cache_key_payload}"
     qhash = hashlib.sha256(cache_key_payload.encode("utf-8")).hexdigest()[:16]
     now = time.time()
 
@@ -915,9 +1107,11 @@ def _run_bigquery_rest_query_cached(
                 return entry["rows"], "MEMORY_HIT", 0, 0.0
             _BQ_MEM_CACHE.pop(qhash, None)
 
-    # Tier 2: Persistent Disk Cache (.cache/scrobbles/bq_query_cache/{hash16}.json)
-    # Item 5: BQ_CACHE_DIR used to resolve inside the read-only demo corpus.
-    disk_file = seed_corpus.RUNTIME_CACHE_DIR / "bq_query_cache" / f"{qhash}.json"
+    # Tier 2: Persistent Disk Cache (strictly per-user when scoped_uid is set)
+    if scoped_uid is not None:
+        disk_file = seed_corpus.user_cache_dir(scoped_uid) / "bq_query_cache" / f"{qhash}.json"
+    else:
+        disk_file = seed_corpus.RUNTIME_CACHE_DIR / "bq_query_cache" / f"{qhash}.json"
     if disk_file.exists():
         try:
             disk_data = _read_json_file_cached(str(disk_file), disk_file.stat().st_mtime_ns)
@@ -925,6 +1119,8 @@ def _run_bigquery_rest_query_cached(
                 rows = disk_data.get("rows", [])
                 with _BQ_CACHE_LOCK:
                     _BQ_MEM_CACHE[qhash] = {"ts": now, "rows": rows}
+                    if scoped_uid is not None:
+                        _USER_BQ_KEYS.setdefault(scoped_uid, set()).add(qhash)
                     _CACHE_STATS["disk_hits"] += 1
                     _CACHE_STATS["estimated_cost_saved_usd"] = round(
                         _CACHE_STATS["estimated_cost_saved_usd"] + 0.00012, 6
@@ -985,11 +1181,18 @@ def _run_bigquery_rest_query_cached(
                 _CACHE_STATS["bq_live_scans"] += 1
                 _CACHE_STATS["total_bytes_billed"] += bytes_billed
             _BQ_MEM_CACHE[qhash] = {"ts": now, "rows": parsed_rows}
+            if scoped_uid is not None:
+                _USER_BQ_KEYS.setdefault(scoped_uid, set()).add(qhash)
 
         # Persist to Tier 2 disk cache
         try:
+            target_disk = (
+                seed_corpus.user_writable_path(scoped_uid, "bq_query_cache", f"{qhash}.json")
+                if scoped_uid is not None
+                else seed_corpus.writable_path("bq_query_cache", f"{qhash}.json")
+            )
             seed_corpus.write_text(
-                disk_file,
+                target_disk,
                 json.dumps({"ts": now, "sql": normalized_sql, "rows": parsed_rows}),
             )
         except seed_corpus.SeedCorpusWriteRefused:
@@ -1024,13 +1227,37 @@ def get_bq_cache_stats() -> dict[str, Any]:
         }
 
 
-def clear_bq_cache() -> dict[str, Any]:
-    """Clears in-memory and disk BigQuery caches."""
+def clear_bq_cache(user_id: str | None = None) -> dict[str, Any]:
+    """Clears in-memory and disk BigQuery caches (scoped to ``user_id`` when provided)."""
+    cleared_disk = 0
+    if user_id and not _is_anonymous_or_seed_only(user_id):
+        uid = user_id.strip()
+        with _BQ_CACHE_LOCK:
+            for k in _USER_BQ_KEYS.pop(uid, set()):
+                _BQ_MEM_CACHE.pop(k, None)
+        user_bq_dir = seed_corpus.user_cache_dir(uid) / "bq_query_cache"
+        if user_bq_dir.exists():
+            for f in user_bq_dir.glob("*.json"):
+                try:
+                    f.unlink()
+                    cleared_disk += 1
+                except Exception:
+                    pass
+        return {"cleared_memory": True, "cleared_disk_files": cleared_disk, "user_id": uid}
+
     with _BQ_CACHE_LOCK:
         _BQ_MEM_CACHE.clear()
-    cleared_disk = 0
+        _USER_BQ_KEYS.clear()
     if BQ_CACHE_DIR.exists():
         for f in BQ_CACHE_DIR.glob("*.json"):
+            try:
+                f.unlink()
+                cleared_disk += 1
+            except Exception:
+                pass
+    users_root = seed_corpus.RUNTIME_CACHE_DIR / "users"
+    if users_root.exists():
+        for f in users_root.glob("*/bq_query_cache/*.json"):
             try:
                 f.unlink()
                 cleared_disk += 1
@@ -1039,9 +1266,75 @@ def clear_bq_cache() -> dict[str, Any]:
     return {"cleared_memory": True, "cleared_disk_files": cleared_disk}
 
 
-def get_15year_analytics() -> ScrobbleAnalytics:
-    """Returns full 15-year scrobble analytics (160,717 scrobbles, 44,361 tracks)."""
-    summary = fetch_firestore_summary()
+def _analytics_from_corpus_rows(
+    rows: list[dict[str, Any]], summary: dict[str, Any] | None = None
+) -> ScrobbleAnalytics:
+    """Compute :class:`ScrobbleAnalytics` strictly from a user's own rows & summary."""
+    summary = summary or {}
+    total_plays = sum(int(r.get("_play_count") or r.get("play_count") or 1) for r in rows)
+    unique_tracks = len(rows)
+    artist_counts: dict[str, int] = {}
+    tag_counts: dict[str, int] = {}
+    theme_counts: dict[str, int] = {}
+    bpm_weighted = 0.0
+    energy_weighted = 0.0
+
+    for r in rows:
+        pc = int(r.get("_play_count") or r.get("play_count") or 1)
+        artist = str(r.get("artist") or "Unknown Artist")
+        artist_counts[artist] = artist_counts.get(artist, 0) + pc
+        for tag in r.get("tags") or []:
+            t_str = str(tag).strip().lower()
+            if t_str:
+                tag_counts[t_str] = tag_counts.get(t_str, 0) + pc
+        th = _canonicalize_theme_id(r.get("weather_theme"), default="petrichor")
+        theme_counts[th] = theme_counts.get(th, 0) + pc
+        bpm_weighted += float(r.get("bpm_estimate") or 102) * pc
+        energy_weighted += float(r.get("energy_estimate") or 0.54) * pc
+
+    denom = max(total_plays, 1)
+    top_artists = summary.get("top_artists_overall") or [
+        {"artist": a, "plays": c}
+        for a, c in sorted(artist_counts.items(), key=lambda kv: kv[1], reverse=True)[:15]
+    ]
+    top_genres = summary.get("top_genres") or [
+        {"tag": t, "count": c} for t, c in sorted(tag_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
+    ]
+    weather_affinity = summary.get("weather_affinity") or [
+        {
+            "theme_id": th,
+            "label": th.replace("_", " ").title(),
+            "percentage": round((cnt / denom) * 100.0, 1),
+            "plays": cnt,
+        }
+        for th, cnt in sorted(theme_counts.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+    yearly_raw = summary.get("yearly_counts") or {}
+    yearly_counts = {str(k): int(v) for k, v in yearly_raw.items()}
+
+    return ScrobbleAnalytics(
+        total_scrobbles=int(summary.get("total_scrobbles") or total_plays),
+        unique_tracks=int(summary.get("unique_tracks_count") or unique_tracks),
+        unique_artists=int(summary.get("unique_artists_count") or len(artist_counts)),
+        avg_bpm=round(float(summary.get("avg_bpm") or (bpm_weighted / denom if total_plays else 102.0)), 1),
+        avg_energy=round(
+            float(summary.get("avg_energy") or (energy_weighted / denom if total_plays else 0.54)), 2
+        ),
+        top_artists=top_artists,
+        top_genres=top_genres,
+        weather_affinity=weather_affinity,
+        yearly_counts=yearly_counts,
+    )
+
+
+def get_15year_analytics(user_id: str | None = None) -> ScrobbleAnalytics:
+    """Returns scrobble analytics for ``user_id``'s imported corpus, or the read-only seed corpus."""
+    corpus = _get_corpus_index(user_id)
+    if not corpus.is_seed_corpus:
+        user_summary = fetch_firestore_summary(user_id=corpus.user_id, allow_seed_fallback=False)
+        return _analytics_from_corpus_rows(corpus.catalog_dicts, user_summary)
+
+    summary = _load_seed_summary()
     if summary:
         top_artists = summary.get("top_artists_overall") or []
         top_genres = summary.get("top_genres") or [
@@ -1078,7 +1371,7 @@ def get_15year_analytics() -> ScrobbleAnalytics:
             yearly_counts=yearly_counts,
         )
 
-    catalog = _ensure_catalog_and_indexes()
+    catalog = corpus.catalog_dicts
     total_plays = sum(r["_play_count"] for r in catalog) if catalog else 160717
     unique_tracks = len(catalog) if catalog else 44361
     return ScrobbleAnalytics(
@@ -1126,42 +1419,48 @@ def search_scrobbles(
     weather_theme: str | None = None,
     limit: int = 50,
 ) -> ScrobbleSearchResponse:
-    """Search 44,361 unique tracks & return 160,717-scrobble 15-year analytics in <5ms warm.
+    """Search ``user_id``'s isolated scrobble corpus, or the read-only seed fallback when unimported.
 
-    ``user_id`` is **required** (audit finding 9). It used to default to the
-    seed corpus owner's real uid, which read like "the current user" and meant
-    "somebody else's listening history".
-
-    Be clear about what it does and does not do: this function serves the
-    shared seed corpus and does **not** filter by ``user_id``. Requiring it
-    makes every call site state whose request this is instead of silently
-    inheriting a real person's identity; it is not an access control boundary,
-    and the corpus is deliberately still shared. See ``SEED_CORPUS_USER_ID``.
+    - If ``user_id`` has an imported personal corpus, searches strictly inside
+      that user's isolated index and returns ``is_seed_corpus=False``.
+    - If ``user_id`` is anonymous/demo or has not imported a personal corpus,
+      serves the immutable read-only seed corpus flagged ``is_seed_corpus=True``.
+    - Per-user search results are cached strictly by ``user_id`` inside a
+      bounded LRU+TTL store so one tenant can never read another's cache entry.
     """
     t0 = time.perf_counter()
-    analytics = get_15year_analytics()
-    catalog_dicts = _ensure_catalog_and_indexes()
+    corpus = _get_corpus_index(user_id)
+    scope_key = "seed" if corpus.is_seed_corpus else f"user:{corpus.user_id}"
+    q_norm = (query or "").strip().lower()
+    t_norm = (tag or "").strip().lower().lstrip("#")
+    active_theme = (theme or weather_theme or "").strip().lower()
+    cache_key = (scope_key, q_norm, t_norm, active_theme, int(limit))
 
-    filtered = catalog_dicts
-    if query and query.strip():
-        q = query.strip().lower()
-        filtered = [r for r in filtered if q in r["_search_text"]]
+    with _QUERY_CACHE_LOCK:
+        cached_resp = _USER_QUERY_CACHE.get(cache_key)
+        if cached_resp is not None:
+            return cached_resp.model_copy(deep=True)
 
-    if tag and tag.strip():
-        t_clean = tag.strip().lower().lstrip("#")
-        filtered = [r for r in filtered if any(t_clean == str(t).lower() for t in (r.get("tags") or []))]
+    analytics = get_15year_analytics(user_id=user_id)
+    filtered = corpus.catalog_dicts
 
-    active_theme = theme or weather_theme
-    if active_theme and active_theme.strip():
-        th_clean = active_theme.strip().lower()
-        filtered = [r for r in filtered if str(r.get("weather_theme", "")).lower() == th_clean]
+    if q_norm:
+        filtered = [r for r in filtered if q_norm in r["_search_text"]]
 
-    top_entries = [_dict_to_entry(r) for r in filtered[:limit]]
+    if t_norm:
+        filtered = [r for r in filtered if any(t_norm == str(t).lower() for t in (r.get("tags") or []))]
+
+    if active_theme:
+        filtered = [r for r in filtered if str(r.get("weather_theme", "")).lower() == active_theme]
+
+    default_uid = SEED_CORPUS_USER_ID if corpus.is_seed_corpus else corpus.user_id
+    top_entries = [_dict_to_entry(r, default_user_id=default_uid) for r in filtered[:limit]]
     ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    return ScrobbleSearchResponse(
+    resp = ScrobbleSearchResponse(
         count=len(top_entries),
         scrobbles=top_entries,
         analytics=analytics,
+        is_seed_corpus=corpus.is_seed_corpus,
         synced_from_firestore=True,
         query_engine="BigQuery OLAP + Firestore Dual-Store Cache",
         cache_status="MEMORY_HIT",
@@ -1169,10 +1468,14 @@ def search_scrobbles(
         estimated_cost_usd=0.0,
         execution_ms=ms,
     )
+    with _QUERY_CACHE_LOCK:
+        _USER_QUERY_CACHE[cache_key] = resp.model_copy(deep=True)
+    return resp
 
 
 def query_complex_analytics(
     *,
+    user_id: str | None = None,
     year_start: int | None = None,
     year_end: int | None = None,
     weather_theme: str | None = None,
@@ -1182,10 +1485,23 @@ def query_complex_analytics(
     artist_query: str | None = None,
     limit: int = 15,
 ) -> ComplexAnalyticsResponse:
-    """Executes a multi-dimensional analytical query against BigQuery OLAP warehouse with Two-Tier Cache."""
+    """Executes a multi-dimensional analytical query scoped strictly to ``user_id`` (or read-only seed)."""
     t0 = time.perf_counter()
+    corpus = _get_corpus_index(user_id)
+    scoped_uid = None if corpus.is_seed_corpus else corpus.user_id
+
     where_parts = ["1=1"]
     query_params: list[dict[str, Any]] = []
+
+    if scoped_uid is not None:
+        where_parts.append("user_id = @user_id")
+        query_params.append(
+            {
+                "name": "user_id",
+                "parameterType": {"type": "STRING"},
+                "parameterValue": {"value": scoped_uid},
+            }
+        )
 
     if year_start is not None:
         where_parts.append("year >= @year_start")
@@ -1320,7 +1636,7 @@ def query_complex_analytics(
     """
 
     rows, cache_status, bytes_billed, cost_usd = _run_bigquery_rest_query_cached(
-        sql, query_parameters=query_params or None
+        sql, query_parameters=query_params or None, user_id=scoped_uid
     )
     if rows:
         r = rows[0]
@@ -1339,6 +1655,7 @@ def query_complex_analytics(
             yearly_breakdown=dict(sorted(yearly_dict.items())),
             hourly_breakdown={str(h): hourly_dict.get(str(h), 0) for h in range(24)},
             weather_breakdown=r.get("weather") or [],
+            is_seed_corpus=corpus.is_seed_corpus,
             query_engine=f"BigQuery OLAP REST API ({cache_status})",
             cache_status=cache_status,
             bytes_billed=bytes_billed,
@@ -1347,8 +1664,53 @@ def query_complex_analytics(
             sql_executed=" ".join(sql.split()),
         )
 
-    # Fallback using summary / local cache
-    summary = fetch_firestore_summary() or {}
+    # Local fallback: strictly isolated to the user's personal corpus when present,
+    # or the read-only seed summary when serving an unimported/anonymous caller.
+    if not corpus.is_seed_corpus:
+        matched_rows = corpus.catalog_dicts
+        if weather_theme and weather_theme.strip():
+            th_q = weather_theme.strip().lower()
+            matched_rows = [
+                r for r in matched_rows if str(r.get("weather_theme", "")).strip().lower() == th_q
+            ]
+        if artist_query and artist_query.strip():
+            aq_q = artist_query.strip().lower()
+            matched_rows = [r for r in matched_rows if aq_q in str(r.get("artist") or "").lower()]
+
+        user_summary = fetch_firestore_summary(user_id=corpus.user_id, allow_seed_fallback=False) or {}
+        computed = _analytics_from_corpus_rows(matched_rows)
+        top_tracks_local = [
+            {
+                "artist": str(r.get("artist") or ""),
+                "track": str(r.get("title") or r.get("track") or ""),
+                "plays": int(r.get("_play_count") or r.get("play_count") or 1),
+            }
+            for r in matched_rows[:safe_limit]
+        ]
+        ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return ComplexAnalyticsResponse(
+            matching_scrobbles=computed.total_scrobbles,
+            matching_unique_tracks=computed.unique_tracks,
+            matching_unique_artists=computed.unique_artists,
+            avg_bpm=computed.avg_bpm,
+            avg_energy=computed.avg_energy,
+            top_artists=computed.top_artists[:10],
+            top_tracks=top_tracks_local,
+            yearly_breakdown={str(k): int(v) for k, v in (user_summary.get("yearly_counts") or {}).items()},
+            hourly_breakdown={
+                str(k): int(v) for k, v in (user_summary.get("hourly_histogram_utc") or {}).items()
+            },
+            weather_breakdown=computed.weather_affinity,
+            is_seed_corpus=False,
+            query_engine="Isolated User Corpus Local Engine",
+            cache_status="LOCAL_CATALOG_ENGINE",
+            bytes_billed=0,
+            estimated_cost_usd=0.0,
+            execution_ms=ms,
+            sql_executed=" ".join(sql.split()),
+        )
+
+    summary = _load_seed_summary() or {}
     ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return ComplexAnalyticsResponse(
         matching_scrobbles=int(summary.get("total_scrobbles", 160717)),
@@ -1357,10 +1719,11 @@ def query_complex_analytics(
         avg_bpm=float(summary.get("avg_bpm") or 102.4),
         avg_energy=float(summary.get("avg_energy") or 0.54),
         top_artists=(summary.get("top_artists_overall") or [])[:10],
-        top_tracks=(summary.get("top_tracks_overall") or [])[:limit],
+        top_tracks=(summary.get("top_tracks_overall") or [])[:safe_limit],
         yearly_breakdown={str(k): int(v) for k, v in (summary.get("yearly_counts") or {}).items()},
         hourly_breakdown={str(k): int(v) for k, v in (summary.get("hourly_histogram_utc") or {}).items()},
         weather_breakdown=summary.get("weather_affinity") or [],
+        is_seed_corpus=True,
         query_engine="Firestore Rollup Summary Fallback",
         cache_status="LOCAL_CATALOG_ENGINE",
         bytes_billed=0,
@@ -1371,7 +1734,10 @@ def query_complex_analytics(
 
 
 def _resolve_input_tracks(
-    input_text: str, custom_title: str | None = None
+    input_text: str,
+    custom_title: str | None = None,
+    *,
+    corpus: _CorpusIndex | None = None,
 ) -> tuple[str, str, list[tuple[str, str]], bool, list[str]]:
     """Resolves a pasted playlist/song link, ID, preset, or text into
     ``(title, source_type, [(artist, title)], degraded, warnings)``.
@@ -1436,7 +1802,8 @@ def _resolve_input_tracks(
                 pass
 
         if is_track:
-            catalog = _ensure_catalog_and_indexes()
+            active_corpus = corpus or _get_corpus_index()
+            catalog = active_corpus.catalog_dicts
             matched = [
                 (r["artist"], r["title"])
                 for r in catalog
@@ -1508,7 +1875,7 @@ def _resolve_input_tracks(
             segments = [urllib.parse.unquote_plus(s) for s in path_part.split("/") if s and s != "_"]
             if len(segments) >= 2:
                 artist_name, track_name = segments[0], segments[-1]
-                catalog = _ensure_catalog_and_indexes()
+                catalog = (corpus or _get_corpus_index()).catalog_dicts
                 anorm = _norm(artist_name)
                 related = [
                     (r["artist"], r["title"])
@@ -1524,7 +1891,7 @@ def _resolve_input_tracks(
                 )
             elif len(segments) == 1:
                 artist_name = segments[0]
-                catalog = _ensure_catalog_and_indexes()
+                catalog = (corpus or _get_corpus_index()).catalog_dicts
                 anorm = _norm(artist_name)
                 artist_tracks = [(r["artist"], r["title"]) for r in catalog if r["_anorm"] == anorm][:12]
                 if not artist_tracks:
@@ -1565,7 +1932,7 @@ def _resolve_input_tracks(
     # 4. Multi-line Tracklist or Single Song / Artist Search Query
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     parsed_tracks: list[tuple[str, str]] = []
-    catalog = _ensure_catalog_and_indexes()
+    catalog = (corpus or _get_corpus_index()).catalog_dicts
 
     for ln in lines:
         # Remove leading numbering like "1. " or "01 - "
@@ -1606,13 +1973,16 @@ def _resolve_input_tracks(
     return title_out, source_type, parsed_tracks[:30], False, []
 
 
-def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortResponse:
-    """Cross-checks any pasted playlist or song against the 160,717-scrobble 15-year cohort."""
+def analyze_playlist_cohort(
+    req: PlaylistCohortRequest, *, user_id: str | None = None
+) -> PlaylistCohortResponse:
+    """Cross-checks any pasted playlist or song against ``user_id``'s corpus (or the read-only seed fallback)."""
     t0 = time.perf_counter()
-    _ensure_catalog_and_indexes()
+    corpus = _get_corpus_index(user_id)
+    scoped_uid = None if corpus.is_seed_corpus else corpus.user_id
 
     playlist_title, source_type, raw_tracks, degraded, warnings = _resolve_input_tracks(
-        req.input_text, req.playlist_title
+        req.input_text, req.playlist_title, corpus=corpus
     )
 
     track_matches: list[PlaylistTrackMatch] = []
@@ -1629,8 +1999,8 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
         anorm = _norm(artist)
         tnorm = _norm(title)
         featured_artists_norm.add(anorm)
-        exact_entry = _CATALOG_INDEX_BY_NORM.get((anorm, tnorm))
-        artist_total_plays = _ARTIST_PLAYS_INDEX.get(anorm, 0)
+        exact_entry = corpus.catalog_by_norm.get((anorm, tnorm))
+        artist_total_plays = corpus.artist_plays.get(anorm, 0)
 
         if exact_entry:
             status = "IN_COHORT_EXACT"
@@ -1640,29 +2010,29 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
             wtheme = _canonicalize_theme_id(exact_entry.get("weather_theme"), default="golden_hour")
             bpm = int(exact_entry.get("bpm_estimate") or 102)
             energy = float(exact_entry.get("energy_estimate") or 0.54)
-            ayears = sorted([int(y) for y in (_ARTIST_YEARLY_INDEX.get(anorm) or {}) if y.isdigit()])
+            ayears = sorted([int(y) for y in (corpus.artist_yearly.get(anorm) or {}) if y.isdigit()])
             first_yr = ayears[0] if ayears else 2013
             last_yr = ayears[-1] if ayears else 2026
             peak_yr = (
-                max((_ARTIST_YEARLY_INDEX.get(anorm) or {"2015": 1}).items(), key=lambda x: x[1])[0]
-                if _ARTIST_YEARLY_INDEX.get(anorm)
+                max((corpus.artist_yearly.get(anorm) or {"2015": 1}).items(), key=lambda x: x[1])[0]
+                if corpus.artist_yearly.get(anorm)
                 else "2015"
             )
         elif artist_total_plays > 0:
             status = "ARTIST_FAMILIAR_NEW_TRACK"
             familiar_count += 1
             scrobble_cnt = 0
-            artist_rows = [r for r in _CATALOG_DICTS_CACHE if r["_anorm"] == anorm]
+            artist_rows = [r for r in corpus.catalog_dicts if r["_anorm"] == anorm]
             raw_theme = artist_rows[0].get("weather_theme") if artist_rows else None
             wtheme = _canonicalize_theme_id(raw_theme, default="petrichor")
             bpm = int(artist_rows[0].get("bpm_estimate", 105)) if artist_rows else 105
             energy = float(artist_rows[0].get("energy_estimate", 0.56)) if artist_rows else 0.56
-            ayears = sorted([int(y) for y in (_ARTIST_YEARLY_INDEX.get(anorm) or {}) if y.isdigit()])
+            ayears = sorted([int(y) for y in (corpus.artist_yearly.get(anorm) or {}) if y.isdigit()])
             first_yr = ayears[0] if ayears else 2014
             last_yr = ayears[-1] if ayears else 2025
             peak_yr = (
-                max((_ARTIST_YEARLY_INDEX.get(anorm) or {"2016": 1}).items(), key=lambda x: x[1])[0]
-                if _ARTIST_YEARLY_INDEX.get(anorm)
+                max((corpus.artist_yearly.get(anorm) or {"2016": 1}).items(), key=lambda x: x[1])[0]
+                if corpus.artist_yearly.get(anorm)
                 else "2016"
             )
         else:
@@ -1700,7 +2070,7 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
         )
 
     total_tracks = max(len(track_matches), 1)
-    total_artist_cohort_plays = sum(_ARTIST_PLAYS_INDEX.get(a, 0) for a in featured_artists_norm)
+    total_artist_cohort_plays = sum(corpus.artist_plays.get(a, 0) for a in featured_artists_norm)
     cohort_overlap_pct = (
         round(((exact_count + familiar_count * 0.5) / total_tracks) * 100.0, 1) if track_matches else 0.0
     )
@@ -1714,11 +2084,28 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
 
     cohort_artists = sorted({a for a in featured_artists_norm if a})[:30]
     if cohort_artists:
+        cohort_where = "artist_norm IN UNNEST(@artists)"
+        cohort_params: list[dict[str, Any]] = [
+            {
+                "name": "artists",
+                "parameterType": {"type": "ARRAY", "arrayType": {"type": "STRING"}},
+                "parameterValue": {"arrayValues": [{"value": a} for a in cohort_artists]},
+            }
+        ]
+        if scoped_uid is not None:
+            cohort_where = f"user_id = @user_id AND {cohort_where}"
+            cohort_params.append(
+                {
+                    "name": "user_id",
+                    "parameterType": {"type": "STRING"},
+                    "parameterValue": {"value": scoped_uid},
+                }
+            )
         sql = f"""
         WITH cohort AS (
           SELECT year, hour_utc
           FROM `{PROJECT_ID}.{BQ_DATASET}.scrobbles`
-          WHERE artist_norm IN UNNEST(@artists)
+          WHERE {cohort_where}
         ),
         by_yr AS (
           SELECT ARRAY_AGG(STRUCT(CAST(year AS STRING) AS yr, cnt)) AS items
@@ -1731,15 +2118,8 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
         SELECT by_yr.items AS yearly, by_hr.items AS hourly
         FROM by_yr, by_hr
         """
-        cohort_params = [
-            {
-                "name": "artists",
-                "parameterType": {"type": "ARRAY", "arrayType": {"type": "STRING"}},
-                "parameterValue": {"arrayValues": [{"value": a} for a in cohort_artists]},
-            }
-        ]
         bq_rows, cache_status, bytes_billed, cost_usd = _run_bigquery_rest_query_cached(
-            sql, query_parameters=cohort_params
+            sql, query_parameters=cohort_params, user_id=scoped_uid
         )
         if bq_rows and bq_rows[0].get("yearly"):
             for item in bq_rows[0].get("yearly") or []:
@@ -1751,12 +2131,12 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
                 if hr_str in hourly_cohort_graph:
                     hourly_cohort_graph[hr_str] = int(item.get("cnt") or 0)
         else:
-            # Local temporal index fallback
+            # Local temporal index fallback (strictly from the resolved corpus)
             for anorm in featured_artists_norm:
-                for yr, cnt in (_ARTIST_YEARLY_INDEX.get(anorm) or {}).items():
+                for yr, cnt in (corpus.artist_yearly.get(anorm) or {}).items():
                     if yr in yearly_cohort_graph:
                         yearly_cohort_graph[yr] += cnt
-                for hr, cnt in (_ARTIST_HOURLY_INDEX.get(anorm) or {}).items():
+                for hr, cnt in (corpus.artist_hourly.get(anorm) or {}).items():
                     if hr in hourly_cohort_graph:
                         hourly_cohort_graph[hr] += cnt
 
@@ -1826,6 +2206,7 @@ def analyze_playlist_cohort(req: PlaylistCohortRequest) -> PlaylistCohortRespons
         yearly_cohort_graph=yearly_cohort_graph,
         hourly_cohort_graph=hourly_cohort_graph,
         track_matches=track_matches,
+        is_seed_corpus=corpus.is_seed_corpus,
         degraded=degraded,
         warnings=warnings,
         query_engine=f"BigQuery OLAP Cohort Engine ({cache_status})",
@@ -1949,229 +2330,497 @@ def _sonic_dna_for_track(artist: str, track: str) -> dict[str, Any]:
     }
 
 
-def _sync_scrobbles_from_lastfm_sync(
-    user_id: str, lastfm_username: str = SEED_CORPUS_LASTFM_USER
-) -> ScrobbleSearchResponse:
-    """Synchronous worker for Last.fm delta sync, executed off the event loop via asyncio.to_thread."""
+def _build_user_summary(
+    user_id: str,
+    catalog_rows: list[dict[str, Any]],
+    *,
+    yearly_counts: dict[str, int] | None = None,
+    monthly_counts: dict[str, int] | None = None,
+    hourly_counts: dict[str, int] | None = None,
+    weekday_counts: dict[str, int] | None = None,
+    last_scrobble_uts: int = 0,
+    loved_tracks_count: int = 0,
+    live_playcount: int = 0,
+    live_artist_count: int = 0,
+    lastfm_username: str | None = None,
+) -> dict[str, Any]:
+    """Builds a self-contained per-user summary rollup strictly from that user's own tracks."""
+    analytics = _analytics_from_corpus_rows(catalog_rows)
+    total_plays = max(analytics.total_scrobbles, int(live_playcount or 0))
+    unique_artists = max(analytics.unique_artists, int(live_artist_count or 0))
+    top_tracks = [
+        {
+            "id": str(r.get("catalog_id") or r.get("id") or ""),
+            "artist": str(r.get("artist") or ""),
+            "title": str(r.get("title") or r.get("track") or ""),
+            "track": str(r.get("title") or r.get("track") or ""),
+            "play_count": int(r.get("_play_count") or r.get("play_count") or 1),
+            "weather_theme": str(r.get("weather_theme") or "petrichor"),
+            "bpm_estimate": int(r.get("bpm_estimate") or 102),
+            "energy_estimate": float(r.get("energy_estimate") or 0.54),
+            "tags": list(r.get("tags") or []),
+        }
+        for r in sorted(
+            catalog_rows, key=lambda x: int(x.get("_play_count") or x.get("play_count") or 1), reverse=True
+        )[:50]
+    ]
+    summary: dict[str, Any] = {
+        "user_id": user_id,
+        "lastfm_user": lastfm_username or "",
+        "total_scrobbles": total_plays,
+        "unique_tracks_count": len(catalog_rows),
+        "unique_artists_count": unique_artists,
+        "loved_tracks_count": int(loved_tracks_count or 0),
+        "avg_bpm": analytics.avg_bpm,
+        "avg_energy": analytics.avg_energy,
+        "top_artists_overall": analytics.top_artists,
+        "top_tracks_overall": top_tracks,
+        "top_genres": analytics.top_genres,
+        "weather_affinity": analytics.weather_affinity,
+        "yearly_counts": dict(sorted((yearly_counts or {}).items())),
+        "monthly_counts": dict(sorted((monthly_counts or {}).items())),
+        "hourly_histogram_utc": {str(h): int((hourly_counts or {}).get(str(h), 0)) for h in range(24)},
+        "weekday_histogram": {str(w): int((weekday_counts or {}).get(str(w), 0)) for w in range(7)},
+        "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if last_scrobble_uts > 0:
+        summary["last_scrobble_uts"] = int(last_scrobble_uts)
+        summary["last_scrobble_at"] = datetime.fromtimestamp(int(last_scrobble_uts), tz=UTC).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+    return summary
+
+
+def _persist_user_corpus(
+    user_id: str,
+    catalog_rows: list[dict[str, Any]],
+    summary: dict[str, Any],
+    *,
+    artist_yearly: dict[str, dict[str, int]] | None = None,
+    artist_hourly: dict[str, dict[str, int]] | None = None,
+) -> _CorpusIndex:
+    """Persist ``user_id``'s isolated catalog & summary to disk and update ONLY ``user_id``'s caches."""
+    uid = user_id.strip()
+    corpus = _build_corpus_index_from_rows(
+        catalog_rows,
+        user_id=uid,
+        is_seed_corpus=False,
+        artist_yearly=artist_yearly,
+        artist_hourly=artist_hourly,
+        summary_data=summary,
+    )
+
+    # Strip private index helper keys before writing JSONL to disk.
+    disk_lines = []
+    for row in corpus.catalog_dicts:
+        clean_row = {k: v for k, v in row.items() if not k.startswith("_")}
+        clean_row["user_id"] = uid
+        disk_lines.append(json.dumps(clean_row, ensure_ascii=False))
+
+    catalog_path = seed_corpus.user_writable_path(uid, "track_catalog.jsonl")
+    summary_path = seed_corpus.user_writable_path(uid, "summary_cache.json")
+    seed_corpus.write_text(catalog_path, "\n".join(disk_lines) + ("\n" if disk_lines else ""))
+    seed_corpus.write_text(summary_path, json.dumps(summary, ensure_ascii=False))
+
+    _invalidate_user_caches(uid, include_corpus=False)
+    now = time.time()
+    with _CATALOG_LOCK:
+        _USER_CORPUS_CACHE[uid] = corpus
     with _SUMMARY_LOCK:
-        _SUMMARY_CACHE["ts"] = 0.0
-    if os.environ.get("BG_WEATHER_OFFLINE") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+        _USER_SUMMARY_CACHE[uid] = {"data": summary, "ts": now}
+    return corpus
+
+
+def import_user_scrobbles(
+    user_id: str,
+    raw_scrobbles: list[dict[str, Any]],
+    *,
+    lastfm_username: str | None = None,
+    replace: bool = False,
+) -> ScrobbleSearchResponse:
+    """Import scrobbles strictly into ``user_id``'s isolated personal corpus namespace.
+
+    Never touches ``data/scrobbles/``, ``_SEED_CORPUS_INDEX``, or any other user's
+    cached indices or files. Raises :class:`ValueError` for anonymous/empty uids.
+    """
+    if _is_anonymous_or_seed_only(user_id):
+        raise ValueError("Cannot import personal scrobbles for an anonymous or demo scope")
+    uid = user_id.strip()
+    handle = (lastfm_username or uid).strip()
+
+    existing_corpus = None if replace else _load_user_corpus_index(uid)
+    existing_summary = (
+        {} if replace else (fetch_firestore_summary(user_id=uid, allow_seed_fallback=False) or {})
+    )
+
+    by_norm: dict[tuple[str, str], dict[str, Any]] = {}
+    if existing_corpus is not None:
+        for row in existing_corpus.catalog_dicts:
+            by_norm[(row["_anorm"], row["_tnorm"])] = dict(row)
+
+    yearly_counts = {str(k): int(v) for k, v in (existing_summary.get("yearly_counts") or {}).items()}
+    monthly_counts = {str(k): int(v) for k, v in (existing_summary.get("monthly_counts") or {}).items()}
+    hourly_counts = {str(k): int(v) for k, v in (existing_summary.get("hourly_histogram_utc") or {}).items()}
+    weekday_counts = {str(k): int(v) for k, v in (existing_summary.get("weekday_histogram") or {}).items()}
+    artist_yearly: dict[str, dict[str, int]] = (
+        {k: dict(v) for k, v in existing_corpus.artist_yearly.items()} if existing_corpus is not None else {}
+    )
+    artist_hourly: dict[str, dict[str, int]] = (
+        {k: dict(v) for k, v in existing_corpus.artist_hourly.items()} if existing_corpus is not None else {}
+    )
+    max_uts = int(existing_summary.get("last_scrobble_uts") or 0)
+    loved_count = int(existing_summary.get("loved_tracks_count") or 0)
+
+    for item in raw_scrobbles:
+        artist_val = item.get("artist")
+        if isinstance(artist_val, dict):
+            artist = str(artist_val.get("name") or artist_val.get("#text") or "Unknown Artist").strip()
+        else:
+            artist = str(artist_val or "Unknown Artist").strip()
+        title = str(item.get("title") or item.get("track") or item.get("name") or "Unknown Track").strip()
+        album_val = item.get("album")
+        if isinstance(album_val, dict):
+            album = str(album_val.get("#text") or "").strip() or None
+        else:
+            album = str(album_val).strip() if album_val else None
+
+        pc_inc = max(1, int(item.get("play_count") or item.get("scrobble_count") or 1))
+        uts_raw = item.get("uts") or (item.get("date") or {}).get("uts")
+        uts = int(uts_raw) if uts_raw else int(time.time())
+        if uts > max_uts:
+            max_uts = uts
+        dt = datetime.fromtimestamp(uts, tz=UTC)
+        played_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        yr_s = str(dt.year)
+        mo_s = dt.strftime("%Y-%m")
+        hr_s = str(dt.hour)
+        wd_s = str(dt.weekday())
+
+        yearly_counts[yr_s] = yearly_counts.get(yr_s, 0) + pc_inc
+        monthly_counts[mo_s] = monthly_counts.get(mo_s, 0) + pc_inc
+        hourly_counts[hr_s] = hourly_counts.get(hr_s, 0) + pc_inc
+        weekday_counts[wd_s] = weekday_counts.get(wd_s, 0) + pc_inc
+
+        anorm = _norm(artist)
+        tnorm = _norm(title)
+        tk = f"{anorm}::{tnorm}"
+        artist_yearly.setdefault(anorm, {})
+        artist_hourly.setdefault(anorm, {})
+        artist_yearly[anorm][yr_s] = artist_yearly[anorm].get(yr_s, 0) + pc_inc
+        artist_hourly[anorm][hr_s] = artist_hourly[anorm].get(hr_s, 0) + pc_inc
+
+        loved = str(item.get("loved", "0")) in ("1", "true", "True")
+        if loved:
+            loved_count += 1
+
+        dna = _sonic_dna_for_track(artist, title)
+        weather_theme = _canonicalize_theme_id(item.get("weather_theme"), default=dna["weather_theme"])
+        bpm = int(item.get("bpm_estimate") or dna["bpm_estimate"])
+        energy = float(item.get("energy_estimate") or dna["energy_estimate"])
+        tags = list(item.get("tags") or dna["tags"])
+
+        existing_row = by_norm.get((anorm, tnorm))
+        if existing_row is not None:
+            new_pc = int(existing_row.get("play_count") or existing_row.get("_play_count") or 1) + pc_inc
+            existing_row["play_count"] = new_pc
+            existing_row["scrobble_count"] = new_pc
+            existing_row["_play_count"] = new_pc
+            existing_row["last_played_at"] = played_iso
+        else:
+            cat_id = (
+                f"{seed_corpus.user_namespace_slug(uid)}_{hashlib.sha1(tk.encode('utf-8')).hexdigest()[:16]}"
+            )
+            by_norm[(anorm, tnorm)] = {
+                "catalog_id": cat_id,
+                "id": cat_id,
+                "user_id": uid,
+                "track_key": tk,
+                "title": title,
+                "track": title,
+                "track_norm": tnorm,
+                "artist": artist,
+                "artist_norm": anorm,
+                "album": album,
+                "play_count": pc_inc,
+                "scrobble_count": pc_inc,
+                "first_played_at": played_iso,
+                "last_played_at": played_iso,
+                "loved": loved,
+                "weather_theme": weather_theme,
+                "bpm_estimate": bpm,
+                "energy_estimate": energy,
+                "tags": tags,
+                "spotify_uri": item.get("spotify_uri"),
+            }
+
+    catalog_rows = list(by_norm.values())
+    summary = _build_user_summary(
+        uid,
+        catalog_rows,
+        yearly_counts=yearly_counts,
+        monthly_counts=monthly_counts,
+        hourly_counts=hourly_counts,
+        weekday_counts=weekday_counts,
+        last_scrobble_uts=max_uts,
+        loved_tracks_count=loved_count,
+        lastfm_username=handle,
+    )
+    _persist_user_corpus(
+        uid,
+        catalog_rows,
+        summary,
+        artist_yearly=artist_yearly,
+        artist_hourly=artist_hourly,
+    )
+    return search_scrobbles(uid)
+
+
+def _sync_scrobbles_from_lastfm_sync(
+    user_id: str, lastfm_username: str | None = None
+) -> ScrobbleSearchResponse:
+    """Synchronous worker for Last.fm delta sync, isolated strictly to ``user_id``'s namespace."""
+    if _is_anonymous_or_seed_only(user_id):
         return search_scrobbles(user_id)
 
-    handle = (lastfm_username or SEED_CORPUS_LASTFM_USER).strip()
+    uid = user_id.strip()
+    handle = (lastfm_username or "").strip()
+    if not handle:
+        return search_scrobbles(uid)
+
+    if os.environ.get("BG_WEATHER_OFFLINE") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+        return search_scrobbles(uid)
+
     lfm_key = _resolve_lastfm_api_key()
-    summary = fetch_firestore_summary()
-    if not lfm_key or not summary:
-        return search_scrobbles(user_id)
+    if not lfm_key:
+        return search_scrobbles(uid)
+
+    # Read ONLY this user's own prior summary/corpus — never seed another user's sync with the demo corpus.
+    existing_summary = fetch_firestore_summary(user_id=uid, allow_seed_fallback=False) or {}
+    existing_corpus = _load_user_corpus_index(uid)
 
     try:
-        prev_max_uts = int(summary.get("last_scrobble_uts") or 0)
+        prev_max_uts = int(existing_summary.get("last_scrobble_uts") or 0)
         q_user = urllib.parse.quote(handle)
 
         # 1. Fetch live profile totals & loved tracks from Last.fm
         info_url = f"https://ws.audioscrobbler.com/2.0/?method=user.getInfo&user={q_user}&api_key={lfm_key}&format=json"
         with urllib.request.urlopen(info_url, timeout=8.0) as r_info:
             uinfo = (json.loads(r_info.read().decode("utf-8")) or {}).get("user") or {}
-        live_playcount = int(uinfo.get("playcount") or summary.get("total_scrobbles") or 0)
-        live_artist_count = int(uinfo.get("artist_count") or summary.get("unique_artists_count") or 0)
+        live_playcount = int(uinfo.get("playcount") or existing_summary.get("total_scrobbles") or 0)
+        live_artist_count = int(
+            uinfo.get("artist_count") or existing_summary.get("unique_artists_count") or 0
+        )
 
         loved_url = f"https://ws.audioscrobbler.com/2.0/?method=user.getLovedTracks&user={q_user}&api_key={lfm_key}&limit=1&page=1&format=json"
         with urllib.request.urlopen(loved_url, timeout=8.0) as r_loved:
             loved_attr = ((json.loads(r_loved.read().decode("utf-8")) or {}).get("lovedtracks") or {}).get(
                 "@attr"
             ) or {}
-        live_loved_count = int(loved_attr.get("total") or summary.get("loved_tracks_count") or 0)
+        live_loved_count = int(loved_attr.get("total") or existing_summary.get("loved_tracks_count") or 0)
 
-        # 2. Fetch delta scrobbles since prev_max_uts + 1 (up to 5 pages = 1,000 tracks per sync call)
+        # 2. Fetch delta scrobbles since prev_max_uts + 1 (or initial pages when prev_max_uts == 0)
         raw_delta: list[dict[str, Any]] = []
-        if prev_max_uts > 0:
-            for page in range(1, 6):
-                recent_url = (
-                    f"https://ws.audioscrobbler.com/2.0/?method=user.getRecentTracks"
-                    f"&user={q_user}&api_key={lfm_key}&limit=200&page={page}"
-                    f"&from={prev_max_uts + 1}&extended=1&format=json"
-                )
-                with urllib.request.urlopen(recent_url, timeout=10.0) as r_rec:
-                    rt = (json.loads(r_rec.read().decode("utf-8")) or {}).get("recenttracks") or {}
-                tracks = rt.get("track") or []
-                if isinstance(tracks, dict):
-                    tracks = [tracks]
-                for t in tracks:
-                    if isinstance(t, dict) and (t.get("@attr") or {}).get("nowplaying") == "true":
-                        continue
-                    raw_delta.append(t)
-                total_pages = int((rt.get("@attr") or {}).get("totalPages") or 1)
-                if page >= total_pages:
-                    break
+        from_param = f"&from={prev_max_uts + 1}" if prev_max_uts > 0 else ""
+        for page in range(1, 6):
+            recent_url = (
+                f"https://ws.audioscrobbler.com/2.0/?method=user.getRecentTracks"
+                f"&user={q_user}&api_key={lfm_key}&limit=200&page={page}"
+                f"{from_param}&extended=1&format=json"
+            )
+            with urllib.request.urlopen(recent_url, timeout=10.0) as r_rec:
+                rt = (json.loads(r_rec.read().decode("utf-8")) or {}).get("recenttracks") or {}
+            tracks = rt.get("track") or []
+            if isinstance(tracks, dict):
+                tracks = [tracks]
+            for t in tracks:
+                if isinstance(t, dict) and (t.get("@attr") or {}).get("nowplaying") == "true":
+                    continue
+                raw_delta.append(t)
+            total_pages = int((rt.get("@attr") or {}).get("totalPages") or 1)
+            if page >= total_pages:
+                break
 
         raw_delta.sort(key=lambda x: int((x.get("date") or {}).get("uts") or 0))
-        _ensure_catalog_and_indexes()
 
-        yearly_counts = {str(k): int(v) for k, v in (summary.get("yearly_counts") or {}).items()}
-        monthly_counts = {str(k): int(v) for k, v in (summary.get("monthly_counts") or {}).items()}
-        hourly_counts = {str(k): int(v) for k, v in (summary.get("hourly_histogram_utc") or {}).items()}
-        weekday_counts = {str(k): int(v) for k, v in (summary.get("weekday_histogram") or {}).items()}
+        by_norm: dict[tuple[str, str], dict[str, Any]] = {}
+        if existing_corpus is not None:
+            for row in existing_corpus.catalog_dicts:
+                by_norm[(row["_anorm"], row["_tnorm"])] = dict(row)
+
+        yearly_counts = {str(k): int(v) for k, v in (existing_summary.get("yearly_counts") or {}).items()}
+        monthly_counts = {str(k): int(v) for k, v in (existing_summary.get("monthly_counts") or {}).items()}
+        hourly_counts = {
+            str(k): int(v) for k, v in (existing_summary.get("hourly_histogram_utc") or {}).items()
+        }
+        weekday_counts = {
+            str(k): int(v) for k, v in (existing_summary.get("weekday_histogram") or {}).items()
+        }
+        artist_yearly: dict[str, dict[str, int]] = (
+            {k: dict(v) for k, v in existing_corpus.artist_yearly.items()}
+            if existing_corpus is not None
+            else {}
+        )
+        artist_hourly: dict[str, dict[str, int]] = (
+            {k: dict(v) for k, v in existing_corpus.artist_hourly.items()}
+            if existing_corpus is not None
+            else {}
+        )
 
         new_fs_writes: list[dict[str, Any]] = []
         new_bq_rows: list[dict[str, Any]] = []
         base_doc_prefix = f"projects/{PROJECT_ID}/databases/(default)/documents"
         new_max_uts = prev_max_uts
+        uid_slug = seed_corpus.user_namespace_slug(uid)
 
-        with _CATALOG_LOCK:
-            for raw in raw_delta:
-                uts_str = (raw.get("date") or {}).get("uts")
-                if not uts_str:
-                    continue
-                uts = int(uts_str)
-                if uts <= prev_max_uts:
-                    continue
-                if uts > new_max_uts:
-                    new_max_uts = uts
-                artist_obj = raw.get("artist") or {}
-                artist = str(artist_obj.get("name") or artist_obj.get("#text") or "Unknown Artist").strip()
-                track = str(raw.get("name") or "Unknown Track").strip()
-                album_obj = raw.get("album") or {}
-                album_raw = album_obj.get("#text") if isinstance(album_obj, dict) else album_obj
-                album = str(album_raw or "").strip() or None
-                loved = str(raw.get("loved", "0")) == "1"
+        for raw in raw_delta:
+            uts_str = (raw.get("date") or {}).get("uts")
+            if not uts_str:
+                continue
+            uts = int(uts_str)
+            if uts <= prev_max_uts:
+                continue
+            if uts > new_max_uts:
+                new_max_uts = uts
+            artist_obj = raw.get("artist") or {}
+            artist = str(
+                artist_obj.get("name") or artist_obj.get("#text")
+                if isinstance(artist_obj, dict)
+                else artist_obj or "Unknown Artist"
+            ).strip()
+            track = str(raw.get("name") or "Unknown Track").strip()
+            album_obj = raw.get("album") or {}
+            album_raw = album_obj.get("#text") if isinstance(album_obj, dict) else album_obj
+            album = str(album_raw or "").strip() or None
+            loved = str(raw.get("loved", "0")) == "1"
 
-                anorm = _norm(artist)
-                tnorm = _norm(track)
-                tk = f"{anorm}::{tnorm}"
-                h8 = hashlib.sha1(tk.encode("utf-8")).hexdigest()[:8]
-                doc_id = f"{handle}_{uts}_{h8}"
+            anorm = _norm(artist)
+            tnorm = _norm(track)
+            tk = f"{anorm}::{tnorm}"
+            h8 = hashlib.sha1(tk.encode("utf-8")).hexdigest()[:8]
+            doc_id = f"{uid_slug}_{uts}_{h8}"
 
-                dt = datetime.fromtimestamp(uts, tz=UTC)
-                played_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                played_date = dt.strftime("%Y-%m-%d")
-                yr_s = str(dt.year)
-                mo_s = dt.strftime("%Y-%m")
-                hr_s = str(dt.hour)
-                wd_s = str(dt.weekday())
+            dt = datetime.fromtimestamp(uts, tz=UTC)
+            played_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            played_date = dt.strftime("%Y-%m-%d")
+            yr_s = str(dt.year)
+            mo_s = dt.strftime("%Y-%m")
+            hr_s = str(dt.hour)
+            wd_s = str(dt.weekday())
 
-                yearly_counts[yr_s] = yearly_counts.get(yr_s, 0) + 1
-                monthly_counts[mo_s] = monthly_counts.get(mo_s, 0) + 1
-                hourly_counts[hr_s] = hourly_counts.get(hr_s, 0) + 1
-                weekday_counts[wd_s] = weekday_counts.get(wd_s, 0) + 1
+            yearly_counts[yr_s] = yearly_counts.get(yr_s, 0) + 1
+            monthly_counts[mo_s] = monthly_counts.get(mo_s, 0) + 1
+            hourly_counts[hr_s] = hourly_counts.get(hr_s, 0) + 1
+            weekday_counts[wd_s] = weekday_counts.get(wd_s, 0) + 1
+            artist_yearly.setdefault(anorm, {})
+            artist_hourly.setdefault(anorm, {})
+            artist_yearly[anorm][yr_s] = artist_yearly[anorm].get(yr_s, 0) + 1
+            artist_hourly[anorm][hr_s] = artist_hourly[anorm].get(hr_s, 0) + 1
 
-                dna = _sonic_dna_for_track(artist, track)
-                cat_row = _CATALOG_INDEX_BY_NORM.get((anorm, tnorm))
-                if cat_row is not None:
-                    cat_row["play_count"] = int(cat_row.get("play_count") or 1) + 1
-                    cat_row["_play_count"] = cat_row["play_count"]
-                    cat_row["last_played_at"] = played_iso
-                else:
-                    cat_id = f"{handle}_{hashlib.sha1(tk.encode('utf-8')).hexdigest()[:16]}"
-                    cat_row = {
-                        "catalog_id": cat_id,
-                        "id": cat_id,
-                        "user_id": user_id,
-                        "track_key": tk,
-                        "title": track,
-                        "track": track,
-                        "track_norm": tnorm,
-                        "artist": artist,
-                        "artist_norm": anorm,
-                        "album": album,
-                        "play_count": 1,
-                        "scrobble_count": 1,
-                        "first_played_at": played_iso,
-                        "last_played_at": played_iso,
-                        "loved": loved,
-                        "weather_theme": dna["weather_theme"],
-                        "bpm_estimate": dna["bpm_estimate"],
-                        "energy_estimate": dna["energy_estimate"],
-                        "tags": dna["tags"],
-                        "_play_count": 1,
-                        "_anorm": anorm,
-                        "_tnorm": tnorm,
-                        "_search_text": f"{track} {artist} {album or ''} {' '.join(dna['tags'])}".lower(),
-                    }
-                    _CATALOG_DICTS_CACHE.append(cat_row)
-                    _CATALOG_INDEX_BY_NORM[(anorm, tnorm)] = cat_row
-                    summary["unique_tracks_count"] = int(summary.get("unique_tracks_count") or 44575) + 1
-                _ARTIST_PLAYS_INDEX[anorm] = _ARTIST_PLAYS_INDEX.get(anorm, 0) + 1
-
-                sdoc_fields = {
-                    "scrobble_id": doc_id,
-                    "lastfm_user": handle,
-                    "user_id": user_id,
-                    "uts": uts,
-                    "played_at": played_iso,
-                    "year": dt.year,
-                    "month": mo_s,
-                    "hour_utc": dt.hour,
-                    "weekday": dt.weekday(),
-                    "artist": artist,
-                    "artist_norm": anorm,
+            dna = _sonic_dna_for_track(artist, track)
+            cat_row = by_norm.get((anorm, tnorm))
+            if cat_row is not None:
+                new_pc = int(cat_row.get("play_count") or cat_row.get("_play_count") or 1) + 1
+                cat_row["play_count"] = new_pc
+                cat_row["scrobble_count"] = new_pc
+                cat_row["_play_count"] = new_pc
+                cat_row["last_played_at"] = played_iso
+            else:
+                cat_id = f"{uid_slug}_{hashlib.sha1(tk.encode('utf-8')).hexdigest()[:16]}"
+                cat_row = {
+                    "catalog_id": cat_id,
+                    "id": cat_id,
+                    "user_id": uid,
+                    "track_key": tk,
+                    "title": track,
                     "track": track,
                     "track_norm": tnorm,
+                    "artist": artist,
+                    "artist_norm": anorm,
                     "album": album,
+                    "play_count": 1,
+                    "scrobble_count": 1,
+                    "first_played_at": played_iso,
+                    "last_played_at": played_iso,
                     "loved": loved,
-                    "track_key": tk,
                     "weather_theme": dna["weather_theme"],
                     "bpm_estimate": dna["bpm_estimate"],
                     "energy_estimate": dna["energy_estimate"],
                     "tags": dna["tags"],
                 }
-                new_fs_writes.append(
-                    {
-                        "update": {
-                            "name": f"{base_doc_prefix}/scrobbles/{doc_id}",
-                            "fields": {k: _to_fs_val(v) for k, v in sdoc_fields.items()},
-                        }
-                    }
-                )
-                new_bq_rows.append(
-                    {
-                        "insertId": doc_id,
-                        "json": {
-                            "doc_id": doc_id,
-                            **sdoc_fields,
-                            "played_date": played_date,
-                        },
-                    }
-                )
+                by_norm[(anorm, tnorm)] = cat_row
 
-        computed_total = sum(yearly_counts.values())
-        summary["total_scrobbles"] = max(computed_total, live_playcount)
-        summary["unique_artists_count"] = max(
-            int(summary.get("unique_artists_count") or 0), live_artist_count
+            sdoc_fields = {
+                "scrobble_id": doc_id,
+                "lastfm_user": handle,
+                "user_id": uid,
+                "uts": uts,
+                "played_at": played_iso,
+                "year": dt.year,
+                "month": mo_s,
+                "hour_utc": dt.hour,
+                "weekday": dt.weekday(),
+                "artist": artist,
+                "artist_norm": anorm,
+                "track": track,
+                "track_norm": tnorm,
+                "album": album,
+                "loved": loved,
+                "track_key": tk,
+                "weather_theme": dna["weather_theme"],
+                "bpm_estimate": dna["bpm_estimate"],
+                "energy_estimate": dna["energy_estimate"],
+                "tags": dna["tags"],
+            }
+            new_fs_writes.append(
+                {
+                    "update": {
+                        "name": f"{base_doc_prefix}/scrobbles/{doc_id}",
+                        "fields": {k: _to_fs_val(v) for k, v in sdoc_fields.items()},
+                    }
+                }
+            )
+            new_bq_rows.append(
+                {
+                    "insertId": doc_id,
+                    "json": {
+                        "doc_id": doc_id,
+                        **sdoc_fields,
+                        "played_date": played_date,
+                    },
+                }
+            )
+
+        catalog_rows = list(by_norm.values())
+        summary = _build_user_summary(
+            uid,
+            catalog_rows,
+            yearly_counts=yearly_counts,
+            monthly_counts=monthly_counts,
+            hourly_counts=hourly_counts,
+            weekday_counts=weekday_counts,
+            last_scrobble_uts=new_max_uts,
+            loved_tracks_count=live_loved_count,
+            live_playcount=live_playcount,
+            live_artist_count=live_artist_count,
+            lastfm_username=handle,
         )
-        summary["loved_tracks_count"] = max(int(summary.get("loved_tracks_count") or 0), live_loved_count)
-        summary["yearly_counts"] = dict(sorted(yearly_counts.items()))
-        summary["monthly_counts"] = dict(sorted(monthly_counts.items()))
-        summary["hourly_histogram_utc"] = {str(h): hourly_counts.get(str(h), 0) for h in range(24)}
-        summary["weekday_histogram"] = {str(w): weekday_counts.get(str(w), 0) for w in range(7)}
-        if new_max_uts > prev_max_uts:
-            summary["last_scrobble_uts"] = new_max_uts
-            summary["last_scrobble_at"] = datetime.fromtimestamp(new_max_uts, tz=UTC).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-        summary["updated_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        with _SUMMARY_LOCK:
-            _SUMMARY_CACHE["data"] = summary
-            _SUMMARY_CACHE["ts"] = time.time()
-        with _BQ_CACHE_LOCK:
-            _BQ_MEM_CACHE.clear()
+        # Persist ONLY into user_id's isolated namespace (never touches data/scrobbles/ or other users).
+        _persist_user_corpus(
+            uid,
+            catalog_rows,
+            summary,
+            artist_yearly=artist_yearly,
+            artist_hourly=artist_hourly,
+        )
 
-        try:
-            seed_corpus.write_text(
-                seed_corpus.writable_path("summary_cache.json"),
-                json.dumps(summary, ensure_ascii=False),
-            )
-        except seed_corpus.SeedCorpusWriteRefused:
-            raise
-        except Exception:
-            pass
-
-        # 3. Persist updated summary + delta scrobbles to Firestore & BigQuery if GCP token available
+        # 3. Persist updated summary + delta scrobbles to Firestore & BigQuery under user_id if GCP token available
         token = _get_gcp_token()
         if token:
+            q_uid = urllib.parse.quote(uid, safe="")
             summary_write = {
                 "update": {
-                    "name": f"{base_doc_prefix}/scrobble_summaries/{LASTFM_USER}",
+                    "name": f"{base_doc_prefix}/scrobble_summaries/{q_uid}",
                     "fields": {k: _to_fs_val(v) for k, v in summary.items()},
                 }
             }
@@ -2216,13 +2865,13 @@ def _sync_scrobbles_from_lastfm_sync(
     except Exception as exc:
         logger.debug("Incremental Last.fm sync fallback: %s", exc)
 
-    resp = search_scrobbles(user_id)
+    resp = search_scrobbles(uid)
     resp.cache_status = "LIVE_LASTFM_SYNC"
     return resp
 
 
 async def sync_scrobbles_from_lastfm(
-    user_id: str, lastfm_username: str = SEED_CORPUS_LASTFM_USER
+    user_id: str, lastfm_username: str | None = None
 ) -> ScrobbleSearchResponse:
-    """Triggers live incremental Last.fm delta sync into Firestore, BigQuery, and runtime cache."""
+    """Triggers live incremental Last.fm delta sync strictly into ``user_id``'s isolated namespace."""
     return await asyncio.to_thread(_sync_scrobbles_from_lastfm_sync, user_id, lastfm_username)

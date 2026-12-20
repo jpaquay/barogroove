@@ -48,12 +48,15 @@ rework removes: the caller believes something happened that did not.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 from pathlib import Path
 
 logger = logging.getLogger("barogroove.almanac.seed_corpus")
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+_SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 #: Read-only. The shipped demo corpus.
 SEED_CORPUS_DIR = _REPO_ROOT / "data" / "scrobbles"
@@ -129,6 +132,72 @@ def readable_path(*parts: str) -> Path | None:
     return None
 
 
+def seed_readable_path(*parts: str) -> Path | None:
+    """Return a file inside the read-only seed corpus if present, else ``None``.
+
+    Unlike :func:`readable_path`, this never consults the runtime cache and is
+    used when explicitly serving the immutable seed fallback.
+    """
+    seed = SEED_CORPUS_DIR.joinpath(*parts)
+    if seed.exists():
+        return seed
+    return None
+
+
+def user_namespace_slug(user_id: str) -> str:
+    """Return a deterministic, filesystem-safe, collision-resistant slug for ``user_id``.
+
+    Appends a 12-hex-char SHA-256 digest of the exact ``user_id`` so distinct
+    user IDs that normalize similarly (or contain path separators / ``..``) can
+    never collide or escape the per-user runtime cache directory.
+    """
+    raw = (user_id or "").strip()
+    if not raw:
+        raise ValueError("user_id must be a non-empty string")
+    prefix = _SAFE_SLUG_RE.sub("_", raw).strip("_")[:32] or "user"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}_{digest}"
+
+
+def user_cache_dir(user_id: str) -> Path:
+    """Return the isolated writable directory for ``user_id`` under :data:`RUNTIME_CACHE_DIR`."""
+    users_root = (RUNTIME_CACHE_DIR / "users").resolve()
+    target = (RUNTIME_CACHE_DIR / "users" / user_namespace_slug(user_id)).resolve()
+    refuse_if_seed(target)
+    if target != users_root and users_root not in target.parents:
+        raise ValueError(f"user cache directory escaped users root for user_id={user_id!r}")
+    return target
+
+
+def user_writable_path(user_id: str, *parts: str) -> Path:
+    """Return a writable path strictly inside ``user_id``'s isolated runtime namespace.
+
+    Refuses both seed-corpus targets and any path traversal outside the user's
+    own directory.
+    """
+    base = user_cache_dir(user_id)
+    target = base.joinpath(*parts).resolve()
+    refuse_if_seed(target)
+    if target != base and base not in target.parents:
+        raise ValueError(f"path {parts!r} escapes isolated namespace for user_id={user_id!r}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def user_readable_path(user_id: str, *parts: str) -> Path | None:
+    """Return an existing file strictly inside ``user_id``'s isolated runtime namespace, or ``None``.
+
+    Never falls back to another user's directory or to the read-only seed corpus.
+    """
+    base = user_cache_dir(user_id)
+    target = base.joinpath(*parts).resolve()
+    if target != base and base not in target.parents:
+        return None
+    if target.exists():
+        return target
+    return None
+
+
 def write_text(path: Path, payload: str, *, encoding: str = "utf-8") -> None:
     """Guarded ``Path.write_text``. Refuses seed-corpus targets."""
     refuse_if_seed(path)
@@ -144,6 +213,11 @@ __all__ = [
     "is_seed_path",
     "readable_path",
     "refuse_if_seed",
+    "seed_readable_path",
+    "user_cache_dir",
+    "user_namespace_slug",
+    "user_readable_path",
+    "user_writable_path",
     "writable_path",
     "write_text",
 ]

@@ -184,7 +184,7 @@ server-side state and is not.
 | 6 | `9c27729` item 4 | refuses on unresolvable / provider-mismatched state |
 | 7 | `2a2e4b8` item 3 | two-way tenant alias removed |
 | 8 | `2a2e4b8` item 3 | defaults removed; callers state who they are |
-| 9 | `2a2e4b8` item 3 | **partial** — still one process-global corpus; the `"jpaquay"` defaults are now a named constant, not a silent one |
+| 9 | `feat/bg-w5-tenancy-isolation` (BG-W5D) | **resolved** — per-user scrobble catalog, artist-play, summary, search, and BigQuery query caches strictly keyed by `user_id` inside bounded LRU+TTL stores; `data/scrobbles/` preserved as immutable read-only seed fallback (`is_seed_corpus=True`); `sync_scrobbles_from_lastfm` isolated to caller's namespace. Verified by `tests/test_scrobble_tenancy.py` and `tests/test_demo_readonly.py`. |
 | 10 | `91e32c7` item 5 | seed corpus read-only; writes diverted to `.cache/` |
 | 11 | `2a2e4b8` item 3 | anonymous → reserved scope, not the demo tenant |
 | 12 | — | **open**, S3. `models.dart` still defaults a missing `user_id` to `'demo'` on parse. Display-side only; the server no longer sends one. |
@@ -193,12 +193,6 @@ server-side state and is not.
 
 ### Still open, and deliberately so
 
-* **Finding 9 (partial).** The scrobble corpus is still single-tenant: one
-  process-global set of catalog indices, no uid in any key. No leak *between two
-  signed-in users* is possible today because no second corpus can exist — but
-  "per-user collection" does not exist either, and a second corpus would land in
-  the same globals. A real fix is a corpus store keyed by uid, which is a
-  feature, not a bugfix.
 * **`routes/pairing.py` dev form.** The manual pairing form defaults its
   *Last.fm account* field to `jpaquay`. That is a handle, not a Barogroove uid,
   in a dev-only surface.
