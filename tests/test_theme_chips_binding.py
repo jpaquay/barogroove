@@ -31,7 +31,7 @@ from app.a2ui import surfaces as sfc  # noqa: E402
 from app.sonic.corridors import list_corridors  # noqa: E402
 from app.sonic.themes import list_themes  # noqa: E402
 
-THEME_CHIPS_DART = _ROOT / "frontend" / "lib" / "a2ui" / "components" / "theme_chips.dart"
+THEME_CHIPS_DART = _ROOT / "clients" / "flutter" / "lib" / "a2ui" / "components" / "theme_chips.dart"
 
 
 @pytest.fixture

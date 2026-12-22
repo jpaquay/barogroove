@@ -1,8 +1,8 @@
 # Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
 
 **Copyright (c) 2026 Jerome CG Paquay (`@jpaquay`)**  
-**Project:** myshippedpy — Your sky has a soundtrack.  BAROGROOVE reads the weather where you are, takes its derivative, converts that into a target musical feeling, crosses it with what you actually listen to and a theme you pick, and forges a playlist that explains itself.  
-**Repository:** https://github.com/jpaquay/myshippedpy
+**Project:** barogroove — BAROGROOVE (bg.netdev.be) — Weather-derivative playlist engine, A2UI v1.0 & 15-year Sonic Almanac  
+**Repository:** https://github.com/jpaquay/barogroove
 
 All original source code, documentation, diagrams, configurations, and assets in this repository are licensed under the **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License (CC BY-NC-SA 4.0)**.
 

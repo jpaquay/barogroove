@@ -34,8 +34,6 @@ DEFAULT_TIMEOUT_S = 10.0
 UNHASHED_JS_PATHS: tuple[str, ...] = (
     "/nd-analytics.js",
     "/sw.js",
-    "/boot.js",
-    "/main.dart.js",
 )
 
 #: Minimal JSON-RPC payload sent anonymously to verify POST /mcp rejects unauthenticated callers.

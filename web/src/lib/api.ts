@@ -1,0 +1,419 @@
+import type { A2uiEnvelope } from './a2ui/types';
+
+export interface Geocache {
+  id: string;
+  name: string;
+  city: string;
+  country: string;
+  label: string;
+  lat: number;
+  lon: number;
+  tz_offset_hours: number;
+  local_time: string;
+  day_period: string;
+  artist_highlight: string;
+  description: string;
+  vibe_tags: string[];
+}
+
+export interface SkyPayload {
+  dims: string[];
+  vector: Record<string, number>;
+  summary: string;
+  notes: string[];
+  observed_at: string | null;
+  coordinates: { latitude: number; longitude: number; timezone?: string; label?: string | null } | null;
+  geocache: Geocache | null;
+  stale: boolean;
+  source: string;
+  degraded: boolean;
+  degradations: string[];
+}
+
+export interface ForecastPoint {
+  time: string;
+  hours_ahead: number;
+  pressure_hpa: number;
+}
+
+export interface ForecastPayload {
+  classification: string;
+  horizon_hours: number;
+  pressure_slope_3h: number;
+  pressure_slope_6h: number;
+  note: string;
+  trajectory: ForecastPoint[];
+  sonic_shift: {
+    bpm_current: number;
+    bpm_in_6h: number;
+    bpm_delta: number;
+    delta: Record<string, number>;
+  };
+}
+
+export interface ThemeItem {
+  id: string;
+  name: string;
+  tagline: string;
+  description?: string;
+  voice?: string;
+  seed_tags?: string[];
+  accent?: string;
+}
+
+export interface GenreItem {
+  id: string;
+  name: string;
+  tags?: string[];
+  width?: number;
+}
+
+export interface TrackItem {
+  id?: string | null;
+  key: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  tags?: string[];
+  duration_ms?: number | null;
+  spotify_uri?: string | null;
+  lastfm_url?: string | null;
+}
+
+export interface ScoredTrack {
+  track: TrackItem;
+  score: number;
+  why: string;
+  provenance?: string;
+  theme_fit?: number;
+  sky_fit?: number;
+  taste_affinity?: number;
+  arc_target?: number;
+}
+
+export interface Playlist {
+  id: string;
+  title: string;
+  subtitle: string;
+  tracks: ScoredTrack[];
+  sky: Record<string, unknown>;
+  sonic_target: Record<string, number>;
+  theme_id: string;
+  genre_id: string;
+  rationale: {
+    headline: string;
+    body: string;
+    sky_reading: string[];
+    sonic_moves: string[];
+    taste_note?: string | null;
+    confidence: number;
+    degraded: string[];
+  };
+  sink: {
+    kind: string;
+    ok: boolean;
+    external_id?: string | null;
+    external_url?: string | null;
+    payload?: string | null;
+    matched?: number;
+    requested?: number;
+    message?: string | null;
+  };
+  created_at?: string;
+  user_id?: string;
+  is_public?: boolean;
+}
+
+export interface StageInitResponse {
+  sky: SkyPayload;
+  forecast: ForecastPayload;
+  geocache: Geocache | null;
+  geocaches: Geocache[];
+  themes: ThemeItem[];
+  genres: GenreItem[];
+  suggested_theme_id: string;
+  playlist: Playlist;
+  rationale: Playlist['rationale'];
+  degraded: string[];
+  signed_in: boolean;
+  cached: boolean;
+  latency_ms: number;
+}
+
+export interface SimulateResponse {
+  sky: Record<string, number>;
+  sky_summary: string;
+  sonic: Record<string, number>;
+  bpm: number;
+  arc: {
+    id: string;
+    name: string;
+    description: string;
+    reason: string;
+    peak_at: number;
+    curve: number[];
+  };
+  attributions: Array<{
+    sky_dim: string;
+    sonic_dim: string;
+    contribution: number;
+    direction: 'up' | 'down';
+    note: string;
+  }>;
+  theme: { id: string; name: string; tagline: string; voice: string };
+  suggested_theme: { id: string; name: string; tagline: string; confidence: number };
+  corridor: { id: string; name: string; width: number };
+  rationale: {
+    headline: string;
+    short_headline: string;
+    body: string;
+    sky_reading: string[];
+    sonic_moves: string[];
+    confidence: number;
+  };
+  elapsed_ms: number;
+}
+
+export interface AudioPreviewResponse {
+  ok: boolean;
+  artist: string;
+  title: string;
+  source: 'itunes' | 'deezer' | 'none';
+  preview_url: string | null;
+  artwork_url: string | null;
+  track_view_url: string | null;
+  duration_ms: number | null;
+  cached: boolean;
+}
+
+export interface AdvisorSuggestion {
+  id: string;
+  title: string;
+  prompt: string;
+  geocache_id: string;
+  badge: string;
+}
+
+export interface AdvisorLiveResponse {
+  reply_text: string;
+  spoken_summary: string;
+  transcript: string;
+  actions_executed: Array<{ tool: string; label: string; detail: string }>;
+  selected_geocache: Geocache | null;
+  selected_theme_id: string | null;
+  selected_genre_id: string | null;
+  forge_result: { playlist: Playlist; degraded: string[] } | null;
+  model_used: string;
+  latency_ms: number;
+}
+
+export interface PairStatusResponse {
+  user_id: string | null;
+  signed_in: boolean;
+  spotify: { connected: boolean; paired: boolean; account: string | null };
+  lastfm: { connected: boolean; paired: boolean; account: string | null };
+}
+
+export interface DataVizDashboard {
+  summary_stats: {
+    total_scrobbles_analyzed: number | null;
+    avg_bpm: number | null;
+    dominant_weather_theme: string | null;
+    dominant_genre: string | null;
+    pressure_sensitivity_index: number | null;
+  };
+  pressure_vs_bpm: Array<{
+    pressure_hpa: number;
+    bpm: number;
+    energy: number;
+    track_title: string;
+    artist: string;
+    theme_id: string;
+  }>;
+  weather_affinity_breakdown: Array<{
+    theme_id: string;
+    theme_name: string;
+    scrobble_count: number;
+    percentage: number;
+    avg_bpm: number | null;
+    top_artist: string | null;
+  }>;
+}
+
+export interface NudgeDiffResponse {
+  user_id: string;
+  samples: number;
+  confidence: number;
+  top_divergences: Array<{
+    sky_dim: string;
+    sonic_dim: string;
+    base: number;
+    delta: number;
+    effective: number;
+  }>;
+  matrix_delta?: number[][];
+}
+
+export interface DataVizQnAResponse {
+  answer_text: string;
+  spoken_summary: string;
+  highlight_section: string;
+  key_metric_badge: string;
+  suggested_followups: string[];
+  generated_sql?: string;
+  model_used: string;
+  latency_ms: number;
+}
+
+export type TokenGetter = () => Promise<string | null>;
+
+class ApiClient {
+  private getToken: TokenGetter = async () => null;
+
+  setTokenGetter(fn: TokenGetter) {
+    this.getToken = fn;
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = new Headers(init.headers);
+    if (!headers.has('Content-Type') && init.body && typeof init.body === 'string') {
+      headers.set('Content-Type', 'application/json');
+    }
+    const token = await this.getToken().catch(() => null);
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const res = await fetch(path, { ...init, headers });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = (await res.json()) as { detail?: string; message?: string };
+        detail = body.detail || body.message || detail;
+      } catch {
+        // ignore non-json errors
+      }
+      throw new Error(detail);
+    }
+    const ctype = res.headers.get('content-type') || '';
+    if (ctype.includes('image/svg+xml') || ctype.includes('text/')) {
+      return (await res.text()) as unknown as T;
+    }
+    return (await res.json()) as T;
+  }
+
+  stageInit(params: {
+    geocacheId?: string | null;
+    themeId?: string | null;
+    genreId?: string | null;
+    scenario?: string | null;
+    length?: number;
+  } = {}): Promise<StageInitResponse> {
+    const q = new URLSearchParams();
+    if (params.geocacheId) q.set('geocache_id', params.geocacheId);
+    if (params.themeId) q.set('theme_id', params.themeId);
+    if (params.genreId) q.set('genre_id', params.genreId);
+    if (params.scenario) q.set('scenario', params.scenario);
+    if (params.length) q.set('length', String(params.length));
+    const qs = q.toString();
+    return this.request<StageInitResponse>(`/api/stage/init${qs ? `?${qs}` : ''}`);
+  }
+
+  simulateSky(body: Record<string, unknown>): Promise<SimulateResponse> {
+    return this.request<SimulateResponse>('/api/sky/simulate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  forge(body: Record<string, unknown>): Promise<{ playlist: Playlist; degraded: string[] }> {
+    return this.request<{ playlist: Playlist; degraded: string[] }>('/api/forge', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  audioPreview(artist: string, title: string): Promise<AudioPreviewResponse> {
+    const q = new URLSearchParams({ artist, title });
+    return this.request<AudioPreviewResponse>(`/api/audio/preview?${q.toString()}`);
+  }
+
+  postcardSvg(body: Record<string, unknown>): Promise<string> {
+    return this.request<string>('/api/lab/postcard.svg', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  recordFeedback(playlistId: string, trackKey: string, signal: 'love' | 'skip'): Promise<{ recorded: boolean }> {
+    return this.request<{ recorded: boolean }>('/api/almanac/feedback', {
+      method: 'POST',
+      body: JSON.stringify({ playlist_id: playlistId, track_key: trackKey, signal }),
+    });
+  }
+
+  advisorSuggestions(): Promise<AdvisorSuggestion[]> {
+    return this.request<AdvisorSuggestion[]>('/api/advisor/suggestions');
+  }
+
+  advisorLive(body: {
+    prompt: string;
+    current_geocache_id?: string | null;
+    current_theme_id?: string | null;
+    current_genre_id?: string | null;
+    auto_forge?: boolean;
+  }): Promise<AdvisorLiveResponse> {
+    return this.request<AdvisorLiveResponse>('/api/advisor/live', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  pairStatus(): Promise<PairStatusResponse> {
+    return this.request<PairStatusResponse>('/api/pair/status');
+  }
+
+  pairLastfmUsername(username: string): Promise<{ ok: boolean; message?: string }> {
+    return this.request<{ ok: boolean; message?: string }>('/api/pair/lastfm/username', {
+      method: 'POST',
+      body: JSON.stringify({ username }),
+    });
+  }
+
+  startSpotifyPair(returnTo: string): Promise<{ authorize_url?: string; url?: string }> {
+    return this.request<{ authorize_url?: string; url?: string }>('/api/pair/spotify/start', {
+      method: 'POST',
+      body: JSON.stringify({ return_to: returnTo }),
+    });
+  }
+
+  disconnectProvider(provider: 'spotify' | 'lastfm'): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/pair/${provider}/disconnect`, {
+      method: 'POST',
+    });
+  }
+
+  almanacHistory(limit = 20): Promise<{ items?: Playlist[]; playlists?: Playlist[] }> {
+    return this.request<{ items?: Playlist[]; playlists?: Playlist[] }>(`/api/almanac/history?limit=${limit}`);
+  }
+
+  almanacNudgeDiff(): Promise<NudgeDiffResponse> {
+    return this.request<NudgeDiffResponse>('/api/almanac/nudge-diff');
+  }
+
+  datavizDashboard(): Promise<DataVizDashboard> {
+    return this.request<DataVizDashboard>('/api/dataviz/dashboard');
+  }
+
+  datavizQna(question: string): Promise<DataVizQnAResponse> {
+    return this.request<DataVizQnAResponse>('/api/dataviz/qna', {
+      method: 'POST',
+      body: JSON.stringify({ question, voice_mode: false }),
+    });
+  }
+
+  telemetrySurface(): Promise<A2uiEnvelope[]> {
+    return this.request<A2uiEnvelope[]>('/api/surfaces/telemetry');
+  }
+}
+
+export const api = new ApiClient();

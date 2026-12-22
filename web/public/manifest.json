@@ -1,0 +1,62 @@
+{
+  "name": "BAROGROOVE — Living Atmospheric Instrument",
+  "short_name": "BAROGROOVE",
+  "description": "Spin the barometer, teleport across world street-art landmarks, and hear how weather derivatives shape your soundtrack.",
+  "start_url": "/?view=stage",
+  "scope": "/",
+  "id": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0B111E",
+  "theme_color": "#0B111E",
+  "lang": "en",
+  "dir": "ltr",
+  "categories": ["music", "weather", "entertainment"],
+  "prefer_related_applications": false,
+  "icons": [
+    { "src": "icons/Icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/Icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/Icon-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/Icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "screenshots": [
+    {
+      "src": "icons/screenshot-wide.png",
+      "sizes": "640x360",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "BAROGROOVE Living Instrument Studio with Barometer Dial & Setlist Deck"
+    },
+    {
+      "src": "icons/screenshot-narrow.png",
+      "sizes": "360x640",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "BAROGROOVE Mobile Studio with 1-Tap Geo-Cache Teleport & Audio Deck"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Stage Instrument",
+      "short_name": "Stage",
+      "description": "Spin the barometer or teleport to a street-art landmark.",
+      "url": "/?view=stage",
+      "icons": [{ "src": "icons/Icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Falling Front Lab",
+      "short_name": "Storm Front",
+      "description": "Simulate a collapsing barometer and hear the shift.",
+      "url": "/?view=stage&scenario=falling",
+      "icons": [{ "src": "icons/Icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Sonic Almanac & QnA",
+      "short_name": "Almanac",
+      "description": "Explore your scrobble archive, 9x7 nudge matrix, and Data QnA.",
+      "url": "/?view=almanac",
+      "icons": [{ "src": "icons/Icon-192.png", "sizes": "192x192" }]
+    }
+  ]
+}

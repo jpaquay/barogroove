@@ -247,7 +247,9 @@ def test_every_raw_component_type_is_registered_in_flutter_catalog():
     """Every component type emitted in raw (MCP) surfaces has a native Dart builder."""
     import re
 
-    catalog_dart = (_ROOT / "frontend" / "lib" / "a2ui" / "catalog.dart").read_text(encoding="utf-8")
+    catalog_dart = (_ROOT / "clients" / "flutter" / "lib" / "a2ui" / "catalog.dart").read_text(
+        encoding="utf-8"
+    )
     registered = set(re.findall(r"'([A-Z][A-Za-z0-9]+)'\s*:", catalog_dart))
 
     missing: dict[str, set[str]] = {}
@@ -258,5 +260,5 @@ def test_every_raw_component_type_is_registered_in_flutter_catalog():
                 missing.setdefault(surface, set()).add(ctype)
 
     assert not missing, (
-        f"Raw MCP surfaces emit component types missing from frontend/lib/a2ui/catalog.dart: {missing}"
+        f"Raw MCP surfaces emit component types missing from clients/flutter/lib/a2ui/catalog.dart: {missing}"
     )

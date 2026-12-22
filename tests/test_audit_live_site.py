@@ -95,7 +95,7 @@ def test_all_green_json_mode(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Cap
     assert payload["base_url"] == "https://bg.netdev.be"
     assert payload["passed"] is True
     assert payload["summary"]["failed"] == 0
-    assert payload["summary"]["total"] == payload["summary"]["passed"] == 12
+    assert payload["summary"]["total"] == payload["summary"]["passed"] == 10
     assert all(check["passed"] for check in payload["checks"])
 
     health_reqs = [req for req in recorded if req.url.path == "/api/healthz"]
@@ -131,8 +131,6 @@ def test_all_green_markdown_mode(monkeypatch: pytest.MonkeyPatch, capsys: pytest
     [
         ("/nd-analytics.js", "public, max-age=31536000, immutable"),
         ("/sw.js", "public, max-age=3600"),
-        ("/boot.js", "no-cache, immutable"),
-        ("/main.dart.js", ""),
     ],
 )
 def test_stale_js_cache_control_fails(

@@ -71,6 +71,8 @@ _OPTIONAL_ROUTERS: list[str] = [
     "backend.app.routes.lab",
     "backend.app.routes.themes",
     "backend.app.routes.forge",
+    "backend.app.routes.stage",
+    "backend.app.routes.audio",
     "backend.app.routes.pairing",
     "backend.app.routes.almanac",
     "backend.app.routes.surfaces",
@@ -188,6 +190,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _mount(app, "backend.app.routes.lab", label="lab")
         _mount(app, "backend.app.routes.themes", label="themes")
         _mount(app, "backend.app.routes.forge", label="forge")
+        _mount(app, "backend.app.routes.stage", label="stage")
+        _mount(app, "backend.app.routes.audio", label="audio")
         _mount(app, "backend.app.routes.pairing", label="pairing")
         _mount(app, "backend.app.routes.almanac", label="almanac")
         _mount(app, "backend.app.routes.surfaces", label="surfaces")

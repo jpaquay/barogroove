@@ -649,8 +649,8 @@ class TestFirebaseJson:
         for key in ("hosting", "firestore", "emulators"):
             assert key in cfg
 
-    def test_serves_the_flutter_web_build(self, cfg: dict) -> None:
-        assert cfg["hosting"]["public"] == "frontend/build/web"
+    def test_serves_the_vite_web_build(self, cfg: dict) -> None:
+        assert cfg["hosting"]["public"] == "web/dist"
 
     def test_api_mcp_and_legacy_rewrite_to_cloud_run_in_europe_west1(self, cfg: dict) -> None:
         rewrites = cfg["hosting"]["rewrites"]
@@ -888,20 +888,18 @@ class TestWorkflowsAndPwaShell:
         assert "pytest tests/evals -q" in ci_yml
 
     def test_pwa_shell_coordinates_cache_prefix_bounds_entries_and_drops_placeholder(self) -> None:
-        web_dir = REPO_ROOT / "frontend" / "web"
-        sw_js = (web_dir / "sw.js").read_text(encoding="utf-8")
-        boot_js = (web_dir / "boot.js").read_text(encoding="utf-8")
+        web_dir = REPO_ROOT / "web"
+        sw_js = (web_dir / "public" / "sw.js").read_text(encoding="utf-8")
         index_html = (web_dir / "index.html").read_text(encoding="utf-8")
 
         assert "CACHE_PREFIX = 'barogroove-pwa-'" in sw_js
-        assert "CACHE_PREFIX = 'barogroove-pwa-'" in boot_js
-        assert "barogroove-pwa-v7" not in boot_js
         assert "MAX_ENTRIES = 120" in sw_js
-        assert "/canvaskit/" in sw_js
+        assert "/assets/" in sw_js
+        assert "canvaskit" not in sw_js
 
         assert "REPLACE_ME_WEB_API_KEY" not in index_html
-        assert 'src="boot.js"' in index_html
-        assert 'src="flutter_bootstrap.js"' in index_html
+        assert "flutter_bootstrap.js" not in index_html
+        assert 'src="/src/main.ts"' in index_html
         assert "nd-analytics.js" in index_html
 
 

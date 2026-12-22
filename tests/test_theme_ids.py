@@ -33,7 +33,7 @@ from app.contracts import (  # noqa: E402
 )
 from app.sonic import themes as sonic_themes  # noqa: E402
 
-MODELS_DART = _ROOT / "frontend" / "lib" / "api" / "models.dart"
+MODELS_DART = _ROOT / "clients" / "flutter" / "lib" / "api" / "models.dart"
 
 
 # --------------------------------------------------------------------------- #

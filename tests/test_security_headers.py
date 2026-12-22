@@ -12,7 +12,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIREBASE_JSON_PATH = REPO_ROOT / "firebase_cfg" / "firebase.json"
 FIRESTORE_RULES_PATH = REPO_ROOT / "firebase_cfg" / "firestore.rules"
-VOICE_IO_WEB_PATH = REPO_ROOT / "frontend" / "lib" / "advisor" / "voice_io_web.dart"
+VOICE_IO_WEB_PATH = REPO_ROOT / "web" / "src" / "lib" / "voice.ts"
 
 
 def _load_firebase_json() -> dict[str, Any]:
@@ -97,7 +97,7 @@ class TestSecurityHeaders:
         assert headers.get("X-Frame-Options") == "DENY"
         assert headers.get("X-Content-Type-Options") == "nosniff"
         assert headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
-        assert headers.get("Cross-Origin-Opener-Policy") == "same-origin-allow-popups"
+        assert headers.get("Cross-Origin-Opener-Policy") == "unsafe-none"
 
     def test_permissions_policy_matches_frontend_capabilities(self, headers: dict[str, str]) -> None:
         policy = _parse_permissions_policy(headers.get("Permissions-Policy", ""))
@@ -118,11 +118,7 @@ class TestSecurityHeaders:
         [
             "/",
             "/index.html",
-            "/flutter_service_worker.js",
-            "/main.dart.js",
-            "/flutter_bootstrap.js",
             "/sw.js",
-            "/boot.js",
             "/nd-analytics.js",
             "/version.json",
             "/manifest.json",
@@ -176,7 +172,7 @@ class TestContentSecurityPolicy:
     def test_script_src_disallows_unsafe_eval_and_wildcards(self, csp: dict[str, list[str]]) -> None:
         script_src = csp.get("script-src", [])
         assert "'self'" in script_src
-        assert "'wasm-unsafe-eval'" in script_src
+        assert "'wasm-unsafe-eval'" not in script_src
         assert "'unsafe-eval'" not in script_src
         assert "*" not in script_src
         assert "https:" not in script_src
@@ -208,6 +204,7 @@ class TestContentSecurityPolicy:
         assert "https:" not in media_src, "media-src must not allow bare https: wildcard"
         assert "*" not in media_src
         assert "'self'" in media_src
+        assert "https://*.dzcdn.net" in media_src
 
     def test_connect_src_is_scoped_without_broad_googleapis_or_rtdb_wildcards(
         self, csp: dict[str, list[str]]

@@ -105,7 +105,7 @@ Usage:
 Options:
   --project ID     Target GCP project. Defaults to $BG_GCP_PROJECT, then to the
                    active gcloud config value.
-  --build-web      Compile Flutter Web (--release --no-wasm-dry-run) in parallel
+  --build-web      Build the Vite/Svelte web bundle (npm run build) in parallel
                    with Cloud Build so both complete simultaneously.
   --fast           Fast path: skip API/IAM/Secret Manager reconciliation when
                    infrastructure is already provisioned.
@@ -653,8 +653,8 @@ build_and_deploy() {
 # 6. Firebase Hosting, rules and indexes
 #
 # Run from firebase_cfg/, where firebase.json lives. `public` in that file is
-# "frontend/build/web", relative to firebase.json -- so the Flutter build must
-# already exist. Check rather than deploy an empty site over a working one.
+# "web/dist", relative to firebase.json -- so the Vite build must already
+# exist. Check rather than deploy an empty site over a working one.
 # -----------------------------------------------------------------------------
 
 deploy_hosting() {
@@ -665,10 +665,10 @@ deploy_hosting() {
 
   step "Firebase Hosting + Firestore rules/indexes"
 
-  local web_build="${REPO_ROOT}/frontend/build/web"
+  local web_build="${REPO_ROOT}/web/dist"
   if [[ ! -f "${web_build}/index.html" ]]; then
-    warn "no Flutter web build at ${web_build}"
-    warn "build it first:  (cd frontend && flutter build web --release)"
+    warn "no Vite web build at ${web_build}"
+    warn "build it first:  (cd web && npm ci && npm run build)"
     warn "deploying rules and indexes only"
     run firebase deploy \
       --only firestore:rules,firestore:indexes \
@@ -681,16 +681,14 @@ deploy_hosting() {
 
   ok "found web build at ${web_build}"
   if [[ "${DRY_RUN}" != "true" ]]; then
-    local bust_tag web_api_key
-    bust_tag="$(date -u +%Y%m%d%H%M%S)"
+    local web_api_key
     web_api_key="${BG_FIREBASE_WEB_API_KEY:-}"
     if [[ -z "${web_api_key}" ]]; then
       web_api_key="$(gcloud secrets versions access latest --secret=barogroove-firebase-web-api-key --project="${PROJECT_ID}" 2>/dev/null || true)"
     fi
-    info "injecting Firebase Web SDK config and cache-busting tag (?v=${bust_tag}) into web build"
-    firebase apps:sdkconfig web --json --project "${PROJECT_ID}" 2>/dev/null | PROJECT_ID="${PROJECT_ID}" BUST_TAG="${bust_tag}" WEB_API_KEY="${web_api_key}" python3 -c '
+    info "injecting Firebase Web SDK config into ${web_build}/index.html"
+    firebase apps:sdkconfig web --json --project "${PROJECT_ID}" 2>/dev/null | PROJECT_ID="${PROJECT_ID}" WEB_API_KEY="${web_api_key}" python3 -c '
 import json, os, re, sys, pathlib
-bust = os.environ.get("BUST_TAG", "1")
 sm_api_key = os.environ.get("WEB_API_KEY", "").strip()
 proj_id = os.environ.get("PROJECT_ID", "").strip()
 try:
@@ -699,39 +697,29 @@ try:
 except Exception:
     cfg = {}
 api_key = sm_api_key or cfg.get("apiKey", "")
-replacements = {
-    "REPLACE_ME_WEB_API_KEY": api_key,
-    "REPLACE_ME_WEB_APP_ID": cfg.get("appId", ""),
-    "REPLACE_ME_SENDER_ID": cfg.get("messagingSenderId", ""),
-    "REPLACE_ME_PROJECT_ID.firebaseapp.com": cfg.get("authDomain", f"{proj_id}.firebaseapp.com" if proj_id else ""),
-    "REPLACE_ME_PROJECT_ID.appspot.com": cfg.get("storageBucket", f"{proj_id}.firebasestorage.app" if proj_id else ""),
-    "REPLACE_ME_PROJECT_ID": cfg.get("projectId", proj_id),
-}
-for rel in ("frontend/build/web/main.dart.js", "frontend/build/web/index.html"):
-    p = pathlib.Path(rel)
-    if p.is_file():
-        text = p.read_text(encoding="utf-8")
-        if rel.endswith("main.dart.js"):
-            text = re.sub(r"s=B\.c\.[a-zA-Z0-9_]+\([^?]+\?2:4", "s=4", text)
-            text = text.replace("\"http://localhost:8000\"", "window.location.origin")
-        if replacements["REPLACE_ME_WEB_API_KEY"]:
-            for k, v in replacements.items():
-                if v:
-                    text = text.replace(k, v)
-        if rel.endswith("index.html"):
-            text = re.sub(r"src=\"boot\.js(?:\?v=[^\"]*)?\"", f"src=\"boot.js?v={bust}\"", text)
-            text = re.sub(r"src=\"flutter_bootstrap\.js(?:\?v=[^\"]*)?\"", f"src=\"flutter_bootstrap.js?v={bust}\"", text)
-        p.write_text(text, encoding="utf-8")
-
-fb = pathlib.Path("frontend/build/web/flutter_bootstrap.js")
-if fb.is_file():
-    t = fb.read_text(encoding="utf-8")
-    t = re.sub(r"\"mainJsPath\":\"main\.dart\.js(?:\?v=[^\"]*)?\"", f"\"mainJsPath\":\"main.dart.js?v={bust}\"", t)
-    fb.write_text(t, encoding="utf-8")
+if api_key and proj_id:
+    payload = json.dumps({
+        "apiKey": api_key,
+        "authDomain": cfg.get("authDomain", f"{proj_id}.firebaseapp.com"),
+        "projectId": cfg.get("projectId", proj_id),
+        "storageBucket": cfg.get("storageBucket", f"{proj_id}.firebasestorage.app"),
+        "messagingSenderId": cfg.get("messagingSenderId", ""),
+        "appId": cfg.get("appId", ""),
+    })
+    idx = pathlib.Path("web/dist/index.html")
+    if idx.is_file():
+        text = idx.read_text(encoding="utf-8")
+        text = re.sub(
+            r"<script id=\"bg-firebase-cfg\" type=\"application/json\">.*?</script>",
+            f"<script id=\"bg-firebase-cfg\" type=\"application/json\">{payload}</script>",
+            text,
+            flags=re.DOTALL,
+        )
+        idx.write_text(text, encoding="utf-8")
 ' || true
     unset web_api_key
   fi
-  ln -sfn ../frontend "${REPO_ROOT}/firebase_cfg/frontend"
+  ln -sfn ../web "${REPO_ROOT}/firebase_cfg/web"
   run firebase deploy \
     --only "hosting:${HOSTING_SITE},firestore:rules,firestore:indexes" \
     --project "${PROJECT_ID}" \
@@ -793,16 +781,11 @@ main() {
   preflight
 
   if [[ "${BUILD_WEB}" == "true" ]]; then
-    step "Parallel Flutter Web Build (background)"
-    local build_api_key=""
-    build_api_key="$(gcloud secrets versions access latest --secret=barogroove-firebase-web-api-key --project="${PROJECT_ID}" 2>/dev/null || true)"
-    local flutter_bin=""
-    flutter_bin="${FLUTTER_BIN:-$(command -v flutter 2>/dev/null || echo "${HOME}/flutter/bin/flutter")}"
-    info "spawning 'flutter build web --release --no-wasm-dry-run --pwa-strategy=none' in background..."
-    (cd "${REPO_ROOT}/frontend" && "${flutter_bin}" build web --release --no-wasm-dry-run --pwa-strategy=none --dart-define="BG_FIREBASE_WEB_API_KEY=${build_api_key}" >/tmp/barogroove_flutter_build.log 2>&1) &
-    unset build_api_key
+    step "Parallel Svelte Web Build (background)"
+    info "spawning 'npm run build' in ${REPO_ROOT}/web..."
+    (cd "${REPO_ROOT}/web" && npm ci --no-audit --no-fund >/tmp/barogroove_web_build.log 2>&1 && npm run build >>/tmp/barogroove_web_build.log 2>&1) &
     FLUTTER_BUILD_PID="$!"
-    info "Flutter build running concurrently (PID ${FLUTTER_BUILD_PID})"
+    info "Web build running concurrently (PID ${FLUTTER_BUILD_PID})"
   fi
 
   if [[ "${FAST_DEPLOY}" == "true" ]]; then
@@ -818,12 +801,12 @@ main() {
   build_and_deploy
 
   if [[ -n "${FLUTTER_BUILD_PID}" ]]; then
-    step "Waiting for parallel Flutter Web build to complete..."
+    step "Waiting for parallel Web build to complete..."
     if wait "${FLUTTER_BUILD_PID}"; then
-      ok "parallel Flutter Web build succeeded"
+      ok "parallel Web build succeeded"
     else
-      cat /tmp/barogroove_flutter_build.log >&2 || true
-      die "parallel Flutter Web build failed"
+      cat /tmp/barogroove_web_build.log >&2 || true
+      die "parallel Web build failed"
     fi
   fi
 

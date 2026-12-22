@@ -321,6 +321,7 @@ async def gather_candidates(
     taste: TasteVector | None = None,
     limit: int = 400,
     ledger: DegradationLedger | None = None,
+    allow_seed_fallback: bool = False,
 ) -> list[Candidate]:
     """Assemble the candidate pool. Never raises; degrades and notes instead."""
 
@@ -442,6 +443,27 @@ async def gather_candidates(
                 )
             elif len(pool) < POOL_TUNING["starvation_floor"]:
                 ledger.note("candidates", f"thin candidate pool ({len(pool)} records)")
+
+    if not pool and allow_seed_fallback:
+        from ..lastfm.offline import OfflineOracle  # noqa: PLC0415
+
+        if not isinstance(oracle, OfflineOracle):
+            fallback_pool = await gather_candidates(
+                oracle=OfflineOracle(),
+                theme=theme,
+                corridor=corridor,
+                taste=taste_vec,
+                limit=limit,
+                ledger=None,
+                allow_seed_fallback=False,
+            )
+            if fallback_pool:
+                if ledger is not None:
+                    ledger.note(
+                        "candidates",
+                        "upstream oracle returned empty; fell back to curated offline seed corpus",
+                    )
+                return fallback_pool
 
     if not pool and ledger is not None:
         ledger.note("candidates", "candidate pool empty; oracle returned nothing usable")

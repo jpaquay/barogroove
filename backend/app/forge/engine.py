@@ -463,12 +463,14 @@ class PlaylistForge:
         oracle: Any,
         sinks: Any,
         almanac: Any,
+        allow_seed_fallback: bool = False,
     ) -> None:
         self._settings = settings
         self._weather = weather
         self._oracle = oracle
         self._sinks = list(sinks or []) if not hasattr(sinks, "kind") else [sinks]
         self._almanac = almanac
+        self._allow_seed_fallback = bool(allow_seed_fallback)
 
     # -- stages ---------------------------------------------------------
 
@@ -660,6 +662,7 @@ class PlaylistForge:
                 taste=taste,
                 limit=limit,
                 ledger=ledger,
+                allow_seed_fallback=self._allow_seed_fallback,
             )
         except Exception as exc:  # noqa: BLE001 - gather is already defensive; belt and braces
             ledger.note("candidates", f"pool assembly failed ({exc})")

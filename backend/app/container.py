@@ -146,6 +146,7 @@ class Container:
                 oracle=self.oracle(),
                 sinks=self.sinks(),
                 almanac=self.almanac(),
+                allow_seed_fallback=True,
             )
         return self._cache["forge"]
 

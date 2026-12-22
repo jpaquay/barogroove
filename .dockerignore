@@ -26,6 +26,8 @@ htmlcov/
 .firebase/
 firebase_cfg/
 frontend/
+clients/
+web/
 tests/
 docs/
 deploy/

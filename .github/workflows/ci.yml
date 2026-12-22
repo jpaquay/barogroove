@@ -68,7 +68,7 @@ jobs:
           BG_WEATHER_OFFLINE: "1"
         run: |
           python -m scripts.gen_a2ui_fixtures
-          git diff --exit-code frontend/test/fixtures/a2ui_surfaces.json
+          git diff --exit-code clients/flutter/test/fixtures/a2ui_surfaces.json
 
       - name: Eval Flywheel
         env:
@@ -155,40 +155,49 @@ jobs:
           fi
           echo "No caller-supplied identity fields in the MCP manifest."
 
-  frontend:
-    name: Flutter build
+  web:
+    name: Svelte Web Studio build & budget
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: subosito/flutter-action@v2
+      - uses: actions/setup-node@v4
         with:
-          # PINNED, not `channel: stable`. A floating channel means a Flutter
-          # release can break this build with no commit of ours, and the
-          # breakage lands on whoever pushes next rather than on whoever
-          # changed something. 3.47.3 (Dart 3.13.3) is the version this tree is
-          # verified against -- notably, firebase_core_web 3.11.0 declares
-          # `sdk: ^3.6.0` but actually needs the `isA` js_interop extension
-          # that only exists in much newer Dart, so an older SDK fails to
-          # compile with a misleading error. Bump deliberately.
-          flutter-version: 3.47.3
-          channel: stable
-          cache: true
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
-      - name: Dependencies
-        working-directory: frontend
-        run: flutter pub get
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
 
-      - name: Analyze
-        working-directory: frontend
-        run: flutter analyze
+      - name: Typecheck
+        working-directory: web
+        run: npm run check
 
-      - name: Test
-        working-directory: frontend
-        run: flutter test
+      - name: Unit tests
+        working-directory: web
+        run: npm run test
 
-      - name: Build web
-        working-directory: frontend
-        run: flutter build web --release
+      - name: Build production bundle
+        working-directory: web
+        run: npm run build
+
+      - name: Bundle budget gate (<= 120 KB entry gzip, 0 WASM)
+        working-directory: web
+        run: |
+          python3 - <<'PYEOF'
+          import gzip, pathlib, sys
+          dist = pathlib.Path("dist")
+          wasm = list(dist.rglob("*.wasm"))
+          assert not wasm, f"Unexpected WASM payloads: {wasm}"
+          entry_gz = sum(
+              len(gzip.compress(p.read_bytes(), compresslevel=9))
+              for p in (dist / "assets").glob("index-*")
+              if p.is_file()
+          )
+          print(f"Initial entry JS+CSS gzip = {entry_gz} bytes ({entry_gz/1024:.2f} KB)")
+          assert entry_gz <= 122880, f"Initial entry exceeded 120 KB gzip: {entry_gz}"
+          PYEOF

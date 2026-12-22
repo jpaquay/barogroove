@@ -71,7 +71,7 @@ from backend.app.routes.surfaces import _to_flutter_a2ui  # noqa: E402
 #: Where the generated payloads live. Under ``frontend/test`` rather than
 #: ``frontend/a2ui`` because this is a test artefact, not a published contract
 #: -- ``catalog.json`` is the published contract and it lives next door.
-FIXTURE_PATH = _ROOT / "frontend" / "test" / "fixtures" / "a2ui_surfaces.json"
+FIXTURE_PATH = _ROOT / "clients" / "flutter" / "test" / "fixtures" / "a2ui_surfaces.json"
 
 _FROZEN = datetime(2026, 3, 14, 17, 5, tzinfo=UTC)
 _BRUSSELS = Coordinates(latitude=50.8503, longitude=4.3517, label="Brussels")

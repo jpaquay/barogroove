@@ -236,7 +236,7 @@ class TestFrontendTenancyAuditFinding12Resolved:
     """Verify Finding 12 ('demo' fallback in models.dart) is permanently closed."""
 
     def test_models_dart_has_no_demo_user_id_fallback(self) -> None:
-        models_dart = (REPO_ROOT / "frontend/lib/api/models.dart").read_text(encoding="utf-8")
+        models_dart = (REPO_ROOT / "clients/flutter/lib/api/models.dart").read_text(encoding="utf-8")
         assert "asStringOrNull(json['user_id']) ?? 'demo'" not in models_dart
         assert "asStringOrNull(json['user_id']) ?? ''" in models_dart
 

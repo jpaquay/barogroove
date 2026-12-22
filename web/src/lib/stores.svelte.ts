@@ -1,0 +1,414 @@
+import {
+  api,
+  type ForecastPayload,
+  type Geocache,
+  type GenreItem,
+  type PairStatusResponse,
+  type Playlist,
+  type SimulateResponse,
+  type SkyPayload,
+  type ThemeItem,
+} from './api';
+import { getIdTokenOrNull, subscribeAuth, type AuthSnapshot } from './firebaseAuth';
+import { LOCALES, normalizeLocale, type LocaleCode, type Strings } from './l10n';
+import { previewPlayer } from './audio/player';
+import { barometerDetentBucket, skySynth } from './audio/skySynth';
+
+export type ActiveView = 'stage' | 'almanac' | 'ops';
+export type ThemePreference = 'system' | 'dark' | 'light';
+
+export interface SavedOfflineDeck {
+  id: string;
+  title: string;
+  theme_id: string;
+  genre_id: string;
+  saved_at: string;
+  tracks: Array<{ title: string; artist: string; why: string }>;
+}
+
+const OFFLINE_DECKS_KEY = 'barogroove.offline_decks.v1';
+const LOCALE_KEY = 'barogroove.locale.v1';
+const THEME_PREF_KEY = 'barogroove.theme.v1';
+
+export function resolveInitialRoute(loc: Location): {
+  view: ActiveView;
+  scenario: string | null;
+  geocacheId: string | null;
+} {
+  if (loc.pathname.startsWith('/ops')) {
+    return { view: 'ops', scenario: null, geocacheId: null };
+  }
+  const q = new URLSearchParams(loc.search);
+  const rawView = (q.get('view') || q.get('screen') || '').trim().toLowerCase();
+  const view: ActiveView =
+    rawView === 'almanac' || rawView === 'dataviz' ? 'almanac' : 'stage';
+
+  const rawScenario = (q.get('scenario') || '').trim().toLowerCase();
+  const scenarioMap: Record<string, string> = {
+    falling: 'front_collapse',
+    front_collapse: 'front_collapse',
+    'front-collapse': 'front_collapse',
+    rising: 'ridge_building',
+    ridge_building: 'ridge_building',
+    'ridge-building': 'ridge_building',
+    steady: 'flat_grey',
+    flat_grey: 'flat_grey',
+    'flat-grey': 'flat_grey',
+    heatwave_evening: 'heatwave_evening',
+    'heatwave-evening': 'heatwave_evening',
+    first_frost: 'first_frost',
+    'first-frost': 'first_frost',
+  };
+  const scenario = scenarioMap[rawScenario] ?? null;
+  const geocacheId = q.get('geocache') || q.get('geocache_id') || null;
+  return { view, scenario, geocacheId };
+}
+
+class BarogrooveStore {
+  view = $state<ActiveView>('stage');
+  settingsOpen = $state(false);
+  advisorOpen = $state(false);
+  loadingStage = $state(true);
+  forging = $state(false);
+  simulating = $state(false);
+  errorBanner = $state<string | null>(null);
+
+  locale = $state<LocaleCode>('en');
+  themePref = $state<ThemePreference>('system');
+  skyAudioEnabled = $state(false);
+  hapticsEnabled = $state(true);
+
+  sky = $state<SkyPayload | null>(null);
+  forecast = $state<ForecastPayload | null>(null);
+  geocache = $state<Geocache | null>(null);
+  geocaches = $state<Geocache[]>([]);
+  themes = $state<ThemeItem[]>([]);
+  genres = $state<GenreItem[]>([]);
+  suggestedThemeId = $state<string>('petrichor');
+
+  selectedThemeId = $state<string>('petrichor');
+  selectedGenreId = $state<string>('any');
+  activeScenario = $state<string | null>(null);
+
+  // Interactive barometer + timed setlist state
+  skySliders = $state<Record<string, number>>({
+    pressure_trend_6h: 0,
+    pressure_norm_deviation: 0,
+    temp_norm_deviation: 0,
+    sun_elevation: 0.2,
+    golden_hour_proximity: 0,
+    gust_variance: 0.2,
+    cloud_depth: 0.5,
+    precip_intensity: 0,
+    daylight_delta: 0,
+  });
+  simResult = $state<SimulateResponse | null>(null);
+  durationMin = $state<number | null>(null);
+  frontEtaMin = $state<number | null>(null);
+
+  playlist = $state<Playlist | null>(null);
+  feedbackMap = $state<Record<string, 'love' | 'skip'>>({});
+  offlineDecks = $state<SavedOfflineDeck[]>([]);
+
+  auth = $state<AuthSnapshot>({
+    uid: null,
+    email: null,
+    displayName: null,
+    photoURL: null,
+    configured: false,
+  });
+  pairStatus = $state<PairStatusResponse | null>(null);
+
+  private simTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastBucket = 3;
+
+  t = $derived<Strings>(LOCALES[this.locale]);
+
+  init(): void {
+    if (typeof window === 'undefined') return;
+
+    this.locale = normalizeLocale(localStorage.getItem(LOCALE_KEY) || navigator.language);
+    const savedTheme = localStorage.getItem(THEME_PREF_KEY) as ThemePreference | null;
+    if (savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'system') {
+      this.setThemePref(savedTheme);
+    }
+    this.loadOfflineDecks();
+
+    const route = resolveInitialRoute(window.location);
+    this.view = route.view;
+    this.activeScenario = route.scenario;
+
+    api.setTokenGetter(getIdTokenOrNull);
+    void subscribeAuth((snap) => {
+      const wasSignedIn = Boolean(this.auth.uid);
+      this.auth = snap;
+      if (snap.uid && !wasSignedIn) {
+        void this.refreshPairStatus();
+      } else if (!snap.uid) {
+        this.pairStatus = null;
+      }
+    });
+
+    void this.bootstrapStage({
+      geocacheId: route.geocacheId,
+      scenario: route.scenario,
+    });
+  }
+
+  setLocale(next: LocaleCode): void {
+    this.locale = next;
+    try {
+      localStorage.setItem(LOCALE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  setThemePref(next: ThemePreference): void {
+    this.themePref = next;
+    if (typeof document !== 'undefined') {
+      if (next === 'system') {
+        document.documentElement.removeAttribute('data-theme');
+      } else {
+        document.documentElement.setAttribute('data-theme', next);
+      }
+    }
+    try {
+      localStorage.setItem(THEME_PREF_KEY, next);
+    } catch {
+      // ignore
+    }
+  }
+
+  async toggleSkyAudio(): Promise<void> {
+    const next = !this.skyAudioEnabled;
+    const active = await skySynth.setEnabled(next, this.skySliders);
+    this.skyAudioEnabled = active;
+  }
+
+  navigate(next: ActiveView): void {
+    this.view = next;
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (next === 'ops') {
+        url.pathname = '/ops';
+        url.search = '';
+      } else {
+        url.pathname = '/';
+        url.searchParams.set('view', next);
+      }
+      window.history.replaceState({}, '', url.toString());
+    }
+  }
+
+  async bootstrapStage(opts: {
+    geocacheId?: string | null;
+    themeId?: string | null;
+    genreId?: string | null;
+    scenario?: string | null;
+  } = {}): Promise<void> {
+    this.loadingStage = true;
+    this.errorBanner = null;
+    try {
+      const data = await api.stageInit({
+        geocacheId: opts.geocacheId,
+        themeId: opts.themeId,
+        genreId: opts.genreId || this.selectedGenreId,
+        scenario: opts.scenario,
+        length: 12,
+      });
+      this.sky = data.sky;
+      this.forecast = data.forecast;
+      this.geocache = data.geocache;
+      this.geocaches = data.geocaches;
+      this.themes = data.themes;
+      this.genres = data.genres;
+      this.suggestedThemeId = data.suggested_theme_id;
+      this.selectedThemeId = data.playlist?.theme_id || data.suggested_theme_id;
+      this.selectedGenreId = data.playlist?.genre_id || 'any';
+      this.skySliders = { ...data.sky.vector };
+      this.lastBucket = barometerDetentBucket((this.skySliders.pressure_trend_6h ?? 0) * 10);
+      this.playlist = data.playlist;
+      previewPlayer.setPlaylist(data.playlist?.tracks || []);
+      skySynth.updateSky(this.skySliders);
+    } catch (err) {
+      this.errorBanner = err instanceof Error ? err.message : 'Unable to reach stage service';
+    } finally {
+      this.loadingStage = false;
+    }
+  }
+
+  async teleportRandom(): Promise<void> {
+    if (this.geocaches.length === 0) {
+      await this.bootstrapStage({ geocacheId: 'random' });
+      return;
+    }
+    const pool = this.geocaches.filter((g) => g.id !== this.geocache?.id);
+    const pick = pool[Math.floor(Math.random() * pool.length)] || this.geocaches[0];
+    await this.selectGeocache(pick.id);
+  }
+
+  async selectGeocache(id: string): Promise<void> {
+    this.activeScenario = null;
+    await this.bootstrapStage({
+      geocacheId: id,
+      themeId: null,
+      genreId: this.selectedGenreId,
+    });
+  }
+
+  updatePressureTrend(normValue: number): void {
+    const clamped = Math.max(-1, Math.min(1, normValue));
+    const hpa = clamped * 10;
+    const bucket = barometerDetentBucket(hpa);
+    if (bucket !== this.lastBucket) {
+      this.lastBucket = bucket;
+      skySynth.playDetentClick(bucket);
+      if (this.hapticsEnabled && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        try {
+          navigator.vibrate(8);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.skySliders = { ...this.skySliders, pressure_trend_6h: clamped };
+    skySynth.updateSky(this.skySliders);
+    this.scheduleSimulate();
+  }
+
+  async applyScenario(scenario: string): Promise<void> {
+    this.activeScenario = scenario;
+    this.simulating = true;
+    try {
+      const sim = await api.simulateSky({
+        scenario,
+        theme_id: this.selectedThemeId,
+        genre_id: this.selectedGenreId,
+        length: 12,
+      });
+      this.simResult = sim;
+      this.skySliders = { ...sim.sky };
+      this.lastBucket = barometerDetentBucket((sim.sky.pressure_trend_6h ?? 0) * 10);
+      skySynth.updateSky(this.skySliders);
+    } catch (err) {
+      this.errorBanner = err instanceof Error ? err.message : 'Simulation failed';
+    } finally {
+      this.simulating = false;
+    }
+  }
+
+  private scheduleSimulate(): void {
+    if (this.simTimer) clearTimeout(this.simTimer);
+    this.simTimer = setTimeout(() => {
+      void this.runSimulateNow();
+    }, 60);
+  }
+
+  async runSimulateNow(): Promise<void> {
+    this.simulating = true;
+    try {
+      const sim = await api.simulateSky({
+        sky: this.skySliders,
+        theme_id: this.selectedThemeId,
+        genre_id: this.selectedGenreId,
+        length: 12,
+      });
+      this.simResult = sim;
+    } catch {
+      // keep existing readings on transient simulation hiccup
+    } finally {
+      this.simulating = false;
+    }
+  }
+
+  async forgeCurrent(): Promise<void> {
+    this.forging = true;
+    this.errorBanner = null;
+    try {
+      const coords = this.geocache
+        ? { latitude: this.geocache.lat, longitude: this.geocache.lon, label: this.geocache.label }
+        : { latitude: 50.8503, longitude: 4.3517, label: 'Brussels' };
+      const customTrend = Math.max(-6, Math.min(6, (this.skySliders.pressure_trend_6h ?? 0) * 10));
+      const payload: Record<string, unknown> = {
+        coordinates: coords,
+        geocache_id: this.geocache?.id ?? null,
+        theme_id: this.selectedThemeId,
+        genre_id: this.selectedGenreId,
+        length: 14,
+        sink: this.auth.uid ? 'auto' : 'm3u',
+        custom_trend_hpa: customTrend,
+      };
+      if (this.durationMin !== null) payload.duration_min = this.durationMin;
+      if (this.frontEtaMin !== null) payload.front_eta_min = this.frontEtaMin;
+
+      const res = await api.forge(payload);
+      this.playlist = res.playlist;
+      previewPlayer.setPlaylist(res.playlist.tracks || []);
+    } catch (err) {
+      this.errorBanner = err instanceof Error ? err.message : 'Forge failed';
+    } finally {
+      this.forging = false;
+    }
+  }
+
+  async voteTrack(trackKey: string, signal: 'love' | 'skip'): Promise<void> {
+    this.feedbackMap = { ...this.feedbackMap, [trackKey]: signal };
+    if (!this.playlist || !this.auth.uid) return;
+    try {
+      await api.recordFeedback(this.playlist.id, trackKey, signal);
+    } catch {
+      // local state kept; ignore if offline
+    }
+  }
+
+  async refreshPairStatus(): Promise<void> {
+    try {
+      this.pairStatus = await api.pairStatus();
+    } catch {
+      // ignore
+    }
+  }
+
+  private loadOfflineDecks(): void {
+    try {
+      const raw = localStorage.getItem(OFFLINE_DECKS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) this.offlineDecks = parsed;
+      }
+    } catch {
+      this.offlineDecks = [];
+    }
+  }
+
+  saveCurrentOffline(): void {
+    if (!this.playlist) return;
+    const item: SavedOfflineDeck = {
+      id: this.playlist.id,
+      title: this.playlist.title,
+      theme_id: this.playlist.theme_id,
+      genre_id: this.playlist.genre_id,
+      saved_at: new Date().toISOString(),
+      tracks: this.playlist.tracks.map((st) => ({
+        title: st.track.title,
+        artist: st.track.artist,
+        why: st.why,
+      })),
+    };
+    const next = [item, ...this.offlineDecks.filter((d) => d.id !== item.id)].slice(0, 12);
+    this.offlineDecks = next;
+    try {
+      localStorage.setItem(OFFLINE_DECKS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  }
+
+  isCurrentSavedOffline(): boolean {
+    if (!this.playlist) return false;
+    return this.offlineDecks.some((d) => d.id === this.playlist?.id);
+  }
+}
+
+export const bgStore = new BarogrooveStore();

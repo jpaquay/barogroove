@@ -1,6 +1,6 @@
 # Security Policy
 
-We take the security of **`myshippedpy`** and its associated services seriously. This document outlines supported versions, baseline security practices, and how to report vulnerabilities responsibly.
+We take the security of **`barogroove`** and its associated services seriously. This document outlines supported versions, baseline security practices, and how to report vulnerabilities responsibly.
 
 ---
 
@@ -8,7 +8,7 @@ We take the security of **`myshippedpy`** and its associated services seriously.
 
 | Branch / Version | Supported |
 | :--- | :---: |
-| `master` (latest) | ✅ Yes |
+| `main` (latest) | ✅ Yes |
 | Older commits / tags | ❌ No |
 
 ---
@@ -27,7 +27,7 @@ If you discover a security vulnerability in this repository:
 
 1. **Do NOT open a public GitHub issue.**
 2. Report it privately using GitHub Private Vulnerability Reporting:  
-   👉 **https://github.com/jpaquay/myshippedpy/security/advisories/new**
+   👉 **https://github.com/jpaquay/barogroove/security/advisories/new**
 3. Alternatively, reach out directly to **Jerome CG Paquay (`@jpaquay`)** via the contact channels on [web3.netdev.be](https://web3.netdev.be/).
 4. Please include:
    - Description of the vulnerability and potential impact.
@@ -39,5 +39,5 @@ If you discover a security vulnerability in this repository:
 ## Response & Disclosure Policy
 
 - **Acknowledgement:** We aim to acknowledge vulnerability reports within **48 hours**.
-- **Remediation:** Confirmed vulnerabilities are prioritized and patched on `master` as quickly as possible.
+- **Remediation:** Confirmed vulnerabilities are prioritized and patched on `main` as quickly as possible.
 - **Disclosure:** Please allow reasonable time for remediation before any public disclosure.
