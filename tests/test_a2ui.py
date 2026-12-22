@@ -40,7 +40,7 @@ from app.contracts import (  # noqa: E402
     Track,
 )
 
-CATALOG_JSON_PATH = _ROOT / "frontend" / "a2ui" / "catalog.json"
+CATALOG_JSON_PATH = _ROOT / "clients" / "flutter" / "a2ui" / "catalog.json"
 
 _MISSING = object()
 
