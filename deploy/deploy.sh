@@ -635,18 +635,7 @@ build_and_deploy() {
       --role="roles/run.invoker" \
       --quiet >/dev/null
   fi
-  for iam_user in "operator@example.com" "owner@example.com" "cloud-admin@example.com" "maintainer@example.com" "member1@example.com" "member2@example.com" "member3@example.com"; do
-    if ! printf '%s' "${run_policy}" | grep -q "user:${iam_user}"; then
-      info "granting roles/run.invoker to user:${iam_user}"
-      run gcloud run services add-iam-policy-binding "${SERVICE}" \
-        --region "${REGION}" \
-        --project "${PROJECT_ID}" \
-        --member="user:${iam_user}" \
-        --role="roles/run.invoker" \
-        --quiet >/dev/null
-    fi
-  done
-  ok "invoker bindings set (7 IAM users + Firebase Hosting proxy)"
+  ok "invoker binding set (Firebase Hosting proxy)"
 }
 
 # -----------------------------------------------------------------------------
@@ -687,12 +676,20 @@ deploy_hosting() {
       web_api_key="$(gcloud secrets versions access latest --secret=barogroove-firebase-web-api-key --project="${PROJECT_ID}" 2>/dev/null || true)"
     fi
     info "injecting Firebase Web SDK config into ${web_build}/index.html"
-    firebase apps:sdkconfig web --json --project "${PROJECT_ID}" 2>/dev/null | PROJECT_ID="${PROJECT_ID}" WEB_API_KEY="${web_api_key}" python3 -c '
+    local sdk_args=("apps:sdkconfig" "WEB")
+    if [[ -n "${BG_FIREBASE_WEB_APP_ID:-}" ]]; then
+      sdk_args+=("${BG_FIREBASE_WEB_APP_ID}")
+    fi
+    sdk_args+=("--project" "${PROJECT_ID}")
+    firebase "${sdk_args[@]}" 2>/dev/null | PROJECT_ID="${PROJECT_ID}" WEB_API_KEY="${web_api_key}" python3 -c '
 import json, os, re, sys, pathlib
 sm_api_key = os.environ.get("WEB_API_KEY", "").strip()
 proj_id = os.environ.get("PROJECT_ID", "").strip()
+raw_text = sys.stdin.read()
+start = raw_text.find("{")
+end = raw_text.rfind("}")
 try:
-    raw = json.load(sys.stdin)
+    raw = json.loads(raw_text[start:end + 1]) if start != -1 and end != -1 else {}
     cfg = (raw.get("result") or {}).get("sdkConfig") or raw
 except Exception:
     cfg = {}
@@ -725,6 +722,7 @@ if api_key and proj_id:
     --project "${PROJECT_ID}" \
     --config "${REPO_ROOT}/firebase_cfg/firebase.json" \
     --non-interactive
+  rm -f "${REPO_ROOT}/firebase_cfg/web"
 
   ok "hosting, rules and indexes deployed"
   info "custom domain ${PUBLIC_HOST} must be connected once, by hand, in the"

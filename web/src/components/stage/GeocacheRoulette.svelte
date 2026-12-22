@@ -104,9 +104,16 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
+    min-width: 0;
   }
   .geo-select {
-    flex: 1 1 240px;
+    flex: 1 1 220px;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     min-height: 36px;
     padding: 0 10px;
     border-radius: 8px;

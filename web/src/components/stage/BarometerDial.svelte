@@ -29,7 +29,7 @@
 
   // Dial sweep from -135 deg (-10 hPa) to +135 deg (+10 hPa)
   const needleAngleDeg = $derived(Math.max(-135, Math.min(135, trendNorm * 135)));
-  const needleTip = $derived(polarToCartesian(120, 114, 74, needleAngleDeg));
+  const needleTip = $derived(polarToCartesian(120, 114, 62, needleAngleDeg));
 
   function polarToCartesian(cx: number, cy: number, r: number, angleDeg: number) {
     const rad = ((angleDeg - 90) * Math.PI) / 180;
@@ -120,7 +120,7 @@
   <div class="dial-stage">
     <svg
       bind:this={dialSvg}
-      viewBox="0 0 240 210"
+      viewBox="0 0 240 218"
       class="dial-svg"
       role="slider"
       tabindex="0"
@@ -176,10 +176,10 @@
       />
       <circle cx="120" cy="114" r="9" fill="var(--bg-elevated)" stroke="var(--accent-orange)" stroke-width="2.5" />
 
-      <text x="120" y="160" text-anchor="middle" class="dial-readout">
+      <text x="120" y="186" text-anchor="middle" class="dial-readout">
         {hpaDelta >= 0 ? '+' : ''}{hpaDelta.toFixed(1)} hPa/6h
       </text>
-      <text x="120" y="178" text-anchor="middle" class="dial-sub">DRAG DIAL OR SCRUB BELOW</text>
+      <text x="120" y="204" text-anchor="middle" class="dial-sub">DRAG DIAL OR SCRUB BELOW</text>
     </svg>
 
     <div class="dial-controls">
