@@ -32,20 +32,22 @@ Verify the latest `master` commit is green across all workflows before initiatin
 Capture the current live posture with the zero-credential, read-only smoke audit before rolling out:
 
 ```bash
+uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --allow-microphone-self --markdown
+# Strict Permissions-Policy check (requires microphone=()):
 uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --markdown
 # Optional archival artifact:
-uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --json
+uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --allow-microphone-self --json
 ```
 
 The audit verifies:
 
 1. Un-hashed JavaScript `Cache-Control` overrides on `/nd-analytics.js`, `/sw.js`, `/boot.js`, and `/main.dart.js` (must include `no-cache` or `no-store`, and must **not** include `immutable`).
-2. Root `/` security headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Permissions-Policy` containing `microphone=()`, and `Content-Security-Policy` with `object-src 'none'` and `frame-ancestors 'none'`.
-3. `GET /healthz` returns HTTP `200`.
+2. Root `/` security headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Permissions-Policy` containing `microphone=()` by default (or `microphone=(self)` when `--allow-microphone-self` is passed), and `Content-Security-Policy` with `object-src 'none'` and `frame-ancestors 'none'`.
+3. `GET /api/healthz` returns HTTP `200` (matching Firebase Hosting's `/api/**` rewrite; override with `--health-path /healthz` when probing Cloud Run directly).
 4. Anonymous `POST /mcp` returns HTTP `401` (never `200`).
 5. `GET /share/nonexistent-audit-probe` returns HTTP `404` (never SPA HTML `200`).
 
-> **Note on `Permissions-Policy` `microphone`**: As of `HEAD`, `firebase_cfg/firebase.json` and `backend/app/main.py` intentionally emit `microphone=(self)` to support Advisor voice input (`frontend/lib/advisor/voice_io_web.dart`; see [`docs/SECURITY_HARDENING.md`](./SECURITY_HARDENING.md) Section 1.1). `scripts/audit_live_site.py` strictly checks for `microphone=()`, so expect `header:permissions-policy` to report `FAIL` until either Advisor voice input is removed/gated or the audit expectation is reconciled.
+> **Note on `Permissions-Policy` `microphone`**: As of `HEAD`, `firebase_cfg/firebase.json` and `backend/app/main.py` intentionally emit `microphone=(self)` to support Advisor voice input (`frontend/lib/advisor/voice_io_web.dart`; see [`docs/SECURITY_HARDENING.md`](./SECURITY_HARDENING.md) Section 1.1). `scripts/audit_live_site.py` defaults to strict `microphone=()` and reports the observed policy value; pass `--allow-microphone-self` to accept the documented `microphone=(self)` policy (while still rejecting wildcard or third-party origins).
 
 ## 3. Trigger the Private Production Deployment
 
@@ -64,10 +66,11 @@ The audit verifies:
 Re-run the read-only live audit after Cloud Run traffic shifts and Hosting completes:
 
 ```bash
-uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --markdown
+uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --allow-microphone-self --markdown
 ```
 
-- Confirm exit code `0` (or verify that the only flagged item is the documented `microphone=(self)` exception above until reconciled).
+- Confirm exit code `0` (pass `--allow-microphone-self` while Advisor voice input is enabled; without it, `header:permissions-policy` strictly requires `microphone=()`).
+- Confirm `GET /api/healthz` returns HTTP `200` through Firebase Hosting (use `--health-path /healthz` only when probing Cloud Run directly).
 - Confirm `/nd-analytics.js`, `/sw.js`, `/boot.js`, and `/main.dart.js` are served with `no-cache`/`no-store` (no `immutable`).
 - Optionally spot-check `https://bg.netdev.be/legacy` returns `"Hello World!!"` to confirm the Hosting-to-Cloud-Run rewrite end-to-end.
 
@@ -111,7 +114,7 @@ gcloud run services update-traffic barogroove-api \
 - **Hosting**: Roll back to the previous release in Firebase Console (**Hosting → `barogroove` → Release history → Roll back**), or re-run the private deploy workflow from the previous green commit.
 - **Firestore rules/indexes**: Keep rules backward-compatible across consecutive releases. If a rule regression must be reverted immediately, redeploy `firebase_cfg/firestore.rules` from the previous known-good commit with `firebase deploy --only firestore:rules --project "${PROJECT_ID}" --non-interactive`.
 
-After rollback, re-run `uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --markdown` and record the incident and revision IDs.
+After rollback, re-run `uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --allow-microphone-self --markdown` and record the incident and revision IDs.
 
 ## 7. GitHub App Workflow Permissions Note
 

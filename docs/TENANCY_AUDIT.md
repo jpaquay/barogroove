@@ -187,7 +187,7 @@ server-side state and is not.
 | 9 | `feat/bg-w5-tenancy-isolation` (BG-W5D) | **resolved** — per-user scrobble catalog, artist-play, summary, search, and BigQuery query caches strictly keyed by `user_id` inside bounded LRU+TTL stores; `data/scrobbles/` preserved as immutable read-only seed fallback (`is_seed_corpus=True`); `sync_scrobbles_from_lastfm` isolated to caller's namespace. Verified by `tests/test_scrobble_tenancy.py` and `tests/test_demo_readonly.py`. |
 | 10 | `91e32c7` item 5 | seed corpus read-only; writes diverted to `.cache/` |
 | 11 | `2a2e4b8` item 3 | anonymous → reserved scope, not the demo tenant |
-| 12 | — | **open**, S3. `models.dart` still defaults a missing `user_id` to `'demo'` on parse. Display-side only; the server no longer sends one. |
+| 12 | `master` @ `ad7a7d1` (verified in `feat/bg-w8a-audit-sync`) | **resolved** — `frontend/lib/api/models.dart` has zero `?? 'demo'` fallbacks. All four record parsers (`TrajectoryRecordModel.fromJson` L1865, `SessionRecordModel.fromJson` L1944, `ConversationRecordModel.fromJson` L2041, `MemoryRecordModel.fromJson` L2094) default missing `user_id` to `''`, and `NudgeDiffModel.fromJson` (L2386) preserves nullable `asStringOrNull(json['user_id'])`. |
 | 13 | `9c27729` item 4 | state-fixation scan deleted; exact-key match, owner-checked |
 | 14 | `4d06fe3` | body-supplied `user_id` ignored for ownership |
 

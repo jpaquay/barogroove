@@ -32,6 +32,7 @@ def _make_handler(
     *,
     js_cache: dict[str, str] | None = None,
     root_headers: dict[str, str] | None = None,
+    health_path: str = audit.DEFAULT_HEALTH_PATH,
     healthz_status: int = 200,
     mcp_status: int = 401,
     share_status: int = 404,
@@ -59,7 +60,7 @@ def _make_handler(
             )
         if path == "/":
             return httpx.Response(200, headers=headers_root, text="<!doctype html>")
-        if path == "/healthz":
+        if path == health_path:
             return httpx.Response(healthz_status, json={"status": "ok"})
         if path == "/mcp" and request.method == "POST":
             return httpx.Response(mcp_status, json={"error": "unauthorized"})
@@ -97,6 +98,10 @@ def test_all_green_json_mode(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Cap
     assert payload["summary"]["total"] == payload["summary"]["passed"] == 12
     assert all(check["passed"] for check in payload["checks"])
 
+    health_reqs = [req for req in recorded if req.url.path == "/api/healthz"]
+    assert len(health_reqs) == 1
+    assert health_reqs[0].method == "GET"
+
     mcp_reqs = [req for req in recorded if req.url.path == "/mcp"]
     assert len(mcp_reqs) == 1
     assert mcp_reqs[0].method == "POST"
@@ -116,6 +121,7 @@ def test_all_green_markdown_mode(monkeypatch: pytest.MonkeyPatch, capsys: pytest
     assert "`PASS`" in out
     assert "| Check | Target | Status | Expected | Actual |" in out
     assert "`cache_control:/nd-analytics.js`" in out
+    assert "`status:/api/healthz`" in out
     assert "`auth:POST /mcp`" in out
     assert "`route:/share/nonexistent-audit-probe`" in out
 
@@ -167,6 +173,62 @@ def test_permissions_policy_microphone_self_fails(
     assert failed[0]["name"] == "header:permissions-policy"
     assert "microphone=()" in failed[0]["expected"]
     assert "microphone=(self)" in failed[0]["actual"]
+
+
+def test_permissions_policy_allow_microphone_self_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    headers = _baseline_root_headers()
+    headers["Permissions-Policy"] = "geolocation=(self), microphone=(self), camera=()"
+    _patch_client(monkeypatch, _make_handler(root_headers=headers))
+
+    rc = audit.main(["--base-url", "https://bg.netdev.be", "--allow-microphone-self", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 0
+    assert payload["passed"] is True
+    by_name = {check["name"]: check for check in payload["checks"]}
+    pp_check = by_name["header:permissions-policy"]
+    assert pp_check["passed"] is True
+    assert "microphone=(self)" in pp_check["expected"]
+    assert pp_check["actual"] == "microphone=(self)"
+
+
+def test_permissions_policy_allow_microphone_self_still_accepts_empty_allowlist() -> None:
+    report = audit.audit_live_site(
+        allow_microphone_self=True,
+        transport=httpx.MockTransport(_make_handler()),
+    )
+
+    assert report.passed is True
+    pp_check = next(check for check in report.checks if check.name == "header:permissions-policy")
+    assert pp_check.passed is True
+    assert pp_check.actual == "microphone=()"
+
+
+@pytest.mark.parametrize(
+    "bad_policy",
+    [
+        "geolocation=(self), microphone=*, camera=()",
+        'geolocation=(self), microphone=(self "https://evil.example"), camera=()',
+        "geolocation=(self), camera=()",
+    ],
+)
+def test_permissions_policy_allow_microphone_self_rejects_overly_broad_or_missing(
+    bad_policy: str,
+) -> None:
+    headers = _baseline_root_headers()
+    headers["Permissions-Policy"] = bad_policy
+    report = audit.audit_live_site(
+        allow_microphone_self=True,
+        transport=httpx.MockTransport(_make_handler(root_headers=headers)),
+    )
+
+    assert report.passed is False
+    failed = [check for check in report.checks if not check.passed]
+    assert [c.name for c in failed] == ["header:permissions-policy"]
+    assert "microphone=() or microphone=(self)" in failed[0].expected
 
 
 def test_permissions_policy_missing_microphone_fails() -> None:
@@ -232,9 +294,54 @@ def test_healthz_404_fails(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
 
     assert rc == 1
     failed = [check for check in payload["checks"] if not check["passed"]]
-    assert [c["name"] for c in failed] == ["status:/healthz"]
+    assert [c["name"] for c in failed] == ["status:/api/healthz"]
+    assert failed[0]["target"] == "GET /api/healthz"
     assert failed[0]["expected"] == "HTTP 200"
     assert failed[0]["actual"] == "HTTP 404"
+
+
+def test_custom_health_path_passes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recorded: list[httpx.Request] = []
+    _patch_client(monkeypatch, _make_handler(health_path="/healthz", recorded=recorded))
+
+    rc = audit.main(["--base-url", "https://bg.netdev.be", "--health-path", "/healthz", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 0
+    assert payload["passed"] is True
+    by_name = {check["name"]: check for check in payload["checks"]}
+    assert by_name["status:/healthz"]["target"] == "GET /healthz"
+    assert by_name["status:/healthz"]["passed"] is True
+    assert any(req.url.path == "/healthz" for req in recorded)
+    assert all(req.url.path != "/api/healthz" for req in recorded)
+
+
+def test_custom_health_path_404_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_client(monkeypatch, _make_handler(health_path="/healthz", healthz_status=404))
+
+    rc = audit.main(["--base-url", "https://bg.netdev.be", "--health-path", "/healthz", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 1
+    failed = [check for check in payload["checks"] if not check["passed"]]
+    assert [c["name"] for c in failed] == ["status:/healthz"]
+    assert failed[0]["actual"] == "HTTP 404"
+
+
+@pytest.mark.parametrize(
+    "bad_path", ["healthz", "", "//evil.example/healthz", "/api/healthz?foo=1", "/api/healthz#x"]
+)
+def test_invalid_health_path_returns_exit_1(bad_path: str, capsys: pytest.CaptureFixture[str]) -> None:
+    rc = audit.main(["--base-url", "https://bg.netdev.be", "--health-path", bad_path, "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 1
+    assert payload["passed"] is False
+    assert "error" in payload
 
 
 def test_anonymous_mcp_200_fails(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -280,7 +387,7 @@ def test_network_error_and_timeout_degrade_gracefully(
         monkeypatch,
         _make_handler(
             error_paths={
-                "/healthz": httpx.ConnectError("connection refused"),
+                "/api/healthz": httpx.ConnectError("connection refused"),
                 "/mcp": httpx.ReadTimeout("timed out after 10s"),
                 "/": httpx.ConnectTimeout("root connect timed out"),
             }
@@ -293,7 +400,7 @@ def test_network_error_and_timeout_degrade_gracefully(
     assert rc == 1
     assert payload["passed"] is False
     by_name = {check["name"]: check for check in payload["checks"]}
-    assert "ConnectError" in by_name["status:/healthz"]["actual"]
+    assert "ConnectError" in by_name["status:/api/healthz"]["actual"]
     assert "ReadTimeout" in by_name["auth:POST /mcp"]["actual"]
     assert "ConnectTimeout" in by_name["header:strict-transport-security"]["actual"]
     assert by_name["cache_control:/nd-analytics.js"]["passed"] is True
@@ -326,5 +433,7 @@ def test_cli_help_exits_zero() -> None:
     )
     assert proc.returncode == 0
     assert "--base-url" in proc.stdout
+    assert "--health-path" in proc.stdout
+    assert "--allow-microphone-self" in proc.stdout
     assert "--json" in proc.stdout
     assert "--markdown" in proc.stdout

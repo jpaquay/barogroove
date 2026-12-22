@@ -11,8 +11,8 @@ never mutates server state.
 Usage::
 
     uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be
-    uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --markdown
-    uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --json --timeout 10
+    uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --allow-microphone-self --markdown
+    uv run python -m scripts.audit_live_site --base-url https://bg.netdev.be --health-path /api/healthz --json --timeout 10
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 import httpx
 
 DEFAULT_BASE_URL = "https://bg.netdev.be"
+DEFAULT_HEALTH_PATH = "/api/healthz"
 DEFAULT_TIMEOUT_S = 10.0
 
 #: Un-hashed JavaScript entrypoints and bootstrappers that must revalidate on every load.
@@ -96,6 +97,20 @@ def _normalize_base_url(raw_url: str) -> str:
         raise ValueError(f"base_url must be an http(s) URL with a host, got {raw_url!r}")
     if parts.query or parts.fragment:
         raise ValueError(f"base_url must not include query parameters or fragments, got {raw_url!r}")
+    return candidate
+
+
+def _normalize_health_path(raw_path: str) -> str:
+    candidate = raw_path.strip()
+    if not candidate or not candidate.startswith("/") or candidate.startswith("//"):
+        raise ValueError(f"health_path must be a relative path starting with '/', got {raw_path!r}")
+    if any(ch.isspace() for ch in candidate):
+        raise ValueError(f"health_path must not contain whitespace, got {raw_path!r}")
+    parts = urlsplit(candidate)
+    if parts.scheme or parts.netloc or parts.query or parts.fragment:
+        raise ValueError(
+            f"health_path must not include scheme, host, query parameters, or fragments, got {raw_path!r}"
+        )
     return candidate
 
 
@@ -179,7 +194,18 @@ def _check_unhashed_js_cache(client: httpx.Client, base_url: str, path: str) -> 
     )
 
 
-def _evaluate_security_headers(headers: Mapping[str, str], status_code: int) -> list[CheckResult]:
+def _permissions_policy_expected(allow_microphone_self: bool) -> str:
+    if allow_microphone_self:
+        return "HTTP 200; Permissions-Policy contains microphone=() or microphone=(self)"
+    return "HTTP 200; Permissions-Policy contains microphone=()"
+
+
+def _evaluate_security_headers(
+    headers: Mapping[str, str],
+    status_code: int,
+    *,
+    allow_microphone_self: bool = False,
+) -> list[CheckResult]:
     target = "GET /"
     results: list[CheckResult] = []
     status_note = "" if status_code == 200 else f"HTTP {status_code}; "
@@ -227,11 +253,14 @@ def _evaluate_security_headers(headers: Mapping[str, str], status_code: int) -> 
         )
     )
 
-    # Permissions-Policy (microphone=())
+    # Permissions-Policy (microphone=(), or microphone=(self) when explicitly allowed)
+    allowed_mic_values = ("()", "(self)") if allow_microphone_self else ("()",)
+    expected_mic_desc = "microphone=() or microphone=(self)" if allow_microphone_self else "microphone=()"
+    pp_expected = _permissions_policy_expected(allow_microphone_self)
     pp_raw = headers.get("permissions-policy", "").strip()
     pp_map, pp_malformed = _parse_permissions_policy(pp_raw) if pp_raw else ({}, [])
     mic_value = pp_map.get("microphone")
-    pp_ok = status_code == 200 and bool(pp_raw) and not pp_malformed and mic_value == "()"
+    pp_ok = status_code == 200 and bool(pp_raw) and not pp_malformed and mic_value in allowed_mic_values
     if not pp_raw:
         pp_actual = f"{status_note}(missing)"
         pp_detail = "Permissions-Policy header missing"
@@ -240,10 +269,10 @@ def _evaluate_security_headers(headers: Mapping[str, str], status_code: int) -> 
         pp_detail = f"malformed Permissions-Policy entries: {', '.join(pp_malformed)}"
     elif mic_value is None:
         pp_actual = f"{status_note}{pp_raw}"
-        pp_detail = "microphone=() missing from Permissions-Policy"
-    elif mic_value != "()":
+        pp_detail = f"{expected_mic_desc} missing from Permissions-Policy"
+    elif mic_value not in allowed_mic_values:
         pp_actual = f"{status_note}microphone={mic_value}"
-        pp_detail = f"expected microphone=(), got microphone={mic_value}"
+        pp_detail = f"expected {expected_mic_desc}, got microphone={mic_value}"
     elif status_code != 200:
         pp_actual = f"{status_note}microphone={mic_value}"
         pp_detail = f"expected HTTP 200, got {status_code}"
@@ -255,7 +284,7 @@ def _evaluate_security_headers(headers: Mapping[str, str], status_code: int) -> 
             name="header:permissions-policy",
             target=target,
             passed=pp_ok,
-            expected="HTTP 200; Permissions-Policy contains microphone=()",
+            expected=pp_expected,
             actual=pp_actual,
             detail=pp_detail,
         )
@@ -301,7 +330,12 @@ def _evaluate_security_headers(headers: Mapping[str, str], status_code: int) -> 
     return results
 
 
-def _check_root_security_headers(client: httpx.Client, base_url: str) -> list[CheckResult]:
+def _check_root_security_headers(
+    client: httpx.Client,
+    base_url: str,
+    *,
+    allow_microphone_self: bool = False,
+) -> list[CheckResult]:
     try:
         response = client.get(f"{base_url}/")
     except httpx.HTTPError as exc:
@@ -310,7 +344,7 @@ def _check_root_security_headers(client: httpx.Client, base_url: str) -> list[Ch
             ("header:strict-transport-security", "HTTP 200; Strict-Transport-Security present"),
             ("header:x-content-type-options", "HTTP 200; X-Content-Type-Options == nosniff"),
             ("header:x-frame-options", "HTTP 200; X-Frame-Options == DENY"),
-            ("header:permissions-policy", "HTTP 200; Permissions-Policy contains microphone=()"),
+            ("header:permissions-policy", _permissions_policy_expected(allow_microphone_self)),
             (
                 "header:content-security-policy",
                 "HTTP 200; Content-Security-Policy with object-src 'none' and frame-ancestors 'none'",
@@ -320,15 +354,23 @@ def _check_root_security_headers(client: httpx.Client, base_url: str) -> list[Ch
             CheckResult(name=name, target="GET /", passed=False, expected=expected, actual=err, detail=err)
             for name, expected in specs
         ]
-    return _evaluate_security_headers(response.headers, response.status_code)
+    return _evaluate_security_headers(
+        response.headers,
+        response.status_code,
+        allow_microphone_self=allow_microphone_self,
+    )
 
 
-def _check_healthz(client: httpx.Client, base_url: str) -> CheckResult:
-    name = "status:/healthz"
-    target = "GET /healthz"
+def _check_healthz(
+    client: httpx.Client,
+    base_url: str,
+    health_path: str = DEFAULT_HEALTH_PATH,
+) -> CheckResult:
+    name = f"status:{health_path}"
+    target = f"GET {health_path}"
     expected = "HTTP 200"
     try:
-        response = client.get(f"{base_url}/healthz")
+        response = client.get(f"{base_url}{health_path}")
     except httpx.HTTPError as exc:
         return CheckResult(
             name=name, target=target, passed=False, expected=expected, actual=_format_error(exc)
@@ -412,6 +454,8 @@ def _check_share_nonexistent(client: httpx.Client, base_url: str) -> CheckResult
 def audit_live_site(
     base_url: str = DEFAULT_BASE_URL,
     *,
+    health_path: str = DEFAULT_HEALTH_PATH,
+    allow_microphone_self: bool = False,
     timeout: float = DEFAULT_TIMEOUT_S,
     transport: httpx.BaseTransport | None = None,
     client: httpx.Client | None = None,
@@ -425,13 +469,20 @@ def audit_live_site(
     if timeout <= 0:
         raise ValueError(f"timeout must be positive, got {timeout!r}")
     normalized_url = _normalize_base_url(base_url)
+    normalized_health_path = _normalize_health_path(health_path)
 
     def _run_with(http_client: httpx.Client) -> list[CheckResult]:
         checks: list[CheckResult] = [
             _check_unhashed_js_cache(http_client, normalized_url, path) for path in UNHASHED_JS_PATHS
         ]
-        checks.extend(_check_root_security_headers(http_client, normalized_url))
-        checks.append(_check_healthz(http_client, normalized_url))
+        checks.extend(
+            _check_root_security_headers(
+                http_client,
+                normalized_url,
+                allow_microphone_self=allow_microphone_self,
+            )
+        )
+        checks.append(_check_healthz(http_client, normalized_url, normalized_health_path))
         checks.append(_check_mcp_unauthenticated(http_client, normalized_url))
         checks.append(_check_share_nonexistent(http_client, normalized_url))
         return checks
@@ -493,13 +544,27 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Zero-credential, read-only live-site smoke audit for BaroGroove "
-            "(Cache-Control, security headers, /healthz, anonymous POST /mcp, /share 404)."
+            "(Cache-Control, security headers, /api/healthz, anonymous POST /mcp, /share 404)."
         )
     )
     parser.add_argument(
         "--base-url",
         default=DEFAULT_BASE_URL,
         help=f"Target origin URL (default: {DEFAULT_BASE_URL}).",
+    )
+    parser.add_argument(
+        "--health-path",
+        default=DEFAULT_HEALTH_PATH,
+        help=f"Health probe path (default: {DEFAULT_HEALTH_PATH}).",
+    )
+    parser.add_argument(
+        "--allow-microphone-self",
+        action="store_true",
+        default=False,
+        help=(
+            "Accept Permissions-Policy microphone=(self) in addition to microphone=() "
+            "(for documented Advisor voice input)."
+        ),
     )
     fmt_group = parser.add_mutually_exclusive_group()
     fmt_group.add_argument(
@@ -530,7 +595,12 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint returning ``0`` when all checks pass and ``1`` otherwise."""
     args = _parse_args(argv)
     try:
-        report = audit_live_site(args.base_url, timeout=args.timeout)
+        report = audit_live_site(
+            args.base_url,
+            health_path=args.health_path,
+            allow_microphone_self=args.allow_microphone_self,
+            timeout=args.timeout,
+        )
     except ValueError as exc:
         if args.output_format == "json":
             print(json.dumps({"base_url": args.base_url, "passed": False, "error": str(exc)}, indent=2))
