@@ -24,6 +24,7 @@ Both paths run the same ``_prepare_request`` / ``_execute_forge`` pair.
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -339,3 +340,58 @@ async def get_forge_job(
             ),
         )
     return job.envelope(resumed=True)
+
+
+_SHARE_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+@router.post(
+    "/forge/{playlist_id}/share",
+    summary="Publish a forged playlist so its /share/{id} link is public",
+)
+async def share_forge(
+    playlist_id: str,
+    user_id: str | None = Depends(current_user_id),
+) -> dict[str, Any]:
+    """Explicitly mark a forge ``public=True`` after verifying ownership.
+
+    Forges remain private by default (``public=False`` at creation). Only the
+    authenticated owner may publish a forge for ``GET /share/{playlist_id}``.
+    """
+    if not user_id or user_id == ANONYMOUS_USER_ID:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not playlist_id or ".." in playlist_id or not _SHARE_PLAYLIST_ID_RE.fullmatch(playlist_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Forge not found",
+        )
+
+    almanac = get_container().almanac()
+    published = False
+    setter = getattr(almanac, "set_public", None)
+    if callable(setter):
+        published = bool(await setter(playlist_id, user_id, True))
+    else:
+        repos = getattr(almanac, "_repos", None)
+        forges = getattr(repos, "forges", None) if repos is not None else None
+        repo_setter = getattr(forges, "set_public", None) if forges is not None else None
+        if callable(repo_setter):
+            published = bool(await repo_setter(playlist_id, user_id, True))
+
+    if not published:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Forge not found",
+        )
+
+    return {
+        "ok": True,
+        "playlist_id": playlist_id,
+        "public": True,
+        "share_path": f"/share/{playlist_id}",
+    }

@@ -107,7 +107,7 @@ class BarogrooveStore {
   frontEtaMin = $state<number | null>(null);
 
   playlist = $state<Playlist | null>(null);
-  feedbackMap = $state<Record<string, 'love' | 'skip'>>({});
+  feedbackMap = $state<Record<string, 'loved' | 'skipped'>>({});
   offlineDecks = $state<SavedOfflineDeck[]>([]);
 
   auth = $state<AuthSnapshot>({
@@ -352,7 +352,7 @@ class BarogrooveStore {
     }
   }
 
-  async voteTrack(trackKey: string, signal: 'love' | 'skip'): Promise<void> {
+  async voteTrack(trackKey: string, signal: 'loved' | 'skipped'): Promise<void> {
     this.feedbackMap = { ...this.feedbackMap, [trackKey]: signal };
     if (!this.playlist || !this.auth.uid) return;
     try {

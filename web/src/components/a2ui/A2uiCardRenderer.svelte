@@ -23,9 +23,18 @@
   const targetId = $derived(componentId ?? surface.rootId);
   const node = $derived<A2uiComponentDef | undefined>(surface.components.get(targetId));
 
-  function val(prop: string): unknown {
+  function propRaw(prop: string): unknown {
     if (!node) return undefined;
-    return resolveA2uiValue(node[prop], surface.dataModel, itemScope);
+    const nested = node.properties as Record<string, unknown> | undefined;
+    const compProps = node.componentProperties as Record<string, unknown> | undefined;
+    if (prop in node && node[prop] !== undefined) return node[prop];
+    if (nested && prop in nested && nested[prop] !== undefined) return nested[prop];
+    if (compProps && prop in compProps && compProps[prop] !== undefined) return compProps[prop];
+    return undefined;
+  }
+
+  function val(prop: string): unknown {
+    return resolveA2uiValue(propRaw(prop), surface.dataModel, itemScope);
   }
 
   function str(prop: string, fallback = ''): string {
@@ -33,9 +42,19 @@
     return typeof v === 'string' ? v : v != null ? String(v) : fallback;
   }
 
+  function num(prop: string): number | null {
+    const v = val(prop);
+    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+  }
+
   function childIds(): string[] {
     if (!node) return [];
-    const raw = node.children ?? node.spokes ?? node.items ?? node.tracks ?? node.entries;
+    const raw =
+      propRaw('children') ??
+      propRaw('spokes') ??
+      propRaw('items') ??
+      propRaw('tracks') ??
+      propRaw('entries');
     if (Array.isArray(raw)) {
       return raw.filter((c): c is string => typeof c === 'string');
     }
@@ -45,12 +64,35 @@
   function templateInfo(): { componentId: string; path: string } | null {
     if (!node) return null;
     for (const key of ['children', 'spokes', 'items', 'tracks', 'entries']) {
-      const raw = node[key];
+      const raw = propRaw(key);
       if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
         const obj = raw as Record<string, unknown>;
-        if (typeof obj.componentId === 'string' && typeof obj.path === 'string') {
-          return { componentId: obj.componentId, path: obj.path };
+        const binding =
+          typeof obj.path === 'string'
+            ? obj.path
+            : typeof obj.dataBinding === 'string'
+              ? obj.dataBinding
+              : null;
+        if (typeof obj.componentId === 'string' && binding) {
+          return { componentId: obj.componentId, path: binding };
         }
+      }
+    }
+    return null;
+  }
+
+  function telemetryRows(): Array<Record<string, unknown>> | null {
+    if (!node) return null;
+    const nested = node.properties as Record<string, unknown> | undefined;
+    const candidates: unknown[] = [
+      val('items'),
+      val('trajectories'),
+      nested ? resolveA2uiValue(nested.entries, surface.dataModel, itemScope) : undefined,
+      val('entries'),
+    ];
+    for (const cand of candidates) {
+      if (Array.isArray(cand)) {
+        return cand.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
       }
     }
     return null;
@@ -66,8 +108,8 @@
 </script>
 
 {#if node}
-  {#if node.component === 'Stack'}
-    {@const dir = str('direction', 'vertical')}
+  {#if node.component === 'Stack' || node.component === 'Column' || node.component === 'Row'}
+    {@const dir = str('direction', node.component === 'Row' ? 'horizontal' : 'vertical')}
     <div class="a2ui-stack" class:horizontal={dir === 'horizontal'}>
       {#if str('heading')}
         <div class="a2ui-heading">{str('heading')}</div>
@@ -129,17 +171,35 @@
       <strong>{str('title')}</strong> · <span class="mono">{str('themeLabel') || str('themeId')}</span>
     </div>
   {:else if node.component === 'TelemetryInspector'}
+    {@const rows = telemetryRows()}
+    {@const totalCalls = num('totalAiCalls')}
+    {@const totalTokens = num('totalTokens')}
+    {@const activeSessions = num('activeSessions')}
+    {@const storedMemories = num('storedMemories')}
+    {@const avgLatency = num('avgLatencyMs')}
     <div class="a2ui-card">
-      <div class="mono a2ui-kicker">AI OBSERVABILITY TELEMETRY</div>
-      {#if Array.isArray(val('trajectories'))}
-        {@const rows = val('trajectories') as Array<Record<string, unknown>>}
+      <div class="mono a2ui-kicker">{str('title', 'AI OBSERVABILITY TELEMETRY')}</div>
+      {#if str('subtitle')}
+        <div class="a2ui-sub">{str('subtitle')}</div>
+      {/if}
+      {#if totalCalls !== null || totalTokens !== null || avgLatency !== null}
+        <div class="a2ui-telemetry-stats mono">
+          {#if totalCalls !== null}<span>{totalCalls} calls</span>{/if}
+          {#if totalTokens !== null}<span>{totalTokens.toLocaleString()} tokens</span>{/if}
+          {#if activeSessions !== null}<span>{activeSessions} sessions</span>{/if}
+          {#if storedMemories !== null}<span>{storedMemories} memories</span>{/if}
+          {#if avgLatency !== null}<span>avg {avgLatency.toFixed(1)}ms</span>{/if}
+        </div>
+      {/if}
+      {#if rows !== null}
         <div class="a2ui-sub mono">{rows.length} recent traces</div>
         {#each rows.slice(0, 20) as tr}
+          {@const latency = tr.latencyMs ?? tr.latency_ms}
           <div class="a2ui-trace mono">
             <span>{String(tr.surface || 'api')}</span>
             <span>{String(tr.endpoint || '')}</span>
-            <span>{String(tr.resolved_model || tr.requested_model || '')}</span>
-            <span>{String(tr.latency_ms ?? '')}ms</span>
+            <span>{String(tr.executionPath || tr.resolved_model || tr.requested_model || '')}</span>
+            <span>{typeof latency === 'number' ? `${latency.toFixed(1)}ms` : String(latency ?? '')}</span>
           </div>
         {/each}
       {:else}
@@ -207,9 +267,17 @@
     border-bottom: 1px solid var(--border-hairline);
     font-size: 12.5px;
   }
+  .a2ui-telemetry-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 6px 0;
+    font-size: 11px;
+    color: var(--accent-sky);
+  }
   .a2ui-trace {
     display: grid;
-    grid-template-columns: 76px 1fr 140px 64px;
+    grid-template-columns: 76px 1fr 160px 72px;
     gap: 8px;
     padding: 5px 0;
     border-bottom: 1px solid var(--border-hairline);

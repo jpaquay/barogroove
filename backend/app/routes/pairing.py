@@ -573,7 +573,11 @@ async def current_user_id(
     if resolved is None and x_barogroove_user:
         env_name = "prod"
         try:
-            env_name = str(getattr(get_settings(), "environment", "prod")).lower()
+            scope = getattr(request, "scope", None)
+            app_obj = scope.get("app") if isinstance(scope, dict) else None
+            app_settings = getattr(getattr(app_obj, "state", None), "settings", None)
+            effective_settings = app_settings if app_settings is not None else get_settings()
+            env_name = str(getattr(effective_settings, "environment", "prod")).lower()
             allow_header = env_name in ("local", "test")
         except Exception:
             allow_header = False

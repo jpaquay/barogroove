@@ -2,17 +2,17 @@
   import { onMount } from 'svelte';
   import {
     api,
+    type AlmanacHistoryEntry,
     type DataVizDashboard,
     type DataVizQnAResponse,
     type NudgeDiffResponse,
-    type Playlist,
   } from '../lib/api';
   import { bgStore } from '../lib/stores.svelte';
 
   let loading = $state(false);
   let dashboard = $state<DataVizDashboard | null>(null);
   let nudgeDiff = $state<NudgeDiffResponse | null>(null);
-  let history = $state<Playlist[]>([]);
+  let history = $state<AlmanacHistoryEntry[]>([]);
   let errorMsg = $state<string | null>(null);
 
   let qnaPrompt = $state('');
@@ -30,7 +30,7 @@
       ]);
       dashboard = dash;
       nudgeDiff = nudge;
-      history = hist.items || hist.playlists || [];
+      history = hist.entries ?? hist.items ?? hist.playlists ?? [];
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Sign in required to read Almanac.';
     } finally {
@@ -115,9 +115,13 @@
     <!-- 9x7 Nudge Diff & Pressure vs BPM -->
     <div class="split-row">
       {#if nudgeDiff}
+        {@const sampleCount = nudgeDiff.sample_count ?? nudgeDiff.samples ?? 0}
+        {@const confidence = nudgeDiff.confidence ?? 0}
+        {@const deltaMatrix = nudgeDiff.delta_matrix ?? nudgeDiff.matrix_delta}
+        {@const divergences = nudgeDiff.divergences ?? nudgeDiff.top_divergences ?? []}
         <section class="panel card-pad">
-          <div class="mono lbl">9×7 RIDGE NUDGE DIFF ({nudgeDiff.samples} samples · conf {nudgeDiff.confidence.toFixed(2)})</div>
-          {#if nudgeDiff.matrix_delta && nudgeDiff.matrix_delta.length === 9}
+          <div class="mono lbl">9×7 RIDGE NUDGE DIFF ({sampleCount} samples · conf {confidence.toFixed(2)})</div>
+          {#if deltaMatrix && deltaMatrix.length === 9}
             <div class="heatmap-wrap" role="img" aria-label="9x7 Sky to Sonic Ridge Regression Heatmap">
               <div class="hm-row hm-head mono">
                 <span></span>
@@ -125,7 +129,7 @@
                   <span>{sl}</span>
                 {/each}
               </div>
-              {#each nudgeDiff.matrix_delta as row, rIdx}
+              {#each deltaMatrix as row, rIdx}
                 <div class="hm-row mono">
                   <span class="hm-y">{SKY_LABELS[rIdx]}</span>
                   {#each row as cell}
@@ -144,16 +148,33 @@
               {/each}
             </div>
           {/if}
-          <div class="diff-list">
-            {#each nudgeDiff.top_divergences.slice(0, 6) as d}
-              <div class="diff-row mono">
-                <span>{d.sky_dim} → {d.sonic_dim}</span>
-                <span style:color={d.delta >= 0 ? 'var(--accent-sky)' : 'var(--accent-orange)'}>
-                  {d.delta >= 0 ? '+' : ''}{d.delta.toFixed(3)}
-                </span>
-              </div>
-            {/each}
-          </div>
+          {#if divergences.length > 0}
+            <div class="diff-list">
+              {#each divergences.slice(0, 6) as d}
+                {@const baseVal = d.base_value ?? d.base}
+                {@const effVal = d.effective_value ?? d.effective}
+                <div class="diff-row mono" title={d.summary ?? ''}>
+                  <span>
+                    {d.sky_dim} → {d.sonic_dim}
+                    {#if baseVal != null && effVal != null}
+                      <span class="muted">({baseVal.toFixed(2)} → {effVal.toFixed(2)})</span>
+                    {/if}
+                  </span>
+                  <span style:color={d.delta >= 0 ? 'var(--accent-sky)' : 'var(--accent-orange)'}>
+                    {d.delta >= 0 ? '+' : ''}{d.delta.toFixed(3)}
+                  </span>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <p class="muted">
+              {#if (nudgeDiff.samples_until_active ?? 0) > 0}
+                Cold start: {nudgeDiff.samples_until_active} more love/skip votes needed to activate 9×7 personalization.
+              {:else}
+                No non-zero divergences recorded yet.
+              {/if}
+            </p>
+          {/if}
         </section>
       {/if}
 
@@ -232,7 +253,7 @@
           {#each history as item}
             <div class="diff-row">
               <span>{item.title}</span>
-              <span class="mono">{item.tracks?.length || 0} tracks</span>
+              <span class="mono">{item.track_count ?? item.tracks?.length ?? 0} tracks</span>
             </div>
           {/each}
         </div>

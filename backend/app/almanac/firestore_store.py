@@ -407,6 +407,16 @@ class FirestoreAlmanac:
         )
         return playlists[:limit]
 
+    async def set_public(self, playlist_id: str, user_id: str, public: bool = True) -> bool:
+        """Toggle ``public`` on a persisted forge after verifying ownership."""
+        if not playlist_id or not user_id:
+            return False
+        try:
+            return bool(await self._repos.forges.set_public(playlist_id, user_id, bool(public)))
+        except Exception:
+            logger.exception("set_public failed for %s", playlist_id)
+            return False
+
     async def nudge(self, user_id: str) -> list[list[float]] | None:
         """The stored 9x7 delta for this user's transfer matrix, or ``None``.
 

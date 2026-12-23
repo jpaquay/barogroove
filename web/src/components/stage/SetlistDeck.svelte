@@ -22,6 +22,7 @@
   let postcardBusy = $state(false);
   let showSpotifyEmbed = $state(false);
   let copyNotice = $state<string | null>(null);
+  let shareBusy = $state(false);
 
   const unsub = previewPlayer.subscribe((next) => {
     snap = next;
@@ -117,14 +118,25 @@
   }
 
   async function copyShareUrl() {
-    if (!bgStore.playlist) return;
-    const url = `${window.location.origin}/share/${bgStore.playlist.id}`;
+    if (!bgStore.playlist || shareBusy) return;
+    shareBusy = true;
+    copyNotice = null;
     try {
-      await navigator.clipboard.writeText(url);
-      copyNotice = 'Copied share link!';
-      setTimeout(() => (copyNotice = null), 2000);
-    } catch {
-      copyNotice = url;
+      const published = await api.publishForge(bgStore.playlist.id);
+      const sharePath = published.share_path || `/share/${bgStore.playlist.id}`;
+      const url = `${window.location.origin}${sharePath}`;
+      try {
+        await navigator.clipboard.writeText(url);
+        copyNotice = 'Copied share link!';
+        setTimeout(() => (copyNotice = null), 2000);
+      } catch {
+        copyNotice = url;
+      }
+    } catch (err) {
+      copyNotice =
+        err instanceof Error && err.message ? err.message : 'Sign in to publish a share link.';
+    } finally {
+      shareBusy = false;
     }
   }
 </script>
@@ -248,18 +260,18 @@
             <button
               type="button"
               class="vote-btn"
-              class:loved={vote === 'love'}
+              class:loved={vote === 'loved'}
               title="Love track"
-              onclick={() => bgStore.voteTrack(st.track.key, 'love')}
+              onclick={() => bgStore.voteTrack(st.track.key, 'loved')}
             >
               ♥
             </button>
             <button
               type="button"
               class="vote-btn"
-              class:skipped={vote === 'skip'}
+              class:skipped={vote === 'skipped'}
               title="Skip track"
-              onclick={() => bgStore.voteTrack(st.track.key, 'skip')}
+              onclick={() => bgStore.voteTrack(st.track.key, 'skipped')}
             >
               ✕
             </button>
@@ -288,7 +300,9 @@
         {#if postcardSvg}
           <button type="button" class="btn-hw btn-primary" onclick={downloadSvg}>Download SVG</button>
         {/if}
-        <button type="button" class="btn-hw" onclick={copyShareUrl}>Copy Share Link</button>
+        <button type="button" class="btn-hw" disabled={shareBusy} onclick={copyShareUrl}>
+          {shareBusy ? 'Publishing...' : 'Copy Share Link'}
+        </button>
         {#if copyNotice}<span class="mono copy-note">{copyNotice}</span>{/if}
       </div>
     </div>

@@ -14,6 +14,7 @@ Constructible with no arguments, by contract.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Iterable
 from typing import Literal
 
@@ -51,6 +52,7 @@ class MemoryAlmanac:
         self._records: dict[str, ForgeRecord] = {}
         self._by_user: dict[str, list[str]] = {}
         self._events: dict[str, list[FeedbackEvent]] = {}
+        self._public_ids: set[str] = set()
 
         # Fitting is cheap but not free, and `nudge` is on the forge hot path.
         # Cache keyed by the event count that produced it: any new feedback
@@ -91,6 +93,10 @@ class MemoryAlmanac:
             previous = self._playlists.get(playlist.id)
             self._playlists[playlist.id] = playlist
             self._records[playlist.id] = record
+            if getattr(playlist, "public", None) is True:
+                self._public_ids.add(playlist.id)
+            else:
+                self._public_ids.discard(playlist.id)
 
             # An id can change hands — an anonymous forge claimed after
             # sign-in, or, in a test, two fixtures that happen to agree on a
@@ -239,6 +245,22 @@ class MemoryAlmanac:
         async with self._lock():
             return sorted(self._by_user)
 
+    async def set_public(self, playlist_id: str, user_id: str, public: bool = True) -> bool:
+        """Toggle ``public`` on a stored forge after verifying ownership."""
+        if not playlist_id or not user_id or user_id == ANONYMOUS_USER:
+            return False
+        async with self._lock():
+            pl = self._playlists.get(playlist_id)
+            if pl is None or getattr(pl, "user_id", None) != user_id:
+                return False
+            if public:
+                self._public_ids.add(playlist_id)
+            else:
+                self._public_ids.discard(playlist_id)
+            with contextlib.suppress(Exception):
+                object.__setattr__(pl, "public", bool(public))
+            return True
+
     async def clear(self) -> None:
         """Drop everything. Tests and demo resets."""
         async with self._lock():
@@ -246,6 +268,7 @@ class MemoryAlmanac:
             self._records.clear()
             self._by_user.clear()
             self._events.clear()
+            self._public_ids.clear()
             self._nudge_cache.clear()
 
     # -- seeding -----------------------------------------------------------
@@ -266,6 +289,10 @@ class MemoryAlmanac:
                 self._by_user.setdefault(owner, []).append(playlist.id)
             self._playlists[playlist.id] = playlist
             self._records[playlist.id] = record
+            if getattr(playlist, "public", None) is True:
+                self._public_ids.add(playlist.id)
+            else:
+                self._public_ids.discard(playlist.id)
             self._nudge_cache.pop(owner, None)
         return self
 

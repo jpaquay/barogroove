@@ -9,6 +9,8 @@ export interface A2uiEnvelope {
     surfaceId: string;
     catalogId?: string;
     surfaceProperties?: Record<string, unknown>;
+    components?: A2uiComponentDef[];
+    dataModel?: Record<string, unknown>;
   };
   updateComponents?: {
     surfaceId: string;
@@ -18,6 +20,7 @@ export interface A2uiEnvelope {
     surfaceId: string;
     path?: string;
     value?: unknown;
+    contents?: unknown;
   };
 }
 
@@ -76,6 +79,24 @@ export function parseA2uiEnvelopes(envelopes: A2uiEnvelope[]): {
     if (env.createSurface?.surfaceId) {
       surfaceId = env.createSurface.surfaceId;
     }
+    if (env.createSurface?.components) {
+      for (const comp of env.createSurface.components) {
+        if (comp && comp.id) {
+          components.set(comp.id, comp);
+          if (comp.id === 'root') rootId = 'root';
+        }
+      }
+      if (!components.has(rootId) && env.createSurface.components.length > 0) {
+        rootId = env.createSurface.components[0].id;
+      }
+    }
+    if (
+      env.createSurface?.dataModel &&
+      typeof env.createSurface.dataModel === 'object' &&
+      !Array.isArray(env.createSurface.dataModel)
+    ) {
+      dataModel = { ...dataModel, ...env.createSurface.dataModel };
+    }
     if (env.updateComponents?.components) {
       for (const comp of env.updateComponents.components) {
         if (comp && comp.id) {
@@ -89,7 +110,10 @@ export function parseA2uiEnvelopes(envelopes: A2uiEnvelope[]): {
     }
     if (env.updateDataModel) {
       const p = (env.updateDataModel.path ?? '/').replace(/^\/+/, '');
-      const val = env.updateDataModel.value;
+      const val =
+        env.updateDataModel.value !== undefined
+          ? env.updateDataModel.value
+          : env.updateDataModel.contents;
       if (!p) {
         if (val && typeof val === 'object' && !Array.isArray(val)) {
           dataModel = { ...dataModel, ...(val as Record<string, unknown>) };

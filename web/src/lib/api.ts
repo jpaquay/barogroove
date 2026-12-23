@@ -240,18 +240,66 @@ export interface DataVizDashboard {
   }>;
 }
 
+export interface NudgeDivergence {
+  sky_dim: string;
+  sonic_dim: string;
+  base_value: number;
+  delta: number;
+  effective_value: number;
+  direction?: 'amplified' | 'dampened' | 'reversed' | 'introduced' | string;
+  summary?: string;
+  // Legacy optional aliases
+  base?: number;
+  effective?: number;
+}
+
 export interface NudgeDiffResponse {
+  title?: string;
   user_id: string;
-  samples: number;
+  active?: boolean;
+  matrix_version?: string;
+  sky_dims?: string[];
+  sonic_dims?: string[];
+  sample_count: number;
+  min_samples?: number;
+  samples_until_active?: number;
+  r2?: number[];
+  mean_r2?: number;
   confidence: number;
-  top_divergences: Array<{
-    sky_dim: string;
-    sonic_dim: string;
-    base: number;
-    delta: number;
-    effective: number;
-  }>;
+  max_abs_delta?: number;
+  updated_at?: string | null;
+  base_matrix?: number[][];
+  delta_matrix: number[][];
+  effective_matrix?: number[][];
+  divergences: NudgeDivergence[];
+  summary_lines?: string[];
+  // Legacy optional aliases
+  samples?: number;
+  top_divergences?: NudgeDivergence[];
   matrix_delta?: number[][];
+}
+
+export interface AlmanacHistoryEntry {
+  id: string;
+  title: string;
+  subtitle?: string | null;
+  theme_id?: string | null;
+  genre_id?: string | null;
+  track_count: number;
+  created_at?: string | null;
+  location_label?: string | null;
+  pressure_trend_6h?: number | null;
+  tracks_preview?: string[];
+  tracks?: ScoredTrack[];
+}
+
+export interface AlmanacHistoryResponse {
+  count?: number;
+  entries?: AlmanacHistoryEntry[];
+  items?: AlmanacHistoryEntry[];
+  playlists?: AlmanacHistoryEntry[];
+  degraded?: boolean;
+  notes?: string[];
 }
 
 export interface DataVizQnAResponse {
@@ -344,11 +392,24 @@ class ApiClient {
     });
   }
 
-  recordFeedback(playlistId: string, trackKey: string, signal: 'love' | 'skip'): Promise<{ recorded: boolean }> {
-    return this.request<{ recorded: boolean }>('/api/almanac/feedback', {
+  recordFeedback(
+    playlistId: string,
+    trackKey: string,
+    signal: 'loved' | 'skipped'
+  ): Promise<{ recorded: boolean; detail?: string }> {
+    return this.request<{ recorded: boolean; detail?: string }>('/api/almanac/feedback', {
       method: 'POST',
       body: JSON.stringify({ playlist_id: playlistId, track_key: trackKey, signal }),
     });
+  }
+
+  publishForge(
+    playlistId: string
+  ): Promise<{ ok: boolean; playlist_id: string; public: boolean; share_path: string }> {
+    return this.request<{ ok: boolean; playlist_id: string; public: boolean; share_path: string }>(
+      `/api/forge/${encodeURIComponent(playlistId)}/share`,
+      { method: 'POST' }
+    );
   }
 
   advisorSuggestions(): Promise<AdvisorSuggestion[]> {
@@ -392,8 +453,8 @@ class ApiClient {
     });
   }
 
-  almanacHistory(limit = 20): Promise<{ items?: Playlist[]; playlists?: Playlist[] }> {
-    return this.request<{ items?: Playlist[]; playlists?: Playlist[] }>(`/api/almanac/history?limit=${limit}`);
+  almanacHistory(limit = 20): Promise<AlmanacHistoryResponse> {
+    return this.request<AlmanacHistoryResponse>(`/api/almanac/history?limit=${limit}`);
   }
 
   almanacNudgeDiff(): Promise<NudgeDiffResponse> {
