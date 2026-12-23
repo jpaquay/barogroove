@@ -327,4 +327,95 @@ describe('BAROGROOVE v2 Svelte-to-FastAPI contract drift regressions', () => {
     const link = footer?.querySelector('a');
     expect(link?.getAttribute('href')).toBe('https://web3.netdev.be/');
   });
+
+  it('AlmanacView displays Loved Tracks KPI, freshness timestamp, and surfaces Refresh & Sync warnings', async () => {
+    bgStore.pairStatus = {
+      user_id: 'user-123',
+      signed_in: true,
+      spotify: { connected: false, paired: false, account: null },
+      lastfm: { connected: true, paired: true, account: 'alice_lfm' },
+    };
+    const dashMock = vi.spyOn(api, 'datavizDashboard').mockResolvedValue({
+      summary_stats: {
+        total_scrobbles_analyzed: 164598,
+        avg_bpm: 104.6,
+        dominant_weather_theme: 'petrichor',
+        dominant_genre: 'atmospheric',
+        pressure_sensitivity_index: 0.21,
+        loved_tracks_count: 39,
+        loved_scrobbles_count: 1531,
+        last_scrobble_at: '2026-11-30T10:57:56Z',
+        last_synced_at: '2026-12-23T12:00:00Z',
+        lastfm_username: 'alice_lfm',
+        is_seed_corpus: false,
+      },
+      pressure_vs_bpm: [],
+      weather_affinity_breakdown: [
+        {
+          theme_id: 'petrichor',
+          theme_name: 'Petrichor',
+          scrobble_count: 31822,
+          percentage: 19.8,
+          avg_bpm: 104,
+          top_artist: 'Serge Gainsbourg',
+        },
+      ],
+    });
+    vi.spyOn(api, 'almanacNudgeDiff').mockResolvedValue({
+      user_id: 'user-123',
+      active: false,
+      sample_count: 0,
+      samples_until_active: 12,
+      confidence: 0,
+      delta_matrix: Array.from({ length: 9 }, () => [0, 0, 0, 0, 0, 0, 0]),
+      divergences: [],
+    });
+    vi.spyOn(api, 'almanacHistory').mockResolvedValue({ count: 0, entries: [], items: [] });
+    const syncSpy = vi.spyOn(api, 'syncScrobbles').mockResolvedValue({
+      count: 50,
+      is_seed_corpus: false,
+      cache_status: 'WAREHOUSE_REFRESH_LASTFM_PRO_REQUIRED',
+      delta_added: 0,
+      loved_tracks_count: 39,
+      sync_warning: 'Last.fm API returned Error 33 (Pro Required) for read endpoints.',
+    });
+
+    render(AlmanacView);
+
+    await waitFor(() => {
+      expect(screen.getByText('164,598')).toBeTruthy();
+      expect(screen.getByText('1,531 loved plays')).toBeTruthy();
+      expect(screen.getByText('@alice_lfm')).toBeTruthy();
+    });
+
+    const refreshBtn = screen.getByRole('button', { name: /Refresh & Sync/i });
+    await fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(syncSpy).toHaveBeenCalledWith('alice_lfm');
+      expect(dashMock).toHaveBeenCalledTimes(2);
+      expect(
+        screen.getByText('Last.fm API returned Error 33 (Pro Required) for read endpoints.')
+      ).toBeTruthy();
+    });
+  });
+
+  it('App Palette button cycles Daylight -> Helium -> Volt -> Cyber on document root', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    vi.spyOn(bgStore, 'init').mockImplementation(() => {});
+    bgStore.setThemePref('daylight');
+
+    render(App);
+    const paletteBtn = screen.getByRole('button', { name: /Cycle studio palette/i });
+    expect(document.documentElement.getAttribute('data-theme')).toBe('daylight');
+
+    await fireEvent.click(paletteBtn);
+    expect(document.documentElement.getAttribute('data-theme')).toBe('helium');
+
+    await fireEvent.click(paletteBtn);
+    expect(document.documentElement.getAttribute('data-theme')).toBe('volt');
+
+    await fireEvent.click(paletteBtn);
+    expect(document.documentElement.getAttribute('data-theme')).toBe('cyber');
+  });
 });

@@ -98,6 +98,30 @@ class SummaryStats(BaseModel):
             "or null when fewer than 3 pressure-tagged scrobbles exist."
         ),
     )
+    loved_tracks_count: int | None = Field(
+        default=None,
+        description="Distinct loved tracks recorded for this listener, or null when unknown.",
+    )
+    loved_scrobbles_count: int | None = Field(
+        default=None,
+        description="Total plays across loved tracks, or null when uncounted.",
+    )
+    last_scrobble_at: str | None = Field(
+        default=None,
+        description="ISO-8601 UTC timestamp of the newest synced scrobble, or null.",
+    )
+    last_synced_at: str | None = Field(
+        default=None,
+        description="ISO-8601 UTC timestamp when the Almanac summary was last updated.",
+    )
+    lastfm_username: str | None = Field(
+        default=None,
+        description="Paired Last.fm handle recorded on this Almanac summary, or null.",
+    )
+    is_seed_corpus: bool = Field(
+        default=False,
+        description="True when falling back to the read-only demo seed corpus.",
+    )
 
 
 class PressureVsBpmPoint(BaseModel):
@@ -342,7 +366,7 @@ def _get_vertex_token() -> tuple[str | None, str]:
     return token, detected_project or project_id
 
 
-def _catalog_theme_stats() -> dict[str, dict[str, Any]]:
+def _catalog_theme_stats(user_id: str | None = None) -> dict[str, dict[str, Any]]:
     """Per-theme BPM mean and top artist, computed from the track catalog.
 
     The corpus summary knows how many plays each weather theme took but not
@@ -355,7 +379,7 @@ def _catalog_theme_stats() -> dict[str, dict[str, Any]]:
 
     stats: dict[str, dict[str, Any]] = {}
     try:
-        catalog = _ensure_catalog_and_indexes()
+        catalog = _ensure_catalog_and_indexes(user_id)
     except Exception:  # noqa: BLE001 - a missing catalog means "no answer", not a 500
         logger.debug("track catalog unavailable; weather affinity will omit BPM and top artist")
         return stats
@@ -500,7 +524,7 @@ def _compute_pressure_sensitivity_index(points: list[PressureVsBpmPoint]) -> flo
     return round(abs(r), 3)
 
 
-def _build_weather_affinity(analytics: Any) -> list[WeatherAffinityItem]:
+def _build_weather_affinity(analytics: Any, *, user_id: str | None = None) -> list[WeatherAffinityItem]:
     """The real per-theme listening split, from the corpus summary.
 
     ``analytics.weather_affinity`` is what the summary actually measured.
@@ -511,7 +535,7 @@ def _build_weather_affinity(analytics: Any) -> list[WeatherAffinityItem]:
     if not rows:
         return []
 
-    catalog_stats = _catalog_theme_stats()
+    catalog_stats = _catalog_theme_stats(user_id=user_id)
     items: list[WeatherAffinityItem] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -539,7 +563,7 @@ def _build_weather_affinity(analytics: Any) -> list[WeatherAffinityItem]:
     return items
 
 
-def _build_hourly_solar_heatmap() -> list[HourlySolarBucket]:
+def _build_hourly_solar_heatmap(user_id: str | None = None) -> list[HourlySolarBucket]:
     """The real 24-hour play histogram, from the corpus summary.
 
     ``activity_score`` is this hour's plays over the busiest hour's plays, so
@@ -555,7 +579,7 @@ def _build_hourly_solar_heatmap() -> list[HourlySolarBucket]:
     from backend.app.almanac.scrobbles import fetch_firestore_summary
 
     try:
-        summary = fetch_firestore_summary() or {}
+        summary = fetch_firestore_summary(user_id=user_id) or {}
     except Exception:  # noqa: BLE001 - no summary means "no answer", not a 500
         logger.debug("corpus summary unavailable; hourly heatmap omitted")
         return []
@@ -1003,7 +1027,7 @@ class DataVizEngine:
         scrobbles = scrobble_res.scrobbles
         analytics = scrobble_res.analytics
 
-        affinity = _build_weather_affinity(analytics)
+        affinity = _build_weather_affinity(analytics, user_id=user_id)
         genres = list(getattr(analytics, "top_genres", None) or [])
         top_genre = None
         if genres and isinstance(genres[0], dict):
@@ -1011,6 +1035,8 @@ class DataVizEngine:
 
         total = int(getattr(analytics, "total_scrobbles", 0) or 0)
         bpm = float(getattr(analytics, "avg_bpm", 0.0) or 0.0)
+        loved_unique = int(getattr(analytics, "loved_tracks_count", 0) or 0)
+        loved_plays = int(getattr(analytics, "loved_scrobbles_count", 0) or 0)
         pressure_points = _build_pressure_vs_bpm_points(scrobbles)
         pressure_sensitivity = _compute_pressure_sensitivity_index(pressure_points)
 
@@ -1022,13 +1048,19 @@ class DataVizEngine:
             dominant_genre=top_genre,
             # Computed from real pressure_msl readings when backfilled, else null.
             pressure_sensitivity_index=pressure_sensitivity,
+            loved_tracks_count=loved_unique if loved_unique > 0 else None,
+            loved_scrobbles_count=loved_plays if loved_plays > 0 else None,
+            last_scrobble_at=getattr(analytics, "last_scrobble_at", None),
+            last_synced_at=getattr(analytics, "last_synced_at", None),
+            lastfm_username=getattr(analytics, "lastfm_username", None),
+            is_seed_corpus=bool(getattr(scrobble_res, "is_seed_corpus", False)),
         )
 
         return DataVizDashboardResponse(
             summary_stats=summary,
             pressure_vs_bpm=pressure_points,
             weather_affinity_breakdown=affinity,
-            hourly_solar_heatmap=_build_hourly_solar_heatmap(),
+            hourly_solar_heatmap=_build_hourly_solar_heatmap(user_id=user_id),
             decade_sonic_dna=_build_decade_sonic_dna(),
         )
 

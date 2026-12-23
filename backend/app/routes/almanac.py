@@ -521,14 +521,27 @@ async def post_graph_on_demand(
     "/scrobbles/sync", response_model=ScrobbleSearchResponse, summary="Sync Last.fm scrobbles into Firestore"
 )
 async def sync_scrobbles(
-    # No default. Defaulting to a real handle meant a caller who omitted the
-    # parameter pulled a named person's listening history into their own
-    # almanac. An absent username is a 422, not somebody else's account.
-    lastfm_user: str = Query(..., min_length=1, description="Last.fm username to sync"),
+    # Optional ONLY when the caller already paired a Last.fm handle in TokenVault.
+    # Unpaired callers still receive 422 rather than silently syncing someone else's account.
+    lastfm_user: str | None = Query(
+        default=None,
+        min_length=1,
+        description="Last.fm username to sync (defaults to your paired Last.fm handle)",
+    ),
     user: AuthUser = Depends(_resolve_user),
 ) -> ScrobbleSearchResponse:
     """Sync live recent scrobbles from Last.fm into Firestore `scrobbles` collection."""
-    return await sync_scrobbles_from_lastfm(user.uid, lastfm_username=lastfm_user)
+    resolved_handle = (lastfm_user or "").strip()
+    if not resolved_handle:
+        from .pairing import _get_paired_account
+
+        resolved_handle = str((await _get_paired_account(user.uid, "lastfm")) or "").strip()
+    if not resolved_handle:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide lastfm_user or pair your Last.fm account under Setup first.",
+        )
+    return await sync_scrobbles_from_lastfm(user.uid, lastfm_username=resolved_handle)
 
 
 @router.get("/forges/{playlist_id}", summary="Fetch a full forged playlist from Almanac history")

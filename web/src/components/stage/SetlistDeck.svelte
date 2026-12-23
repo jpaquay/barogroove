@@ -53,6 +53,36 @@
 
   const activeTrack = $derived(bgStore.playlist?.tracks?.[snap.index] ?? null);
 
+  const targetBpm = $derived.by(() => {
+    const sonic = bgStore.playlist?.sonic_target;
+    if (!sonic) return null;
+    if (typeof sonic.tempo_bpm === 'number' && sonic.tempo_bpm > 0) {
+      return Math.round(sonic.tempo_bpm);
+    }
+    if (typeof sonic.tempo === 'number') {
+      return Math.round(62 + Math.max(0, Math.min(1, sonic.tempo)) * 96);
+    }
+    return null;
+  });
+
+  const moodMeters = $derived.by(() => {
+    const sonic = bgStore.playlist?.sonic_target;
+    if (!sonic) return [];
+    const specs: Array<{ key: string; label: string; color: string }> = [
+      { key: 'valence', label: 'VALENCE', color: '#facc15' },
+      { key: 'energy', label: 'ENERGY', color: '#ff6b4a' },
+      { key: 'acousticness', label: 'ACOUSTIC', color: '#00d4aa' },
+      { key: 'grit', label: 'GRIT', color: '#bd00ff' },
+      { key: 'spatiality', label: 'SPACE', color: '#474dff' },
+    ];
+    return specs
+      .filter((s) => typeof sonic[s.key] === 'number')
+      .map((s) => ({
+        ...s,
+        pct: Math.round(Math.max(0, Math.min(1, Number(sonic[s.key]))) * 100),
+      }));
+  });
+
   const spotifyEmbedUrl = $derived.by(() => {
     const plUrl = bgStore.playlist?.sink?.external_url;
     if (plUrl && plUrl.includes('open.spotify.com/playlist/')) {
@@ -145,10 +175,11 @@
   {#if bgStore.loadingStage && !bgStore.playlist}
     <div class="empty-state mono">BOOTING STAGE INSTRUMENT...</div>
   {:else if bgStore.playlist}
-    <header class="deck-header">
+    <header class="deck-header" data-pad-theme={bgStore.playlist.theme_id}>
       <div class="title-block">
-        <span class="mono tag">
+        <span class="mono tag" style:color="var(--theme-accent)">
           {bgStore.playlist.theme_id.replaceAll('_', ' ').toUpperCase()} · {bgStore.playlist.tracks.length} TRACKS
+          {#if targetBpm}· ~{targetBpm} BPM{/if}
         </span>
         <h2>{bgStore.playlist.title}</h2>
         <p class="rationale-body">{bgStore.playlist.rationale.body}</p>
@@ -162,6 +193,23 @@
       </div>
     </header>
 
+    {#if moodMeters.length > 0}
+      <div class="sonic-dna-strip" aria-label="Sonic DNA signature">
+        <span class="mono dna-title">SONIC DNA</span>
+        <div class="dna-meters">
+          {#each moodMeters as m}
+            <div class="dna-item" title={`${m.label}: ${m.pct}%`}>
+              <span class="mono dna-lbl">{m.label}</span>
+              <div class="dna-track">
+                <div class="dna-fill" style:width={`${m.pct}%`} style:background={m.color}></div>
+              </div>
+              <span class="mono dna-val">{m.pct}%</span>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
     <!-- Now Playing Console -->
     {#if activeTrack}
       <div class="now-playing">
@@ -173,7 +221,12 @@
           {/if}
         </div>
         <div class="np-meta">
-          <div class="np-title">{activeTrack.track.title}</div>
+          <div class="np-title-row">
+            <span class="np-title">{activeTrack.track.title}</span>
+            <span class="eq-bars" class:paused={!snap.playing} aria-hidden="true">
+              <span></span><span></span><span></span><span></span>
+            </span>
+          </div>
           <div class="np-artist">{activeTrack.track.artist}</div>
           <div class="np-why">{activeTrack.why}</div>
           <div class="progress-bar">
@@ -250,7 +303,13 @@
             class="track-main"
             onclick={() => previewPlayer.selectTrack(idx, true)}
           >
-            <span class="mono idx">{String(idx + 1).padStart(2, '0')}</span>
+            <span class="mono idx">
+              {#if current && snap.playing}
+                <span class="eq-bars" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+              {:else}
+                {String(idx + 1).padStart(2, '0')}
+              {/if}
+            </span>
             <div class="t-info">
               <div class="t-title">{st.track.title}</div>
               <div class="t-sub">{st.track.artist} · <span class="why-inline">{st.why}</span></div>
@@ -391,6 +450,61 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
+  }
+  .np-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sonic-dna-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: var(--radius-module);
+    background: var(--bg-sunken);
+    border: 1px solid var(--border-hairline);
+  }
+  .dna-title {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--ink-muted);
+  }
+  .dna-meters {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 640px) {
+    .dna-meters {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  .dna-item {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .dna-lbl {
+    font-size: 9.5px;
+    color: var(--ink-secondary);
+  }
+  .dna-track {
+    height: 5px;
+    border-radius: 99px;
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+  .dna-fill {
+    height: 100%;
+    border-radius: 99px;
+    transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .dna-val {
+    font-size: 10px;
+    color: var(--ink-muted);
   }
   .np-title {
     font-size: 15px;

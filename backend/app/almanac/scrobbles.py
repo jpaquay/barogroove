@@ -128,6 +128,12 @@ class ScrobbleAnalytics(BaseModel):
     total_scrobbles: int = 160717
     unique_tracks: int = 44361
     unique_artists: int = 13019
+    loved_tracks_count: int = 0
+    loved_scrobbles_count: int = 0
+    last_scrobble_uts: int | None = None
+    last_scrobble_at: str | None = None
+    last_synced_at: str | None = None
+    lastfm_username: str | None = None
     avg_bpm: float = 102.4
     avg_energy: float = 0.54
     top_artists: list[dict[str, Any]] = Field(default_factory=list)
@@ -147,6 +153,9 @@ class ScrobbleSearchResponse(BaseModel):
     bytes_billed: int = 0
     estimated_cost_usd: float = 0.0
     execution_ms: float = 0.0
+    delta_added: int = 0
+    loved_tracks_count: int = 0
+    sync_warning: str | None = None
 
 
 class ComplexAnalyticsResponse(BaseModel):
@@ -639,14 +648,50 @@ def _load_seed_summary() -> dict[str, Any] | None:
         return _SEED_SUMMARY_CACHE["data"]
 
 
+def _summary_belongs_to_user(parsed: dict[str, Any], uid: str) -> bool:
+    """Verify tenant ownership before accepting a fallback summary doc."""
+    doc_uid = str(parsed.get("user_id") or "").strip()
+    doc_uids = [str(u).strip() for u in (parsed.get("user_ids") or []) if str(u).strip()]
+    return doc_uid == uid or uid in doc_uids
+
+
+def _read_firestore_summary_doc(doc_id: str, token: str) -> dict[str, Any] | None:
+    """Reads a single ``scrobble_summaries/{doc_id}`` document via Firestore REST."""
+    q_doc = urllib.parse.quote(doc_id, safe="")
+    url = (
+        f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}"
+        f"/databases/(default)/documents/scrobble_summaries/{q_doc}"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        fields = raw.get("fields", {})
+        parsed = {k: _fs_val(v) for k, v in fields.items()}
+        return parsed or None
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            _invalidate_gcp_token()
+        logger.debug("Firestore REST summary read fallback for %s: %s", doc_id, exc)
+    except Exception as exc:
+        logger.debug("Firestore REST summary read fallback for %s: %s", doc_id, exc)
+    return None
+
+
 def fetch_firestore_summary(
-    user_id: str | None = None, *, allow_seed_fallback: bool = True
+    user_id: str | None = None,
+    *,
+    allow_seed_fallback: bool = True,
+    fallback_handle: str | None = None,
 ) -> dict[str, Any] | None:
     """Fetches a user's isolated summary rollup, or the read-only seed summary when unimported.
 
     - For an authenticated ``user_id``, checks ONLY that user's in-memory cache,
       isolated disk namespace (``users/<slug>/summary_cache.json``), and Firestore
       document (``scrobble_summaries/{user_id}``).
+    - If ``fallback_handle`` is provided and ``scrobble_summaries/{user_id}`` is
+      missing, checks ``scrobble_summaries/{fallback_handle}`` ONLY when its
+      stored ``user_id`` or ``user_ids`` explicitly belongs to ``user_id``.
     - Never reads or writes another user's summary, and never writes into
       ``data/scrobbles/``.
     - When ``allow_seed_fallback=True`` (default) and no personal summary exists,
@@ -674,36 +719,25 @@ def fetch_firestore_summary(
 
     token = _get_gcp_token()
     if token:
-        q_uid = urllib.parse.quote(uid, safe="")
-        url = (
-            f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}"
-            f"/databases/(default)/documents/scrobble_summaries/{q_uid}"
-        )
-        try:
-            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
-            fields = raw.get("fields", {})
-            parsed = {k: _fs_val(v) for k, v in fields.items()}
-            if parsed:
-                with _SUMMARY_LOCK:
-                    _USER_SUMMARY_CACHE[uid] = {"data": parsed, "ts": now}
-                try:
-                    seed_corpus.write_text(
-                        seed_corpus.user_writable_path(uid, "summary_cache.json"),
-                        json.dumps(parsed),
-                    )
-                except seed_corpus.SeedCorpusWriteRefused:
-                    raise
-                except Exception:
-                    pass
-                return parsed
-        except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403):
-                _invalidate_gcp_token()
-            logger.debug("Firestore REST summary read fallback for %s: %s", uid, exc)
-        except Exception as exc:
-            logger.debug("Firestore REST summary read fallback for %s: %s", uid, exc)
+        parsed = _read_firestore_summary_doc(uid, token)
+        handle_clean = (fallback_handle or "").strip()
+        if parsed is None and handle_clean and handle_clean != uid:
+            candidate = _read_firestore_summary_doc(handle_clean, token)
+            if candidate and _summary_belongs_to_user(candidate, uid):
+                parsed = candidate
+        if parsed:
+            with _SUMMARY_LOCK:
+                _USER_SUMMARY_CACHE[uid] = {"data": parsed, "ts": now}
+            try:
+                seed_corpus.write_text(
+                    seed_corpus.user_writable_path(uid, "summary_cache.json"),
+                    json.dumps(parsed),
+                )
+            except seed_corpus.SeedCorpusWriteRefused:
+                raise
+            except Exception:
+                pass
+            return parsed
 
     return _load_seed_summary() if allow_seed_fallback else None
 
@@ -882,8 +916,37 @@ def _load_seed_corpus_index() -> _CorpusIndex:
         return _SEED_CORPUS_INDEX
 
 
+def _rows_from_summary_top_tracks(uid: str, summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """Hydrate lightweight catalog rows from a persisted Firestore summary's ``top_tracks_overall``."""
+    rows: list[dict[str, Any]] = []
+    for idx, t in enumerate(summary.get("top_tracks_overall") or []):
+        if not isinstance(t, dict):
+            continue
+        title = str(t.get("title") or t.get("track") or "").strip()
+        artist = str(t.get("artist") or "").strip()
+        if not title or not artist:
+            continue
+        rows.append(
+            {
+                "catalog_id": t.get("id") or f"{seed_corpus.user_namespace_slug(uid)}_top_{idx}",
+                "id": t.get("id") or f"{seed_corpus.user_namespace_slug(uid)}_top_{idx}",
+                "user_id": uid,
+                "title": title,
+                "track": title,
+                "artist": artist,
+                "album": t.get("album"),
+                "tags": list(t.get("tags") or []),
+                "weather_theme": _canonicalize_theme_id(t.get("weather_theme"), default="petrichor"),
+                "bpm_estimate": int(t.get("bpm_estimate") or 102),
+                "energy_estimate": float(t.get("energy_estimate") or 0.54),
+                "play_count": int(t.get("play_count") or t.get("scrobble_count") or 1),
+            }
+        )
+    return rows
+
+
 def _load_user_corpus_index(user_id: str) -> _CorpusIndex | None:
-    """Loads ``user_id``'s isolated personal corpus from LRU+TTL cache or disk, or ``None`` if unimported."""
+    """Loads ``user_id``'s isolated personal corpus from LRU+TTL cache, disk, or Firestore summary."""
     if _is_anonymous_or_seed_only(user_id):
         return None
     uid = user_id.strip()
@@ -894,37 +957,54 @@ def _load_user_corpus_index(user_id: str) -> _CorpusIndex | None:
             return cached
 
     catalog_path = seed_corpus.user_readable_path(uid, "track_catalog.jsonl")
-    if catalog_path is None:
-        return None
+    if catalog_path is not None:
+        raw_rows: list[dict[str, Any]] = []
+        try:
+            with catalog_path.open("r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        raw_rows.append(json.loads(line))
+        except Exception as exc:
+            logger.debug("Error loading user catalog JSONL for %s: %s", uid, exc)
+            return None
 
-    raw_rows: list[dict[str, Any]] = []
-    try:
-        with catalog_path.open("r", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    raw_rows.append(json.loads(line))
-    except Exception as exc:
-        logger.debug("Error loading user catalog JSONL for %s: %s", uid, exc)
-        return None
+        yr_idx: dict[str, dict[str, int]] | None = None
+        hr_idx: dict[str, dict[str, int]] | None = None
+        scrobbles_path = seed_corpus.user_readable_path(uid, "scrobbles.jsonl")
+        if scrobbles_path is not None:
+            yr_idx, hr_idx = _load_temporal_indices_from_scrobbles_jsonl(scrobbles_path)
 
-    yr_idx: dict[str, dict[str, int]] | None = None
-    hr_idx: dict[str, dict[str, int]] | None = None
-    scrobbles_path = seed_corpus.user_readable_path(uid, "scrobbles.jsonl")
-    if scrobbles_path is not None:
-        yr_idx, hr_idx = _load_temporal_indices_from_scrobbles_jsonl(scrobbles_path)
+        user_summary = fetch_firestore_summary(user_id=uid, allow_seed_fallback=False) or {}
+        corpus = _build_corpus_index_from_rows(
+            raw_rows,
+            user_id=uid,
+            is_seed_corpus=False,
+            artist_yearly=yr_idx,
+            artist_hourly=hr_idx,
+            summary_data=user_summary,
+        )
+        with _CATALOG_LOCK:
+            _USER_CORPUS_CACHE[uid] = corpus
+        return corpus
 
-    user_summary = fetch_firestore_summary(user_id=uid, allow_seed_fallback=False) or {}
-    corpus = _build_corpus_index_from_rows(
-        raw_rows,
-        user_id=uid,
-        is_seed_corpus=False,
-        artist_yearly=yr_idx,
-        artist_hourly=hr_idx,
-        summary_data=user_summary,
-    )
-    with _CATALOG_LOCK:
-        _USER_CORPUS_CACHE[uid] = corpus
-    return corpus
+    # Cold-start recovery on stateless Cloud Run containers: hydrate from the user's
+    # verified personal Firestore summary (`scrobble_summaries/{uid}`) when present.
+    cold_summary = fetch_firestore_summary(user_id=uid, allow_seed_fallback=False)
+    if cold_summary and int(cold_summary.get("total_scrobbles") or 0) > 0:
+        has_owner_field = bool(cold_summary.get("user_id") or cold_summary.get("user_ids"))
+        if not has_owner_field or _summary_belongs_to_user(cold_summary, uid):
+            raw_rows = _rows_from_summary_top_tracks(uid, cold_summary)
+            corpus = _build_corpus_index_from_rows(
+                raw_rows,
+                user_id=uid,
+                is_seed_corpus=False,
+                summary_data=cold_summary,
+            )
+            with _CATALOG_LOCK:
+                _USER_CORPUS_CACHE[uid] = corpus
+            return corpus
+
+    return None
 
 
 def _get_corpus_index(user_id: str | None = None) -> _CorpusIndex:
@@ -1316,6 +1396,12 @@ def _analytics_from_corpus_rows(
         total_scrobbles=int(summary.get("total_scrobbles") or total_plays),
         unique_tracks=int(summary.get("unique_tracks_count") or unique_tracks),
         unique_artists=int(summary.get("unique_artists_count") or len(artist_counts)),
+        loved_tracks_count=int(summary.get("loved_tracks_count") or 0),
+        loved_scrobbles_count=int(summary.get("loved_scrobbles_count") or 0),
+        last_scrobble_uts=(int(summary["last_scrobble_uts"]) if summary.get("last_scrobble_uts") else None),
+        last_scrobble_at=str(summary.get("last_scrobble_at") or "").strip() or None,
+        last_synced_at=str(summary.get("updated_at") or "").strip() or None,
+        lastfm_username=str(summary.get("lastfm_user") or "").strip() or None,
         avg_bpm=round(float(summary.get("avg_bpm") or (bpm_weighted / denom if total_plays else 102.0)), 1),
         avg_energy=round(
             float(summary.get("avg_energy") or (energy_weighted / denom if total_plays else 0.54)), 2
@@ -1363,6 +1449,14 @@ def get_15year_analytics(user_id: str | None = None) -> ScrobbleAnalytics:
             total_scrobbles=int(summary.get("total_scrobbles", 160717)),
             unique_tracks=int(summary.get("unique_tracks_count", 44361)),
             unique_artists=int(summary.get("unique_artists_count", 13019)),
+            loved_tracks_count=int(summary.get("loved_tracks_count") or 0),
+            loved_scrobbles_count=int(summary.get("loved_scrobbles_count") or 0),
+            last_scrobble_uts=(
+                int(summary["last_scrobble_uts"]) if summary.get("last_scrobble_uts") else None
+            ),
+            last_scrobble_at=str(summary.get("last_scrobble_at") or "").strip() or None,
+            last_synced_at=str(summary.get("updated_at") or "").strip() or None,
+            lastfm_username=str(summary.get("lastfm_user") or "").strip() or None,
             avg_bpm=float(summary.get("avg_bpm") or 102.4),
             avg_energy=float(summary.get("avg_energy") or 0.54),
             top_artists=top_artists,
@@ -2330,6 +2424,103 @@ def _sonic_dna_for_track(artist: str, track: str) -> dict[str, Any]:
     }
 
 
+class _LastfmApiError(Exception):
+    """Structured error from Last.fm REST API (e.g. error 33 Pro Required)."""
+
+    def __init__(self, code: int | None, message: str, http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.http_status = http_status
+
+
+def _fetch_lastfm_json(url: str, *, timeout: float = 10.0) -> dict[str, Any]:
+    """Fetch a Last.fm API JSON response with an honest User-Agent and structured errors."""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "BaroGroove/2.0 (+https://bg.netdev.be)"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8")) or {}
+    except urllib.error.HTTPError as exc:
+        body_text = ""
+        try:
+            body_text = exc.read().decode("utf-8", errors="replace")
+            parsed = json.loads(body_text) if body_text else {}
+        except Exception:
+            parsed = {}
+        err_code = parsed.get("error") if isinstance(parsed, dict) else None
+        err_msg = str(
+            (parsed.get("message") if isinstance(parsed, dict) else "") or body_text or f"HTTP {exc.code}"
+        )
+        raise _LastfmApiError(
+            int(err_code) if err_code is not None else None,
+            err_msg,
+            http_status=exc.code,
+        ) from exc
+    if isinstance(payload, dict) and payload.get("error"):
+        raise _LastfmApiError(
+            int(payload["error"]) if str(payload["error"]).isdigit() else None,
+            str(payload.get("message") or f"Last.fm error {payload['error']}"),
+            http_status=200,
+        )
+    return payload if isinstance(payload, dict) else {}
+
+
+def _query_bq_user_rollup(user_id: str, token: str) -> dict[str, Any] | None:
+    """Query ``barogroove_analytics.scrobbles`` for authoritative per-user rollup stats."""
+    sql = (
+        f"SELECT COUNT(*) AS total_rows, "
+        f"COUNT(DISTINCT track_key) AS unique_tracks, "
+        f"COUNT(DISTINCT artist_norm) AS unique_artists, "
+        f"COUNTIF(loved) AS loved_rows, "
+        f"COUNT(DISTINCT IF(loved, track_key, NULL)) AS unique_loved_tracks, "
+        f"ROUND(AVG(bpm_estimate), 1) AS avg_bpm, "
+        f"ROUND(AVG(energy_estimate), 2) AS avg_energy, "
+        f"MAX(uts) AS max_uts, "
+        f"ANY_VALUE(lastfm_user) AS lastfm_user "
+        f"FROM `{PROJECT_ID}.{BQ_DATASET}.scrobbles` "
+        f"WHERE user_id = @user_id"
+    )
+    url = f"https://bigquery.googleapis.com/bigquery/v2/projects/{PROJECT_ID}/queries"
+    body = {
+        "query": sql,
+        "useLegacySql": False,
+        "useQueryCache": True,
+        "maximumBytesBilled": "104857600",
+        "timeoutMs": 12000,
+        "parameterMode": "NAMED",
+        "queryParameters": [
+            {
+                "name": "user_id",
+                "parameterType": {"type": "STRING"},
+                "parameterValue": {"value": user_id},
+            }
+        ],
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=14.0) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        fields = res.get("schema", {}).get("fields", [])
+        rows = res.get("rows", [])
+        if not rows:
+            return None
+        fvals = rows[0].get("f", [])
+        return {
+            fields[i]["name"]: _parse_bq_value(fields[i], fvals[i].get("v"))
+            for i in range(min(len(fields), len(fvals)))
+        }
+    except Exception as exc:
+        logger.debug("BigQuery rollup query skipped for %s: %s", user_id, exc)
+        return None
+
+
 def _build_user_summary(
     user_id: str,
     catalog_rows: list[dict[str, Any]],
@@ -2340,14 +2531,34 @@ def _build_user_summary(
     weekday_counts: dict[str, int] | None = None,
     last_scrobble_uts: int = 0,
     loved_tracks_count: int = 0,
+    loved_scrobbles_count: int = 0,
     live_playcount: int = 0,
     live_artist_count: int = 0,
+    live_track_count: int = 0,
     lastfm_username: str | None = None,
+    existing_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Builds a self-contained per-user summary rollup strictly from that user's own tracks."""
-    analytics = _analytics_from_corpus_rows(catalog_rows)
-    total_plays = max(analytics.total_scrobbles, int(live_playcount or 0))
-    unique_artists = max(analytics.unique_artists, int(live_artist_count or 0))
+    prior = existing_summary or {}
+    prior_tracks = int(prior.get("unique_tracks_count") or 0)
+    # Preserve richer historical rollups when operating on a partial/cold-start track slice.
+    preserve_prior_hist = prior_tracks > len(catalog_rows) and len(catalog_rows) <= 100
+    analytics = _analytics_from_corpus_rows(catalog_rows, prior if preserve_prior_hist else None)
+    total_plays = max(
+        analytics.total_scrobbles,
+        int(prior.get("total_scrobbles") or 0),
+        int(live_playcount or 0),
+    )
+    unique_tracks = max(
+        len(catalog_rows),
+        prior_tracks,
+        int(live_track_count or 0),
+    )
+    unique_artists = max(
+        analytics.unique_artists,
+        int(prior.get("unique_artists_count") or 0),
+        int(live_artist_count or 0),
+    )
     top_tracks = [
         {
             "id": str(r.get("catalog_id") or r.get("id") or ""),
@@ -2364,13 +2575,20 @@ def _build_user_summary(
             catalog_rows, key=lambda x: int(x.get("_play_count") or x.get("play_count") or 1), reverse=True
         )[:50]
     ]
+    if preserve_prior_hist and prior.get("top_tracks_overall") and len(top_tracks) < 50:
+        top_tracks = list(prior.get("top_tracks_overall") or top_tracks)
+
     summary: dict[str, Any] = {
         "user_id": user_id,
-        "lastfm_user": lastfm_username or "",
+        "lastfm_user": lastfm_username or str(prior.get("lastfm_user") or ""),
         "total_scrobbles": total_plays,
-        "unique_tracks_count": len(catalog_rows),
+        "unique_tracks_count": unique_tracks,
         "unique_artists_count": unique_artists,
-        "loved_tracks_count": int(loved_tracks_count or 0),
+        "loved_tracks_count": max(int(loved_tracks_count or 0), int(prior.get("loved_tracks_count") or 0)),
+        "loved_scrobbles_count": max(
+            int(loved_scrobbles_count or 0),
+            int(prior.get("loved_scrobbles_count") or 0),
+        ),
         "avg_bpm": analytics.avg_bpm,
         "avg_energy": analytics.avg_energy,
         "top_artists_overall": analytics.top_artists,
@@ -2383,9 +2601,19 @@ def _build_user_summary(
         "weekday_histogram": {str(w): int((weekday_counts or {}).get(str(w), 0)) for w in range(7)},
         "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    if last_scrobble_uts > 0:
-        summary["last_scrobble_uts"] = int(last_scrobble_uts)
-        summary["last_scrobble_at"] = datetime.fromtimestamp(int(last_scrobble_uts), tz=UTC).strftime(
+    if prior.get("first_scrobble_uts"):
+        summary["first_scrobble_uts"] = int(prior["first_scrobble_uts"])
+    if prior.get("first_scrobble_at"):
+        summary["first_scrobble_at"] = prior["first_scrobble_at"]
+    if prior.get("bigquery_dataset"):
+        summary["bigquery_dataset"] = prior["bigquery_dataset"]
+    if prior.get("user_ids"):
+        summary["user_ids"] = list(prior["user_ids"])
+
+    effective_max_uts = max(int(last_scrobble_uts or 0), int(prior.get("last_scrobble_uts") or 0))
+    if effective_max_uts > 0:
+        summary["last_scrobble_uts"] = effective_max_uts
+        summary["last_scrobble_at"] = datetime.fromtimestamp(effective_max_uts, tz=UTC).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
     return summary
@@ -2591,206 +2819,279 @@ def _sync_scrobbles_from_lastfm_sync(
         return search_scrobbles(uid)
 
     lfm_key = _resolve_lastfm_api_key()
-    if not lfm_key:
-        return search_scrobbles(uid)
+    token = _get_gcp_token()
 
     # Read ONLY this user's own prior summary/corpus — never seed another user's sync with the demo corpus.
-    existing_summary = fetch_firestore_summary(user_id=uid, allow_seed_fallback=False) or {}
+    existing_summary = (
+        fetch_firestore_summary(user_id=uid, allow_seed_fallback=False, fallback_handle=handle) or {}
+    )
     existing_corpus = _load_user_corpus_index(uid)
 
-    try:
-        prev_max_uts = int(existing_summary.get("last_scrobble_uts") or 0)
-        q_user = urllib.parse.quote(handle)
+    prev_max_uts = int(existing_summary.get("last_scrobble_uts") or 0)
+    live_playcount = int(existing_summary.get("total_scrobbles") or 0)
+    live_artist_count = int(existing_summary.get("unique_artists_count") or 0)
+    live_track_count = int(existing_summary.get("unique_tracks_count") or 0)
+    live_loved_count = int(existing_summary.get("loved_tracks_count") or 0)
+    loved_scrobbles_count = int(existing_summary.get("loved_scrobbles_count") or 0)
 
-        # 1. Fetch live profile totals & loved tracks from Last.fm
-        info_url = f"https://ws.audioscrobbler.com/2.0/?method=user.getInfo&user={q_user}&api_key={lfm_key}&format=json"
-        with urllib.request.urlopen(info_url, timeout=8.0) as r_info:
-            uinfo = (json.loads(r_info.read().decode("utf-8")) or {}).get("user") or {}
-        live_playcount = int(uinfo.get("playcount") or existing_summary.get("total_scrobbles") or 0)
-        live_artist_count = int(
-            uinfo.get("artist_count") or existing_summary.get("unique_artists_count") or 0
-        )
+    raw_delta: list[dict[str, Any]] = []
+    loved_track_keys: set[tuple[str, str]] = set()
+    sync_warning: str | None = None
+    cache_status = "LIVE_LASTFM_SYNC"
 
-        loved_url = f"https://ws.audioscrobbler.com/2.0/?method=user.getLovedTracks&user={q_user}&api_key={lfm_key}&limit=1&page=1&format=json"
-        with urllib.request.urlopen(loved_url, timeout=8.0) as r_loved:
-            loved_attr = ((json.loads(r_loved.read().decode("utf-8")) or {}).get("lovedtracks") or {}).get(
-                "@attr"
-            ) or {}
-        live_loved_count = int(loved_attr.get("total") or existing_summary.get("loved_tracks_count") or 0)
+    if lfm_key:
+        try:
+            q_user = urllib.parse.quote(handle)
 
-        # 2. Fetch delta scrobbles since prev_max_uts + 1 (or initial pages when prev_max_uts == 0)
-        raw_delta: list[dict[str, Any]] = []
-        from_param = f"&from={prev_max_uts + 1}" if prev_max_uts > 0 else ""
-        for page in range(1, 6):
-            recent_url = (
-                f"https://ws.audioscrobbler.com/2.0/?method=user.getRecentTracks"
-                f"&user={q_user}&api_key={lfm_key}&limit=200&page={page}"
-                f"{from_param}&extended=1&format=json"
+            # 1. Fetch live profile totals & loved tracks from Last.fm
+            info_url = (
+                f"https://ws.audioscrobbler.com/2.0/?method=user.getInfo"
+                f"&user={q_user}&api_key={lfm_key}&format=json"
             )
-            with urllib.request.urlopen(recent_url, timeout=10.0) as r_rec:
-                rt = (json.loads(r_rec.read().decode("utf-8")) or {}).get("recenttracks") or {}
-            tracks = rt.get("track") or []
-            if isinstance(tracks, dict):
-                tracks = [tracks]
-            for t in tracks:
-                if isinstance(t, dict) and (t.get("@attr") or {}).get("nowplaying") == "true":
-                    continue
-                raw_delta.append(t)
-            total_pages = int((rt.get("@attr") or {}).get("totalPages") or 1)
-            if page >= total_pages:
-                break
+            uinfo = _fetch_lastfm_json(info_url, timeout=8.0).get("user") or {}
+            live_playcount = max(live_playcount, int(uinfo.get("playcount") or 0))
+            live_artist_count = max(live_artist_count, int(uinfo.get("artist_count") or 0))
 
-        raw_delta.sort(key=lambda x: int((x.get("date") or {}).get("uts") or 0))
+            for lpage in range(1, 11):
+                loved_url = (
+                    f"https://ws.audioscrobbler.com/2.0/?method=user.getLovedTracks"
+                    f"&user={q_user}&api_key={lfm_key}&limit=200&page={lpage}&format=json"
+                )
+                loved_root = _fetch_lastfm_json(loved_url, timeout=8.0).get("lovedtracks") or {}
+                loved_attr = loved_root.get("@attr") or {}
+                live_loved_count = max(live_loved_count, int(loved_attr.get("total") or 0))
+                loved_items = loved_root.get("track") or []
+                if isinstance(loved_items, dict):
+                    loved_items = [loved_items]
+                for lt in loved_items:
+                    if not isinstance(lt, dict):
+                        continue
+                    la = lt.get("artist") or {}
+                    la_name = (
+                        str(la.get("name") or la.get("#text") or "") if isinstance(la, dict) else str(la)
+                    )
+                    lt_name = str(lt.get("name") or "")
+                    if la_name and lt_name:
+                        loved_track_keys.add((_norm(la_name), _norm(lt_name)))
+                loved_total_pages = int(loved_attr.get("totalPages") or 1)
+                if lpage >= loved_total_pages or not loved_items:
+                    break
 
-        by_norm: dict[tuple[str, str], dict[str, Any]] = {}
-        if existing_corpus is not None:
-            for row in existing_corpus.catalog_dicts:
-                by_norm[(row["_anorm"], row["_tnorm"])] = dict(row)
-
-        yearly_counts = {str(k): int(v) for k, v in (existing_summary.get("yearly_counts") or {}).items()}
-        monthly_counts = {str(k): int(v) for k, v in (existing_summary.get("monthly_counts") or {}).items()}
-        hourly_counts = {
-            str(k): int(v) for k, v in (existing_summary.get("hourly_histogram_utc") or {}).items()
-        }
-        weekday_counts = {
-            str(k): int(v) for k, v in (existing_summary.get("weekday_histogram") or {}).items()
-        }
-        artist_yearly: dict[str, dict[str, int]] = (
-            {k: dict(v) for k, v in existing_corpus.artist_yearly.items()}
-            if existing_corpus is not None
-            else {}
-        )
-        artist_hourly: dict[str, dict[str, int]] = (
-            {k: dict(v) for k, v in existing_corpus.artist_hourly.items()}
-            if existing_corpus is not None
-            else {}
-        )
-
-        new_fs_writes: list[dict[str, Any]] = []
-        new_bq_rows: list[dict[str, Any]] = []
-        base_doc_prefix = f"projects/{PROJECT_ID}/databases/(default)/documents"
-        new_max_uts = prev_max_uts
-        uid_slug = seed_corpus.user_namespace_slug(uid)
-
-        for raw in raw_delta:
-            uts_str = (raw.get("date") or {}).get("uts")
-            if not uts_str:
-                continue
-            uts = int(uts_str)
-            if uts <= prev_max_uts:
-                continue
-            if uts > new_max_uts:
-                new_max_uts = uts
-            artist_obj = raw.get("artist") or {}
-            artist = str(
-                artist_obj.get("name") or artist_obj.get("#text")
-                if isinstance(artist_obj, dict)
-                else artist_obj or "Unknown Artist"
-            ).strip()
-            track = str(raw.get("name") or "Unknown Track").strip()
-            album_obj = raw.get("album") or {}
-            album_raw = album_obj.get("#text") if isinstance(album_obj, dict) else album_obj
-            album = str(album_raw or "").strip() or None
-            loved = str(raw.get("loved", "0")) == "1"
-
-            anorm = _norm(artist)
-            tnorm = _norm(track)
-            tk = f"{anorm}::{tnorm}"
-            h8 = hashlib.sha1(tk.encode("utf-8")).hexdigest()[:8]
-            doc_id = f"{uid_slug}_{uts}_{h8}"
-
-            dt = datetime.fromtimestamp(uts, tz=UTC)
-            played_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-            played_date = dt.strftime("%Y-%m-%d")
-            yr_s = str(dt.year)
-            mo_s = dt.strftime("%Y-%m")
-            hr_s = str(dt.hour)
-            wd_s = str(dt.weekday())
-
-            yearly_counts[yr_s] = yearly_counts.get(yr_s, 0) + 1
-            monthly_counts[mo_s] = monthly_counts.get(mo_s, 0) + 1
-            hourly_counts[hr_s] = hourly_counts.get(hr_s, 0) + 1
-            weekday_counts[wd_s] = weekday_counts.get(wd_s, 0) + 1
-            artist_yearly.setdefault(anorm, {})
-            artist_hourly.setdefault(anorm, {})
-            artist_yearly[anorm][yr_s] = artist_yearly[anorm].get(yr_s, 0) + 1
-            artist_hourly[anorm][hr_s] = artist_hourly[anorm].get(hr_s, 0) + 1
-
-            dna = _sonic_dna_for_track(artist, track)
-            cat_row = by_norm.get((anorm, tnorm))
-            if cat_row is not None:
-                new_pc = int(cat_row.get("play_count") or cat_row.get("_play_count") or 1) + 1
-                cat_row["play_count"] = new_pc
-                cat_row["scrobble_count"] = new_pc
-                cat_row["_play_count"] = new_pc
-                cat_row["last_played_at"] = played_iso
+            # 2. Fetch delta scrobbles since prev_max_uts + 1 (up to 25 pages / 5,000 tracks)
+            from_param = f"&from={prev_max_uts + 1}" if prev_max_uts > 0 else ""
+            for page in range(1, 26):
+                recent_url = (
+                    f"https://ws.audioscrobbler.com/2.0/?method=user.getRecentTracks"
+                    f"&user={q_user}&api_key={lfm_key}&limit=200&page={page}"
+                    f"{from_param}&extended=1&format=json"
+                )
+                rt = _fetch_lastfm_json(recent_url, timeout=10.0).get("recenttracks") or {}
+                tracks = rt.get("track") or []
+                if isinstance(tracks, dict):
+                    tracks = [tracks]
+                for t in tracks:
+                    if isinstance(t, dict) and (t.get("@attr") or {}).get("nowplaying") == "true":
+                        continue
+                    raw_delta.append(t)
+                total_pages = int((rt.get("@attr") or {}).get("totalPages") or 1)
+                if page >= total_pages or not tracks:
+                    break
+        except _LastfmApiError as lfm_exc:
+            last_date = (
+                datetime.fromtimestamp(prev_max_uts, tz=UTC).strftime("%Y-%m-%d")
+                if prev_max_uts > 0
+                else "latest snapshot"
+            )
+            if lfm_exc.code == 33:
+                cache_status = "WAREHOUSE_REFRESH_LASTFM_PRO_REQUIRED"
+                sync_warning = (
+                    "Last.fm API returned Error 33 (Pro Required) for read endpoints. "
+                    f"Refreshed from your BigQuery & Firestore Almanac archive instead; activate "
+                    f"Last.fm Pro on the API key owner account (or rotate the key) to pull new "
+                    f"scrobbles after {last_date}."
+                )
             else:
-                cat_id = f"{uid_slug}_{hashlib.sha1(tk.encode('utf-8')).hexdigest()[:16]}"
-                cat_row = {
-                    "catalog_id": cat_id,
-                    "id": cat_id,
-                    "user_id": uid,
-                    "track_key": tk,
-                    "title": track,
-                    "track": track,
-                    "track_norm": tnorm,
-                    "artist": artist,
-                    "artist_norm": anorm,
-                    "album": album,
-                    "play_count": 1,
-                    "scrobble_count": 1,
-                    "first_played_at": played_iso,
-                    "last_played_at": played_iso,
-                    "loved": loved,
-                    "weather_theme": dna["weather_theme"],
-                    "bpm_estimate": dna["bpm_estimate"],
-                    "energy_estimate": dna["energy_estimate"],
-                    "tags": dna["tags"],
-                }
-                by_norm[(anorm, tnorm)] = cat_row
+                cache_status = "WAREHOUSE_REFRESH_LASTFM_ERROR"
+                sync_warning = (
+                    f"Last.fm read unavailable ({lfm_exc.message}); "
+                    "refreshed from your BigQuery & Firestore archive."
+                )
+            logger.warning("Last.fm API rejected read during sync for %s: %s", uid, lfm_exc.message)
+        except Exception as exc:
+            cache_status = "WAREHOUSE_REFRESH_LASTFM_ERROR"
+            sync_warning = (
+                f"Last.fm sync unreachable ({exc}); refreshed from your BigQuery & Firestore archive."
+            )
+            logger.debug("Incremental Last.fm sync fallback: %s", exc)
+    else:
+        cache_status = "WAREHOUSE_REFRESH_NO_KEY"
+        sync_warning = "Last.fm API key not configured; refreshed from your BigQuery & Firestore archive."
 
-            sdoc_fields = {
-                "scrobble_id": doc_id,
-                "lastfm_user": handle,
+    # 3. Reconcile authoritative BigQuery counts when running with GCP credentials
+    bq_rollup = _query_bq_user_rollup(uid, token) if token else None
+    if bq_rollup:
+        live_playcount = max(live_playcount, int(bq_rollup.get("total_rows") or 0))
+        live_track_count = max(live_track_count, int(bq_rollup.get("unique_tracks") or 0))
+        live_artist_count = max(live_artist_count, int(bq_rollup.get("unique_artists") or 0))
+        loved_scrobbles_count = max(loved_scrobbles_count, int(bq_rollup.get("loved_rows") or 0))
+        live_loved_count = max(live_loved_count, int(bq_rollup.get("unique_loved_tracks") or 0))
+        if bq_rollup.get("max_uts"):
+            prev_max_uts = max(prev_max_uts, int(bq_rollup["max_uts"]))
+
+    raw_delta.sort(key=lambda x: int((x.get("date") or {}).get("uts") or 0))
+
+    by_norm: dict[tuple[str, str], dict[str, Any]] = {}
+    if existing_corpus is not None:
+        for row in existing_corpus.catalog_dicts:
+            by_norm[(row["_anorm"], row["_tnorm"])] = dict(row)
+
+    for l_pair in loved_track_keys:
+        if l_pair in by_norm:
+            by_norm[l_pair]["loved"] = True
+
+    yearly_counts = {str(k): int(v) for k, v in (existing_summary.get("yearly_counts") or {}).items()}
+    monthly_counts = {str(k): int(v) for k, v in (existing_summary.get("monthly_counts") or {}).items()}
+    hourly_counts = {str(k): int(v) for k, v in (existing_summary.get("hourly_histogram_utc") or {}).items()}
+    weekday_counts = {str(k): int(v) for k, v in (existing_summary.get("weekday_histogram") or {}).items()}
+    artist_yearly: dict[str, dict[str, int]] = (
+        {k: dict(v) for k, v in existing_corpus.artist_yearly.items()} if existing_corpus is not None else {}
+    )
+    artist_hourly: dict[str, dict[str, int]] = (
+        {k: dict(v) for k, v in existing_corpus.artist_hourly.items()} if existing_corpus is not None else {}
+    )
+
+    new_fs_writes: list[dict[str, Any]] = []
+    new_bq_rows: list[dict[str, Any]] = []
+    base_doc_prefix = f"projects/{PROJECT_ID}/databases/(default)/documents"
+    new_max_uts = prev_max_uts
+    uid_slug = seed_corpus.user_namespace_slug(uid)
+    delta_added = 0
+
+    for raw in raw_delta:
+        uts_str = (raw.get("date") or {}).get("uts")
+        if not uts_str:
+            continue
+        uts = int(uts_str)
+        if uts <= prev_max_uts:
+            continue
+        if uts > new_max_uts:
+            new_max_uts = uts
+        delta_added += 1
+        artist_obj = raw.get("artist") or {}
+        artist = str(
+            artist_obj.get("name") or artist_obj.get("#text")
+            if isinstance(artist_obj, dict)
+            else artist_obj or "Unknown Artist"
+        ).strip()
+        track = str(raw.get("name") or "Unknown Track").strip()
+        album_obj = raw.get("album") or {}
+        album_raw = album_obj.get("#text") if isinstance(album_obj, dict) else album_obj
+        album = str(album_raw or "").strip() or None
+        anorm = _norm(artist)
+        tnorm = _norm(track)
+        loved = str(raw.get("loved", "0")) == "1" or (anorm, tnorm) in loved_track_keys
+        if loved:
+            loved_scrobbles_count += 1
+
+        tk = f"{anorm}::{tnorm}"
+        h8 = hashlib.sha1(tk.encode("utf-8")).hexdigest()[:8]
+        doc_id = f"{uid_slug}_{uts}_{h8}"
+
+        dt = datetime.fromtimestamp(uts, tz=UTC)
+        played_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        played_date = dt.strftime("%Y-%m-%d")
+        yr_s = str(dt.year)
+        mo_s = dt.strftime("%Y-%m")
+        hr_s = str(dt.hour)
+        wd_s = str(dt.weekday())
+
+        yearly_counts[yr_s] = yearly_counts.get(yr_s, 0) + 1
+        monthly_counts[mo_s] = monthly_counts.get(mo_s, 0) + 1
+        hourly_counts[hr_s] = hourly_counts.get(hr_s, 0) + 1
+        weekday_counts[wd_s] = weekday_counts.get(wd_s, 0) + 1
+        artist_yearly.setdefault(anorm, {})
+        artist_hourly.setdefault(anorm, {})
+        artist_yearly[anorm][yr_s] = artist_yearly[anorm].get(yr_s, 0) + 1
+        artist_hourly[anorm][hr_s] = artist_hourly[anorm].get(hr_s, 0) + 1
+
+        dna = _sonic_dna_for_track(artist, track)
+        cat_row = by_norm.get((anorm, tnorm))
+        if cat_row is not None:
+            new_pc = int(cat_row.get("play_count") or cat_row.get("_play_count") or 1) + 1
+            cat_row["play_count"] = new_pc
+            cat_row["scrobble_count"] = new_pc
+            cat_row["_play_count"] = new_pc
+            cat_row["last_played_at"] = played_iso
+            if loved:
+                cat_row["loved"] = True
+        else:
+            cat_id = f"{uid_slug}_{hashlib.sha1(tk.encode('utf-8')).hexdigest()[:16]}"
+            cat_row = {
+                "catalog_id": cat_id,
+                "id": cat_id,
                 "user_id": uid,
-                "uts": uts,
-                "played_at": played_iso,
-                "year": dt.year,
-                "month": mo_s,
-                "hour_utc": dt.hour,
-                "weekday": dt.weekday(),
-                "artist": artist,
-                "artist_norm": anorm,
+                "track_key": tk,
+                "title": track,
                 "track": track,
                 "track_norm": tnorm,
+                "artist": artist,
+                "artist_norm": anorm,
                 "album": album,
+                "play_count": 1,
+                "scrobble_count": 1,
+                "first_played_at": played_iso,
+                "last_played_at": played_iso,
                 "loved": loved,
-                "track_key": tk,
                 "weather_theme": dna["weather_theme"],
                 "bpm_estimate": dna["bpm_estimate"],
                 "energy_estimate": dna["energy_estimate"],
                 "tags": dna["tags"],
             }
-            new_fs_writes.append(
-                {
-                    "update": {
-                        "name": f"{base_doc_prefix}/scrobbles/{doc_id}",
-                        "fields": {k: _to_fs_val(v) for k, v in sdoc_fields.items()},
-                    }
-                }
-            )
-            new_bq_rows.append(
-                {
-                    "insertId": doc_id,
-                    "json": {
-                        "doc_id": doc_id,
-                        **sdoc_fields,
-                        "played_date": played_date,
-                    },
-                }
-            )
+            by_norm[(anorm, tnorm)] = cat_row
 
-        catalog_rows = list(by_norm.values())
+        sdoc_fields = {
+            "scrobble_id": doc_id,
+            "lastfm_user": handle,
+            "user_id": uid,
+            "uts": uts,
+            "played_at": played_iso,
+            "year": dt.year,
+            "month": mo_s,
+            "hour_utc": dt.hour,
+            "weekday": dt.weekday(),
+            "artist": artist,
+            "artist_norm": anorm,
+            "track": track,
+            "track_norm": tnorm,
+            "album": album,
+            "loved": loved,
+            "track_key": tk,
+            "weather_theme": dna["weather_theme"],
+            "bpm_estimate": dna["bpm_estimate"],
+            "energy_estimate": dna["energy_estimate"],
+            "tags": dna["tags"],
+        }
+        new_fs_writes.append(
+            {
+                "update": {
+                    "name": f"{base_doc_prefix}/scrobbles/{doc_id}",
+                    "fields": {k: _to_fs_val(v) for k, v in sdoc_fields.items()},
+                }
+            }
+        )
+        new_bq_rows.append(
+            {
+                "insertId": doc_id,
+                "json": {
+                    "doc_id": doc_id,
+                    **sdoc_fields,
+                    "played_date": played_date,
+                },
+            }
+        )
+
+    catalog_rows = list(by_norm.values())
+    if catalog_rows or existing_summary:
         summary = _build_user_summary(
             uid,
             catalog_rows,
@@ -2800,9 +3101,12 @@ def _sync_scrobbles_from_lastfm_sync(
             weekday_counts=weekday_counts,
             last_scrobble_uts=new_max_uts,
             loved_tracks_count=live_loved_count,
+            loved_scrobbles_count=loved_scrobbles_count,
             live_playcount=live_playcount,
             live_artist_count=live_artist_count,
+            live_track_count=live_track_count,
             lastfm_username=handle,
+            existing_summary=existing_summary,
         )
 
         # Persist ONLY into user_id's isolated namespace (never touches data/scrobbles/ or other users).
@@ -2814,8 +3118,7 @@ def _sync_scrobbles_from_lastfm_sync(
             artist_hourly=artist_hourly,
         )
 
-        # 3. Persist updated summary + delta scrobbles to Firestore & BigQuery under user_id if GCP token available
-        token = _get_gcp_token()
+        # 4. Persist updated summary + delta scrobbles to Firestore & BigQuery under user_id if GCP token available
         if token:
             q_uid = urllib.parse.quote(uid, safe="")
             summary_write = {
@@ -2824,31 +3127,13 @@ def _sync_scrobbles_from_lastfm_sync(
                     "fields": {k: _to_fs_val(v) for k, v in summary.items()},
                 }
             }
-            all_writes = [summary_write] + new_fs_writes[:399]
+            all_writes = [summary_write] + new_fs_writes
             fs_batch_url = f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}/databases/(default)/documents:batchWrite"
-            fs_req = urllib.request.Request(
-                fs_batch_url,
-                data=json.dumps({"writes": all_writes}).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(fs_req, timeout=10.0):
-                    pass
-            except Exception as fs_exc:
-                logger.debug("Firestore delta batchWrite fallback: %s", fs_exc)
-
-            if new_bq_rows:
-                bq_insert_url = (
-                    f"https://bigquery.googleapis.com/bigquery/v2/projects/{PROJECT_ID}"
-                    f"/datasets/{BQ_DATASET}/tables/scrobbles/insertAll"
-                )
-                bq_req = urllib.request.Request(
-                    bq_insert_url,
-                    data=json.dumps({"rows": new_bq_rows[:500]}).encode("utf-8"),
+            for i in range(0, len(all_writes), 400):
+                chunk = all_writes[i : i + 400]
+                fs_req = urllib.request.Request(
+                    fs_batch_url,
+                    data=json.dumps({"writes": chunk}).encode("utf-8"),
                     headers={
                         "Authorization": f"Bearer {token}",
                         "Content-Type": "application/json",
@@ -2856,17 +3141,39 @@ def _sync_scrobbles_from_lastfm_sync(
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(bq_req, timeout=10.0):
+                    with urllib.request.urlopen(fs_req, timeout=10.0):
                         pass
-                except Exception as bq_exc:
-                    logger.debug("BigQuery streaming insertAll fallback: %s", bq_exc)
-    except seed_corpus.SeedCorpusWriteRefused:
-        raise
-    except Exception as exc:
-        logger.debug("Incremental Last.fm sync fallback: %s", exc)
+                except Exception as fs_exc:
+                    logger.debug("Firestore delta batchWrite fallback: %s", fs_exc)
 
+            if new_bq_rows:
+                bq_insert_url = (
+                    f"https://bigquery.googleapis.com/bigquery/v2/projects/{PROJECT_ID}"
+                    f"/datasets/{BQ_DATASET}/tables/scrobbles/insertAll"
+                )
+                for i in range(0, len(new_bq_rows), 500):
+                    bq_chunk = new_bq_rows[i : i + 500]
+                    bq_req = urllib.request.Request(
+                        bq_insert_url,
+                        data=json.dumps({"rows": bq_chunk}).encode("utf-8"),
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json",
+                        },
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(bq_req, timeout=10.0):
+                            pass
+                    except Exception as bq_exc:
+                        logger.debug("BigQuery streaming insertAll fallback: %s", bq_exc)
+
+    _invalidate_user_caches(uid, include_corpus=True)
     resp = search_scrobbles(uid)
-    resp.cache_status = "LIVE_LASTFM_SYNC"
+    resp.cache_status = cache_status
+    resp.delta_added = delta_added
+    resp.loved_tracks_count = resp.analytics.loved_tracks_count or live_loved_count
+    resp.sync_warning = sync_warning
     return resp
 
 

@@ -141,13 +141,21 @@
         }
       }}
     >
+      <defs>
+        <linearGradient id="baroArcGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#bd00ff" stop-opacity="0.72" />
+          <stop offset="50%" stop-color="#00d4aa" stop-opacity="0.88" />
+          <stop offset="100%" stop-color="#facc15" stop-opacity="0.85" />
+        </linearGradient>
+      </defs>
       <!-- Outer track arc -->
       <path
         d="M 42 158 A 88 88 0 1 1 198 158"
         fill="none"
-        stroke="var(--border-hairline)"
+        stroke="url(#baroArcGrad)"
         stroke-width="10"
         stroke-linecap="round"
+        opacity="0.48"
       />
       <!-- Detent ticks at -6, -3, 0, +3, +6 hPa -->
       {#each BAROMETRIC_THRESHOLDS_HPA as th, idx}

@@ -1,8 +1,27 @@
 <script lang="ts">
   import { onMount } from 'svelte';
 
-  let { sky }: { sky: Record<string, number> } = $props();
+  let {
+    sky,
+    themeId = 'petrichor',
+    palette = 'system',
+  }: {
+    sky: Record<string, number>;
+    themeId?: string;
+    palette?: string;
+  } = $props();
   let canvasEl: HTMLCanvasElement | undefined = $state();
+
+  const THEME_AURORA: Record<string, [string, string]> = {
+    petrichor: ['rgba(0, 212, 170, 0.22)', 'rgba(14, 165, 233, 0.14)'],
+    golden_hour: ['rgba(250, 204, 21, 0.22)', 'rgba(255, 107, 74, 0.13)'],
+    nordic_fog: ['rgba(99, 102, 241, 0.22)', 'rgba(129, 140, 248, 0.12)'],
+    storm_front: ['rgba(189, 0, 255, 0.20)', 'rgba(255, 61, 139, 0.12)'],
+    heatwave_cruise: ['rgba(255, 107, 74, 0.22)', 'rgba(250, 204, 21, 0.13)'],
+    blue_hour: ['rgba(71, 77, 255, 0.24)', 'rgba(56, 189, 248, 0.14)'],
+    first_frost: ['rgba(6, 182, 212, 0.20)', 'rgba(165, 243, 252, 0.12)'],
+    sirocco: ['rgba(244, 63, 94, 0.20)', 'rgba(251, 146, 60, 0.12)'],
+  };
 
   onMount(() => {
     const canvas = canvasEl;
@@ -43,28 +62,41 @@
       const gust = sky.gust_variance ?? 0.2;
       const cloud = sky.cloud_depth ?? 0.5;
       const precip = sky.precip_intensity ?? 0;
+      const [c1, c2] = THEME_AURORA[themeId] ?? THEME_AURORA.petrichor;
 
-      // Subtle atmospheric aura behind hardware studio
-      const aura = ctx.createRadialGradient(
-        w * (0.25 + golden * 0.35),
-        h * (0.18 + (1 - Math.max(-0.5, sun)) * 0.2),
-        20,
-        w * 0.5,
-        h * 0.35,
-        Math.max(w, h) * 0.78
+      // Dual-radial chromatic atmospheric aura inspired by agentic-platform Helium/Volt meshes
+      const auraA = ctx.createRadialGradient(
+        w * (0.22 + golden * 0.32),
+        h * (0.14 + (1 - Math.max(-0.5, sun)) * 0.18),
+        16,
+        w * 0.45,
+        h * 0.32,
+        Math.max(w, h) * 0.72
       );
-      if (golden > 0.35) {
-        aura.addColorStop(0, 'rgba(245, 158, 11, 0.18)');
-        aura.addColorStop(0.5, 'rgba(255, 92, 28, 0.08)');
-      } else if (trend < -0.2 || precip > 0.35) {
-        aura.addColorStop(0, 'rgba(14, 165, 233, 0.16)');
-        aura.addColorStop(0.5, 'rgba(30, 58, 138, 0.10)');
-      } else {
-        aura.addColorStop(0, 'rgba(56, 189, 248, 0.12)');
-        aura.addColorStop(0.5, 'rgba(15, 23, 42, 0.04)');
-      }
-      aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = aura;
+      auraA.addColorStop(0, c1);
+      auraA.addColorStop(0.55, c2);
+      auraA.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = auraA;
+      ctx.fillRect(0, 0, w, h);
+
+      const auraB = ctx.createRadialGradient(
+        w * 0.85,
+        h * 0.78,
+        12,
+        w * 0.76,
+        h * 0.72,
+        Math.max(w, h) * 0.55
+      );
+      auraB.addColorStop(
+        0,
+        palette === 'volt'
+          ? 'rgba(250, 204, 21, 0.14)'
+          : palette === 'cyber'
+            ? 'rgba(189, 0, 255, 0.16)'
+            : 'rgba(71, 77, 255, 0.12)'
+      );
+      auraB.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = auraB;
       ctx.fillRect(0, 0, w, h);
 
       // Isobar contour lines driven by pressure trend + gust speed
@@ -75,14 +107,14 @@
         const yBase = h * (0.18 + i * 0.12);
         ctx.strokeStyle =
           i % 2 === 0
-            ? `rgba(14, 165, 233, ${0.07 + (1 - cloud * 0.4) * 0.04})`
-            : `rgba(148, 163, 184, 0.06)`;
+            ? `rgba(0, 212, 170, ${0.08 + (1 - cloud * 0.4) * 0.05})`
+            : `rgba(99, 102, 241, 0.08)`;
         ctx.beginPath();
         for (let x = 0; x <= w; x += 28) {
           const wave =
             Math.sin(x * 0.0045 + t * (0.45 + gust * 1.1) + i * 0.9) * amp +
             Math.cos(x * 0.002 - t * 0.3 + i) * (amp * 0.4);
-          const py = yBase + wave + trend * 18 * ((x / w) - 0.5);
+          const py = yBase + wave + trend * 18 * (x / w - 0.5);
           if (x === 0) ctx.moveTo(x, py);
           else ctx.lineTo(x, py);
         }
@@ -92,7 +124,7 @@
       // Rain / wind drift particles
       if (precip > 0.06 || gust > 0.25) {
         ctx.strokeStyle =
-          precip > 0.15 ? 'rgba(56, 189, 248, 0.24)' : 'rgba(148, 163, 184, 0.15)';
+          precip > 0.15 ? 'rgba(0, 212, 170, 0.28)' : 'rgba(129, 140, 248, 0.18)';
         ctx.lineWidth = precip > 0.2 ? 1.3 : 1;
         for (const p of particles) {
           const px = ((p.x * w + t * (40 + gust * 160) * p.speed) % (w + 40)) - 20;

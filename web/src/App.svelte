@@ -13,7 +13,7 @@
   });
 </script>
 
-<SkyCanvas sky={bgStore.skySliders} />
+<SkyCanvas sky={bgStore.skySliders} themeId={bgStore.selectedThemeId} palette={bgStore.themePref} />
 
 <div class="studio-shell">
   <header class="topbar panel">
@@ -42,6 +42,16 @@
     </nav>
 
     <div class="top-actions">
+      <button
+        type="button"
+        class="btn-hw mono palette-toggle"
+        title="Cycle studio palette (Daylight · Helium · Volt · Cyber)"
+        aria-label="Cycle studio palette"
+        onclick={() => bgStore.cyclePalette()}
+      >
+        <span class="swatch-dot"></span>
+        <span>{bgStore.activePaletteLabel().toUpperCase()}</span>
+      </button>
       <button
         type="button"
         class="btn-hw mono audio-toggle"
@@ -167,8 +177,21 @@
   }
   .top-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     align-items: center;
+  }
+  .swatch-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
+    box-shadow: 0 0 8px var(--accent-primary);
+    flex-shrink: 0;
+  }
+  .palette-toggle {
+    font-size: 11px;
+    padding: 0 11px;
   }
   .audio-toggle.active {
     border-color: var(--accent-orange);

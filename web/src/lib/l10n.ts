@@ -21,6 +21,9 @@ export interface Strings {
   signInBanner: string;
   almanacEmptyTitle: string;
   almanacEmptyBody: string;
+  refreshAlmanac: string;
+  syncingAlmanac: string;
+  lovedTracks: string;
 }
 
 const EN: Strings = {
@@ -44,6 +47,9 @@ const EN: Strings = {
   signInBanner: 'Zero-credential mode · Play immediately or sign in under SETUP to bind Last.fm & Spotify.',
   almanacEmptyTitle: 'Your 15-Year Sonic Almanac awaits',
   almanacEmptyBody: 'Sign in with Google and pair Last.fm under SETUP to inspect your personal listening history, 9x7 Ridge Regression Nudge Matrix, and BigQuery Data QnA.',
+  refreshAlmanac: 'Refresh & Sync',
+  syncingAlmanac: 'Syncing...',
+  lovedTracks: 'LOVED TRACKS',
 };
 
 const FR: Strings = {
@@ -67,6 +73,9 @@ const FR: Strings = {
   signInBanner: 'Mode sans identifiants · Écoutez tout de suite ou connectez Last.fm & Spotify via CONFIG.',
   almanacEmptyTitle: 'Votre Almanach Sonore sur 15 ans',
   almanacEmptyBody: 'Connectez-vous avec Google et Last.fm via CONFIG pour explorer votre historique, votre matrice Ridge 9x7 et Data QnA.',
+  refreshAlmanac: 'Actualiser & Sync',
+  syncingAlmanac: 'Synchro...',
+  lovedTracks: 'TITRES AIMÉS',
 };
 
 const NL: Strings = {
@@ -90,6 +99,9 @@ const NL: Strings = {
   signInBanner: 'Zonder inloggen actief · Speel direct of koppel Last.fm & Spotify via INSTELLINGEN.',
   almanacEmptyTitle: 'Jouw 15-Jarige Sonische Almanak',
   almanacEmptyBody: 'Log in met Google en koppel Last.fm via INSTELLINGEN voor je persoonlijke geschiedenis, 9x7 Ridge-matrix en BigQuery QnA.',
+  refreshAlmanac: 'Vernieuwen & Sync',
+  syncingAlmanac: 'Synchroniseren...',
+  lovedTracks: 'GELIEFDE NUMMERS',
 };
 
 export const LOCALES: Record<LocaleCode, Strings> = { en: EN, fr: FR, nl: NL };

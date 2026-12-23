@@ -6,6 +6,7 @@
     type DataVizDashboard,
     type DataVizQnAResponse,
     type NudgeDiffResponse,
+    type ScrobbleSyncResponse,
   } from '../lib/api';
   import { bgStore } from '../lib/stores.svelte';
 
@@ -15,9 +16,29 @@
   let history = $state<AlmanacHistoryEntry[]>([]);
   let errorMsg = $state<string | null>(null);
 
+  let syncBusy = $state(false);
+  let manualHandle = $state('');
+  let syncNotice = $state<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+
   let qnaPrompt = $state('');
   let qnaBusy = $state(false);
   let qnaReply = $state<DataVizQnAResponse | null>(null);
+
+  const pairedLastfmHandle = $derived(
+    (
+      manualHandle ||
+      bgStore.pairStatus?.lastfm?.account ||
+      dashboard?.summary_stats?.lastfm_username ||
+      ''
+    ).trim()
+  );
+
+  function formatUtcShort(raw: string | null | undefined): string {
+    if (!raw) return '—';
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return raw;
+    return d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+  }
 
   async function loadAlmanac() {
     loading = true;
@@ -35,6 +56,39 @@
       errorMsg = err instanceof Error ? err.message : 'Sign in required to read Almanac.';
     } finally {
       loading = false;
+    }
+  }
+
+  async function refreshAndSync() {
+    if (syncBusy) return;
+    syncBusy = true;
+    syncNotice = null;
+    try {
+      const res: ScrobbleSyncResponse = await api.syncScrobbles(
+        manualHandle.trim() || bgStore.pairStatus?.lastfm?.account || dashboard?.summary_stats?.lastfm_username || null
+      );
+      await loadAlmanac();
+      if (res.sync_warning) {
+        syncNotice = { tone: 'warn', text: res.sync_warning };
+      } else {
+        const added = res.delta_added ?? 0;
+        const total = res.analytics?.total_scrobbles ?? dashboard?.summary_stats.total_scrobbles_analyzed ?? 0;
+        const loved = res.loved_tracks_count ?? res.analytics?.loved_tracks_count ?? 0;
+        syncNotice = {
+          tone: 'ok',
+          text:
+            added > 0
+              ? `Synced +${added.toLocaleString()} new scrobbles · ${total.toLocaleString()} total · ${loved.toLocaleString()} loved tracks.`
+              : `Almanac up to date · ${total.toLocaleString()} scrobbles · ${loved.toLocaleString()} loved tracks.`,
+        };
+      }
+    } catch (err) {
+      syncNotice = {
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Sync failed.',
+      };
+    } finally {
+      syncBusy = false;
     }
   }
 
@@ -84,7 +138,7 @@
         Open {bgStore.t.settingsBtn}
       </button>
     </section>
-  {:else if loading}
+  {:else if loading && !dashboard}
     <section class="panel empty-panel mono">LOADING ALMANAC & 9×7 RIDGE DELTA...</section>
   {:else if errorMsg && !dashboard}
     <section class="panel empty-panel">
@@ -92,21 +146,87 @@
       <button type="button" class="btn-hw" onclick={loadAlmanac}>Retry</button>
     </section>
   {:else if dashboard}
+    <!-- Freshness & Interactive Refresh Bar -->
+    <section class="panel sync-bar" aria-label="Almanac Freshness and Sync">
+      <div class="sync-meta">
+        <div class="sync-badges">
+          <span class="mono tag-pill" class:seed={dashboard.summary_stats.is_seed_corpus}>
+            {#if pairedLastfmHandle}
+              @{pairedLastfmHandle}
+            {:else if dashboard.summary_stats.is_seed_corpus}
+              SEED CORPUS PREVIEW
+            {:else}
+              PERSONAL ARCHIVE
+            {/if}
+          </span>
+          <span class="mono freshness-txt">
+            Latest scrobble: <strong>{formatUtcShort(dashboard.summary_stats.last_scrobble_at)}</strong>
+          </span>
+          {#if dashboard.summary_stats.last_synced_at}
+            <span class="mono freshness-txt">
+              Synced: {formatUtcShort(dashboard.summary_stats.last_synced_at)}
+            </span>
+          {/if}
+        </div>
+      </div>
+      <div class="sync-controls">
+        {#if !bgStore.pairStatus?.lastfm?.account && !dashboard.summary_stats.lastfm_username}
+          <input
+            type="text"
+            class="sync-handle-input mono"
+            bind:value={manualHandle}
+            placeholder="Last.fm username"
+            aria-label="Last.fm username to sync"
+          />
+        {/if}
+        <button
+          type="button"
+          class="btn-hw btn-primary"
+          disabled={syncBusy}
+          onclick={refreshAndSync}
+        >
+          <span aria-hidden="true">↻</span>
+          <span>{syncBusy ? bgStore.t.syncingAlmanac : bgStore.t.refreshAlmanac}</span>
+        </button>
+      </div>
+    </section>
+
+    {#if syncNotice}
+      <div
+        class="panel sync-notice"
+        class:warn={syncNotice.tone === 'warn'}
+        class:err={syncNotice.tone === 'err'}
+        role="status"
+      >
+        <span>{syncNotice.text}</span>
+        <button type="button" class="btn-hw" onclick={() => (syncNotice = null)}>Dismiss</button>
+      </div>
+    {/if}
+
     <!-- KPI Strip -->
     <section class="kpi-grid">
-      <div class="panel kpi">
+      <div class="panel kpi interactive-lift">
         <span class="mono lbl">SCROBBLES</span>
         <strong>{dashboard.summary_stats.total_scrobbles_analyzed?.toLocaleString() ?? '—'}</strong>
       </div>
-      <div class="panel kpi">
+      <div class="panel kpi interactive-lift">
+        <span class="mono lbl">{bgStore.t.lovedTracks}</span>
+        <strong>{dashboard.summary_stats.loved_tracks_count?.toLocaleString() ?? '—'}</strong>
+        {#if (dashboard.summary_stats.loved_scrobbles_count ?? 0) > 0}
+          <span class="mono kpi-sub">
+            {dashboard.summary_stats.loved_scrobbles_count?.toLocaleString()} loved plays
+          </span>
+        {/if}
+      </div>
+      <div class="panel kpi interactive-lift">
         <span class="mono lbl">AVG BPM</span>
         <strong>{dashboard.summary_stats.avg_bpm?.toFixed(1) ?? '—'}</strong>
       </div>
-      <div class="panel kpi">
+      <div class="panel kpi interactive-lift">
         <span class="mono lbl">PRESSURE |r|</span>
         <strong>{dashboard.summary_stats.pressure_sensitivity_index?.toFixed(3) ?? '—'}</strong>
       </div>
-      <div class="panel kpi">
+      <div class="panel kpi interactive-lift">
         <span class="mono lbl">TOP THEME</span>
         <strong>{dashboard.summary_stats.dominant_weather_theme ?? '—'}</strong>
       </div>
@@ -138,8 +258,8 @@
                       class="hm-cell"
                       title={`${SKY_LABELS[rIdx]}: ${cell >= 0 ? '+' : ''}${cell.toFixed(3)}`}
                       style:background={cell >= 0
-                        ? `rgba(14, 165, 233, ${0.1 + mag * 0.75})`
-                        : `rgba(255, 92, 28, ${0.1 + mag * 0.75})`}
+                        ? `rgba(0, 212, 170, ${0.12 + mag * 0.72})`
+                        : `rgba(255, 107, 74, ${0.12 + mag * 0.72})`}
                     >
                       {cell >= 0 ? '+' : ''}{cell.toFixed(2)}
                     </span>
@@ -190,7 +310,7 @@
                 cy={pt.y}
                 r={3 + pt.energy * 3}
                 fill="var(--accent-sky)"
-                opacity="0.78"
+                opacity="0.82"
               >
                 <title>{pt.label}</title>
               </circle>
@@ -199,11 +319,22 @@
             <text x="316" y="135" text-anchor="end" class="axis-lbl">HIGH hPa</text>
           </svg>
         {/if}
-        <div class="diff-list">
-          {#each dashboard.weather_affinity_breakdown.slice(0, 7) as w}
-            <div class="diff-row">
-              <span>{w.theme_name}</span>
-              <span class="mono">{w.percentage.toFixed(1)}% ({w.scrobble_count.toLocaleString()})</span>
+        <div class="affinity-list">
+          {#each dashboard.weather_affinity_breakdown.slice(0, 8) as w}
+            <div class="affinity-item" data-pad-theme={w.theme_id}>
+              <div class="affinity-top">
+                <span class="affinity-name">
+                  <span class="affinity-dot"></span>
+                  {w.theme_name}
+                </span>
+                <span class="mono">{w.percentage.toFixed(1)}% ({w.scrobble_count.toLocaleString()})</span>
+              </div>
+              <div class="affinity-bar-track">
+                <div
+                  class="affinity-bar-fill"
+                  style:width={`${Math.max(3, Math.min(100, w.percentage * 2.8))}%`}
+                ></div>
+              </div>
             </div>
           {/each}
         </div>
@@ -292,6 +423,69 @@
     flex-direction: column;
     gap: 10px;
   }
+  .sync-bar {
+    padding: 12px 16px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .sync-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .tag-pill {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-sky-soft);
+    color: var(--accent-sky);
+  }
+  .tag-pill.seed {
+    background: var(--accent-gold-soft);
+    color: var(--accent-gold);
+  }
+  .freshness-txt {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+  .sync-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .sync-handle-input {
+    min-height: 40px;
+    padding: 0 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-sunken);
+    color: var(--ink-primary);
+    font-size: 12px;
+  }
+  .sync-notice {
+    padding: 11px 14px;
+    border-color: var(--accent-green);
+    background: var(--accent-green-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
+  }
+  .sync-notice.warn {
+    border-color: var(--accent-gold);
+    background: var(--accent-gold-soft);
+  }
+  .sync-notice.err {
+    border-color: var(--accent-rose);
+    background: var(--accent-rose-soft);
+  }
   .tag,
   .lbl {
     font-size: 11px;
@@ -301,10 +495,10 @@
   }
   .kpi-grid {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 10px;
   }
-  @media (max-width: 720px) {
+  @media (max-width: 860px) {
     .kpi-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
@@ -317,6 +511,10 @@
   }
   .kpi strong {
     font-size: 20px;
+  }
+  .kpi-sub {
+    font-size: 10.5px;
+    color: var(--accent-secondary);
   }
   .split-row {
     display: grid;
@@ -340,6 +538,45 @@
     font-size: 13px;
     padding: 5px 0;
     border-bottom: 1px solid var(--border-hairline);
+  }
+  .affinity-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .affinity-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .affinity-top {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .affinity-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .affinity-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--theme-accent);
+    box-shadow: 0 0 6px var(--theme-glow);
+  }
+  .affinity-bar-track {
+    height: 5px;
+    border-radius: 99px;
+    background: var(--bg-sunken);
+    overflow: hidden;
+  }
+  .affinity-bar-fill {
+    height: 100%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, var(--theme-accent), var(--theme-accent-2));
   }
   .qna-form {
     display: flex;

@@ -15,7 +15,10 @@ import { previewPlayer } from './audio/player';
 import { barometerDetentBucket, skySynth } from './audio/skySynth';
 
 export type ActiveView = 'stage' | 'almanac' | 'ops';
-export type ThemePreference = 'system' | 'dark' | 'light';
+export type ThemePreference = 'system' | 'daylight' | 'helium' | 'volt' | 'cyber' | 'dark' | 'light';
+export type StudioPalette = 'daylight' | 'helium' | 'volt' | 'cyber';
+
+const PALETTE_CYCLE: StudioPalette[] = ['daylight', 'helium', 'volt', 'cyber'];
 
 export interface SavedOfflineDeck {
   id: string;
@@ -129,9 +132,20 @@ class BarogrooveStore {
 
     this.locale = normalizeLocale(localStorage.getItem(LOCALE_KEY) || navigator.language);
     const savedTheme = localStorage.getItem(THEME_PREF_KEY) as ThemePreference | null;
-    if (savedTheme === 'dark' || savedTheme === 'light' || savedTheme === 'system') {
+    if (
+      savedTheme === 'system' ||
+      savedTheme === 'daylight' ||
+      savedTheme === 'helium' ||
+      savedTheme === 'volt' ||
+      savedTheme === 'cyber' ||
+      savedTheme === 'dark' ||
+      savedTheme === 'light'
+    ) {
       this.setThemePref(savedTheme);
+    } else {
+      this.setThemePref('system');
     }
+    this.setSelectedTheme(this.selectedThemeId);
     this.loadOfflineDecks();
 
     const route = resolveInitialRoute(window.location);
@@ -165,18 +179,49 @@ class BarogrooveStore {
   }
 
   setThemePref(next: ThemePreference): void {
-    this.themePref = next;
+    const normalized: ThemePreference =
+      next === 'dark' ? 'helium' : next === 'light' ? 'daylight' : next;
+    this.themePref = normalized;
     if (typeof document !== 'undefined') {
-      if (next === 'system') {
+      if (normalized === 'system') {
         document.documentElement.removeAttribute('data-theme');
       } else {
-        document.documentElement.setAttribute('data-theme', next);
+        document.documentElement.setAttribute('data-theme', normalized);
       }
     }
     try {
-      localStorage.setItem(THEME_PREF_KEY, next);
+      localStorage.setItem(THEME_PREF_KEY, normalized);
     } catch {
       // ignore
+    }
+  }
+
+  activePaletteLabel(): StudioPalette {
+    if (
+      this.themePref === 'daylight' ||
+      this.themePref === 'helium' ||
+      this.themePref === 'volt' ||
+      this.themePref === 'cyber'
+    ) {
+      return this.themePref;
+    }
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
+      return 'daylight';
+    }
+    return 'helium';
+  }
+
+  cyclePalette(): void {
+    const current = this.activePaletteLabel();
+    const idx = PALETTE_CYCLE.indexOf(current);
+    const next = PALETTE_CYCLE[(idx + 1) % PALETTE_CYCLE.length];
+    this.setThemePref(next);
+  }
+
+  setSelectedTheme(themeId: string): void {
+    this.selectedThemeId = themeId;
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-weather-theme', themeId);
     }
   }
 
@@ -224,7 +269,7 @@ class BarogrooveStore {
       this.themes = data.themes;
       this.genres = data.genres;
       this.suggestedThemeId = data.suggested_theme_id;
-      this.selectedThemeId = data.playlist?.theme_id || data.suggested_theme_id;
+      this.setSelectedTheme(data.playlist?.theme_id || data.suggested_theme_id);
       this.selectedGenreId = data.playlist?.genre_id || 'any';
       this.skySliders = { ...data.sky.vector };
       this.lastBucket = barometerDetentBucket((this.skySliders.pressure_trend_6h ?? 0) * 10);

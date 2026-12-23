@@ -142,17 +142,23 @@
     <!-- Preferences -->
     <section class="group">
       <div class="mono lbl">INSTRUMENT PREFERENCES</div>
-      <div class="pref-row">
-        <span>Theme</span>
-        <div class="seg">
-          {#each ['system', 'dark', 'light'] as mode}
+      <div class="pref-row palette-pref">
+        <span>Studio Palette</span>
+        <div class="seg seg-wrap">
+          {#each [
+            { id: 'system', label: 'Auto' },
+            { id: 'daylight', label: 'Daylight' },
+            { id: 'helium', label: 'Helium' },
+            { id: 'volt', label: 'Volt' },
+            { id: 'cyber', label: 'Cyber' },
+          ] as mode}
             <button
               type="button"
               class="seg-btn"
-              class:active={bgStore.themePref === mode}
-              onclick={() => bgStore.setThemePref(mode as ThemePreference)}
+              class:active={bgStore.themePref === mode.id}
+              onclick={() => bgStore.setThemePref(mode.id as ThemePreference)}
             >
-              {mode}
+              {mode.label}
             </button>
           {/each}
         </div>
@@ -275,9 +281,21 @@
   }
   .seg {
     display: inline-flex;
+    flex-wrap: wrap;
     border: 1px solid var(--border-hairline);
     border-radius: 8px;
     overflow: hidden;
+  }
+  .palette-pref {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .seg-wrap {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .seg-wrap .seg-btn {
+    flex: 1 1 auto;
   }
   .seg-btn {
     padding: 6px 10px;

@@ -14,15 +14,19 @@
       {@const suggested = bgStore.suggestedThemeId === theme.id}
       <button
         type="button"
-        class="theme-pad"
+        class="theme-pad interactive-lift"
         class:active
+        data-pad-theme={theme.id}
         onclick={() => {
-          bgStore.selectedThemeId = theme.id;
+          bgStore.setSelectedTheme(theme.id);
           void bgStore.runSimulateNow();
         }}
       >
         <div class="pad-top">
-          <span class="pad-name">{theme.name}</span>
+          <span class="pad-name-wrap">
+            <span class="pad-swatch"></span>
+            <span class="pad-name">{theme.name}</span>
+          </span>
           {#if suggested}
             <span class="led-dot" title="Recommended by current sky"></span>
           {/if}
@@ -96,30 +100,48 @@
     }
   }
   .theme-pad {
+    position: relative;
+    overflow: hidden;
     text-align: left;
     padding: 10px 11px;
     border-radius: var(--radius-module);
     border: 1px solid var(--border-hairline);
+    border-top: 2px solid var(--theme-accent);
     background: var(--bg-surface);
     color: var(--ink-primary);
     cursor: pointer;
     display: flex;
     flex-direction: column;
     gap: 4px;
-    transition: border-color 120ms ease, background-color 120ms ease;
   }
   .theme-pad:hover {
-    border-color: var(--border-strong);
+    border-color: var(--theme-accent);
+    box-shadow: 0 10px 22px -10px var(--theme-glow);
   }
   .theme-pad.active {
-    border-color: var(--accent-orange);
-    background: var(--accent-orange-soft);
+    border-color: var(--theme-accent);
+    background: var(--theme-soft);
+    box-shadow: 0 0 0 1px var(--theme-accent), 0 10px 24px -10px var(--theme-glow);
   }
   .pad-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
+  }
+  .pad-name-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .pad-swatch {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--theme-accent), var(--theme-accent-2));
+    box-shadow: 0 0 8px var(--theme-glow);
+    flex-shrink: 0;
   }
   .pad-name {
     font-size: 13px;

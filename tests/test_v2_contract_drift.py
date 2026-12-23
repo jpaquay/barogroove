@@ -210,3 +210,112 @@ def test_almanac_feedback_and_telemetry_surface_wire_contracts() -> None:
     udm = next(m["updateDataModel"] for m in msgs if "updateDataModel" in m)
     assert "contents" in udm
     assert isinstance(udm["contents"]["telemetry"]["entries"], list)
+
+
+@pytest.mark.asyncio
+async def test_scrobbles_sync_auto_resolves_paired_handle_and_surfaces_lastfm_error_33(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync resolves paired Last.fm handle when omitted and surfaces error 33 honestly."""
+    import io
+    import json
+    import urllib.error
+
+    from backend.app.almanac import scrobbles
+    from backend.app.routes import pairing
+
+    scrobbles.reset_corpus_caches()
+    monkeypatch.delenv("BG_WEATHER_OFFLINE", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(scrobbles, "_resolve_lastfm_api_key", lambda: "fake-key")
+    monkeypatch.setattr(scrobbles, "_get_gcp_token", lambda: None)
+    monkeypatch.setattr(
+        scrobbles,
+        "fetch_firestore_summary",
+        lambda user_id=None, **_kw: (
+            {
+                "user_id": "uid-paired-1",
+                "lastfm_user": "alice_paired",
+                "total_scrobbles": 4200,
+                "unique_tracks_count": 900,
+                "unique_artists_count": 300,
+                "loved_tracks_count": 39,
+                "loved_scrobbles_count": 1531,
+                "last_scrobble_uts": 1796036276,
+                "last_scrobble_at": "2026-11-30T10:57:56Z",
+                "top_tracks_overall": [
+                    {
+                        "id": "t1",
+                        "title": "Rain Track",
+                        "artist": "Rain Artist",
+                        "play_count": 42,
+                        "weather_theme": "petrichor",
+                    }
+                ],
+                "weather_affinity": [
+                    {"theme_id": "petrichor", "label": "Petrichor", "percentage": 100.0, "plays": 4200}
+                ],
+            }
+            if user_id == "uid-paired-1"
+            else None
+        ),
+    )
+
+    def _raise_pro_required(_req: Any, timeout: float = 10.0) -> Any:
+        err_body = json.dumps(
+            {
+                "error": 33,
+                "message": "Pro Required - The owner of this API key must have an active Pro subscription",
+            }
+        ).encode("utf-8")
+        raise urllib.error.HTTPError(
+            url="https://ws.audioscrobbler.com/2.0/",
+            code=403,
+            msg="Forbidden",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(err_body),
+        )
+
+    monkeypatch.setattr(scrobbles.urllib.request, "urlopen", _raise_pro_required)
+
+    async def _fake_paired(uid: str | None, provider: str) -> str | None:
+        if uid == "uid-paired-1" and provider == "lastfm":
+            return "alice_paired"
+        return None
+
+    monkeypatch.setattr(pairing, "_get_paired_account", _fake_paired)
+
+    # Cold-start hydration loads the user's personal Firestore summary without hitting data/scrobbles/
+    corpus_idx = scrobbles._load_user_corpus_index("uid-paired-1")
+    assert corpus_idx is not None
+    assert corpus_idx.is_seed_corpus is False
+    assert corpus_idx.catalog_dicts[0]["artist"] == "Rain Artist"
+
+    client = TestClient(create_app(Settings(environment="local", weather_offline=False)))
+    # Unpaired user without query param -> still 422
+    unpaired = client.post("/api/almanac/scrobbles/sync", headers={"X-Barogroove-User": "uid-unpaired"})
+    assert unpaired.status_code == 422
+
+    # Paired user without query param -> resolves alice_paired and reports Pro Required cleanly
+    res = client.post("/api/almanac/scrobbles/sync", headers={"X-Barogroove-User": "uid-paired-1"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["cache_status"] == "WAREHOUSE_REFRESH_LASTFM_PRO_REQUIRED"
+    assert "Error 33 (Pro Required)" in (body["sync_warning"] or "")
+    assert body["analytics"]["loved_tracks_count"] == 39
+    assert body["analytics"]["loved_scrobbles_count"] == 1531
+    assert body["analytics"]["lastfm_username"] == "alice_paired"
+
+    dash = client.get(
+        "/api/dataviz/dashboard",
+        headers={"Authorization": "Bearer dev:uid-paired-1"},
+    )
+    assert dash.status_code == 200
+    stats = dash.json()["summary_stats"]
+    assert stats["total_scrobbles_analyzed"] == 4200
+    assert stats["loved_tracks_count"] == 39
+    assert stats["loved_scrobbles_count"] == 1531
+    assert stats["last_scrobble_at"] == "2026-11-30T10:57:56Z"
+    assert stats["is_seed_corpus"] is False
+    scrobbles.clear_user_corpus("uid-paired-1")
+    scrobbles.reset_corpus_caches()

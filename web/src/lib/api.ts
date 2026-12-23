@@ -221,6 +221,12 @@ export interface DataVizDashboard {
     dominant_weather_theme: string | null;
     dominant_genre: string | null;
     pressure_sensitivity_index: number | null;
+    loved_tracks_count?: number | null;
+    loved_scrobbles_count?: number | null;
+    last_scrobble_at?: string | null;
+    last_synced_at?: string | null;
+    lastfm_username?: string | null;
+    is_seed_corpus?: boolean;
   };
   pressure_vs_bpm: Array<{
     pressure_hpa: number;
@@ -238,6 +244,23 @@ export interface DataVizDashboard {
     avg_bpm: number | null;
     top_artist: string | null;
   }>;
+}
+
+export interface ScrobbleSyncResponse {
+  count: number;
+  is_seed_corpus: boolean;
+  cache_status: string;
+  delta_added?: number;
+  loved_tracks_count?: number;
+  sync_warning?: string | null;
+  analytics?: {
+    total_scrobbles?: number;
+    loved_tracks_count?: number;
+    loved_scrobbles_count?: number;
+    last_scrobble_at?: string | null;
+    last_synced_at?: string | null;
+    lastfm_username?: string | null;
+  };
 }
 
 export interface NudgeDivergence {
@@ -463,6 +486,14 @@ class ApiClient {
 
   datavizDashboard(): Promise<DataVizDashboard> {
     return this.request<DataVizDashboard>('/api/dataviz/dashboard');
+  }
+
+  syncScrobbles(lastfmUser?: string | null): Promise<ScrobbleSyncResponse> {
+    const clean = (lastfmUser ?? '').trim();
+    const qs = clean ? `?lastfm_user=${encodeURIComponent(clean)}` : '';
+    return this.request<ScrobbleSyncResponse>(`/api/almanac/scrobbles/sync${qs}`, {
+      method: 'POST',
+    });
   }
 
   datavizQna(question: string): Promise<DataVizQnAResponse> {
