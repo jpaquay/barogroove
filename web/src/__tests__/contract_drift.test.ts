@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import App from '../App.svelte';
 import A2uiCardRenderer from '../components/a2ui/A2uiCardRenderer.svelte';
 import SetlistDeck from '../components/stage/SetlistDeck.svelte';
 import { api, type Playlist } from '../lib/api';
@@ -310,5 +311,20 @@ describe('BAROGROOVE v2 Svelte-to-FastAPI contract drift regressions', () => {
       expect(screen.getByText('Authentication required')).toBeTruthy();
     });
     expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('App renders v3 Agentic Platform Team footer without copyright attribution', () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    vi.spyOn(bgStore, 'init').mockImplementation(() => {});
+    const { container } = render(App);
+    const footer = container.querySelector('footer');
+    expect(footer).toBeTruthy();
+    expect(footer?.textContent?.trim()).toBe(
+      'Built with ❤️ by the Agentic Platform Team at ⚡web3.netdev.be⚡'
+    );
+    expect(footer?.querySelector('em')).toBeTruthy();
+    expect(footer?.textContent).not.toContain('© 2026 BAROGROOVE');
+    const link = footer?.querySelector('a');
+    expect(link?.getAttribute('href')).toBe('https://web3.netdev.be/');
   });
 });

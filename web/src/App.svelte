@@ -95,9 +95,8 @@
     {/if}
   </main>
 
-  <footer class="studio-footer mono">
-    <span>© 2026 BAROGROOVE · Jerome CG Paquay (@jpaquay)</span>
-    <a href="https://netdev.be" target="_blank" rel="noopener noreferrer">netdev.be</a>
+  <footer class="studio-footer">
+    <p><em>Built with ❤️ by the Agentic Platform Team at ⚡<a href="https://web3.netdev.be/" target="_blank" rel="noopener noreferrer">web3.netdev.be</a>⚡</em><!-- END_FOOTER --></p>
   </footer>
 </div>
 
@@ -217,12 +216,19 @@
     margin-top: 8px;
     padding: 10px 4px;
     display: flex;
-    justify-content: space-between;
-    font-size: 11px;
+    justify-content: center;
+    text-align: center;
+    font-size: 12px;
     color: var(--ink-muted);
   }
+  .studio-footer p {
+    margin: 0;
+  }
   .studio-footer a {
-    color: var(--ink-secondary);
+    color: var(--accent-sky);
     text-decoration: none;
+  }
+  .studio-footer a:hover {
+    text-decoration: underline;
   }
 </style>
