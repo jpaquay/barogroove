@@ -270,7 +270,8 @@
   box-sizing: border-box;
 }
 
-body {
+html,
+html body {
   font-family: var(--font-sans);
   background-color: var(--bg-canvas);
   background-image:
