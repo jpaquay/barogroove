@@ -2803,16 +2803,136 @@ def import_user_scrobbles(
     return search_scrobbles(uid)
 
 
+def _parse_iso_uts(raw_ts: str | None) -> int:
+    """Parse an ISO-8601 UTC timestamp into integer epoch seconds, or 0."""
+    if not raw_ts or not isinstance(raw_ts, str):
+        return 0
+    try:
+        cleaned = raw_ts.strip().replace("Z", "+00:00")
+        return int(datetime.fromisoformat(cleaned).timestamp())
+    except Exception:
+        return 0
+
+
+def _sync_from_spotify_library(spotify_token: str) -> dict[str, Any] | None:
+    """Fetch Liked Tracks (free ``user-library-read``) and optional Recently Played from Spotify."""
+    headers = {"Authorization": f"Bearer {spotify_token}"}
+    loved_total = 0
+    tracks_out: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+
+    # 1. Saved / Liked Tracks (/v1/me/tracks — included in default SPOTIFY_SCOPES)
+    try:
+        next_url: str | None = "https://api.spotify.com/v1/me/tracks?limit=50"
+        pages = 0
+        while next_url and pages < 6:
+            req = urllib.request.Request(next_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                data = json.loads(resp.read().decode("utf-8")) or {}
+            loved_total = max(loved_total, int(data.get("total") or 0))
+            items = data.get("items") or []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                tr = item.get("track") or {}
+                if not isinstance(tr, dict):
+                    continue
+                title = str(tr.get("name") or "").strip()
+                artists = tr.get("artists") or []
+                artist = str(
+                    artists[0].get("name") if artists and isinstance(artists[0], dict) else ""
+                ).strip()
+                if not title or not artist:
+                    continue
+                album_obj = tr.get("album") or {}
+                album_name = str(album_obj.get("name") or "") if isinstance(album_obj, dict) else ""
+                uts = _parse_iso_uts(item.get("added_at")) or int(time.time())
+                key = (_norm(artist), _norm(title), uts)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                tracks_out.append(
+                    {
+                        "artist": {"#text": artist},
+                        "name": title,
+                        "album": {"#text": album_name},
+                        "date": {"uts": str(uts)},
+                        "loved": "1",
+                        "spotify_uri": str(tr.get("uri") or "").strip() or None,
+                    }
+                )
+            next_raw = data.get("next")
+            next_url = (
+                str(next_raw)
+                if isinstance(next_raw, str) and next_raw.startswith("https://api.spotify.com/")
+                else None
+            )
+            pages += 1
+    except urllib.error.HTTPError as exc:
+        logger.debug("Spotify /me/tracks sync failed (HTTP %s)", exc.code)
+        if not tracks_out:
+            return None
+    except Exception as exc:
+        logger.debug("Spotify /me/tracks sync error: %s", exc)
+        if not tracks_out:
+            return None
+
+    # 2. Optional Recently Played (graceful skip on 403 if older token lacks user-read-recently-played)
+    try:
+        rp_req = urllib.request.Request(
+            "https://api.spotify.com/v1/me/player/recently-played?limit=50",
+            headers=headers,
+        )
+        with urllib.request.urlopen(rp_req, timeout=8.0) as resp:
+            rp_data = json.loads(resp.read().decode("utf-8")) or {}
+        for item in rp_data.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            tr = item.get("track") or {}
+            if not isinstance(tr, dict):
+                continue
+            title = str(tr.get("name") or "").strip()
+            artists = tr.get("artists") or []
+            artist = str(artists[0].get("name") if artists and isinstance(artists[0], dict) else "").strip()
+            if not title or not artist:
+                continue
+            album_obj = tr.get("album") or {}
+            album_name = str(album_obj.get("name") or "") if isinstance(album_obj, dict) else ""
+            uts = _parse_iso_uts(item.get("played_at")) or int(time.time())
+            key = (_norm(artist), _norm(title), uts)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            tracks_out.append(
+                {
+                    "artist": {"#text": artist},
+                    "name": title,
+                    "album": {"#text": album_name},
+                    "date": {"uts": str(uts)},
+                    "loved": "0",
+                    "spotify_uri": str(tr.get("uri") or "").strip() or None,
+                }
+            )
+    except Exception:
+        pass
+
+    return {"loved_total": loved_total, "tracks": tracks_out}
+
+
 def _sync_scrobbles_from_lastfm_sync(
-    user_id: str, lastfm_username: str | None = None
+    user_id: str,
+    lastfm_username: str | None = None,
+    *,
+    spotify_access_token: str | None = None,
 ) -> ScrobbleSearchResponse:
-    """Synchronous worker for Last.fm delta sync, isolated strictly to ``user_id``'s namespace."""
+    """Synchronous worker for Last.fm & Spotify library sync, isolated strictly to ``user_id``'s namespace."""
     if _is_anonymous_or_seed_only(user_id):
         return search_scrobbles(user_id)
 
     uid = user_id.strip()
     handle = (lastfm_username or "").strip()
-    if not handle:
+    sp_token = (spotify_access_token or "").strip()
+    if not handle and not sp_token:
         return search_scrobbles(uid)
 
     if os.environ.get("BG_WEATHER_OFFLINE") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
@@ -2823,7 +2943,7 @@ def _sync_scrobbles_from_lastfm_sync(
 
     # Read ONLY this user's own prior summary/corpus — never seed another user's sync with the demo corpus.
     existing_summary = (
-        fetch_firestore_summary(user_id=uid, allow_seed_fallback=False, fallback_handle=handle) or {}
+        fetch_firestore_summary(user_id=uid, allow_seed_fallback=False, fallback_handle=handle or None) or {}
     )
     existing_corpus = _load_user_corpus_index(uid)
 
@@ -2838,8 +2958,10 @@ def _sync_scrobbles_from_lastfm_sync(
     loved_track_keys: set[tuple[str, str]] = set()
     sync_warning: str | None = None
     cache_status = "LIVE_LASTFM_SYNC"
+    lastfm_pro_blocked = False
+    lastfm_err_msg: str | None = None
 
-    if lfm_key:
+    if handle and lfm_key:
         try:
             q_user = urllib.parse.quote(handle)
 
@@ -2903,6 +3025,7 @@ def _sync_scrobbles_from_lastfm_sync(
                 else "latest snapshot"
             )
             if lfm_exc.code == 33:
+                lastfm_pro_blocked = True
                 cache_status = "WAREHOUSE_REFRESH_LASTFM_PRO_REQUIRED"
                 sync_warning = (
                     "Last.fm API returned Error 33 (Pro Required) for read endpoints. "
@@ -2911,6 +3034,7 @@ def _sync_scrobbles_from_lastfm_sync(
                     f"scrobbles after {last_date}."
                 )
             else:
+                lastfm_err_msg = lfm_exc.message
                 cache_status = "WAREHOUSE_REFRESH_LASTFM_ERROR"
                 sync_warning = (
                     f"Last.fm read unavailable ({lfm_exc.message}); "
@@ -2918,14 +3042,38 @@ def _sync_scrobbles_from_lastfm_sync(
                 )
             logger.warning("Last.fm API rejected read during sync for %s: %s", uid, lfm_exc.message)
         except Exception as exc:
+            lastfm_err_msg = str(exc)
             cache_status = "WAREHOUSE_REFRESH_LASTFM_ERROR"
             sync_warning = (
                 f"Last.fm sync unreachable ({exc}); refreshed from your BigQuery & Firestore archive."
             )
             logger.debug("Incremental Last.fm sync fallback: %s", exc)
-    else:
+    elif handle:
         cache_status = "WAREHOUSE_REFRESH_NO_KEY"
         sync_warning = "Last.fm API key not configured; refreshed from your BigQuery & Firestore archive."
+    else:
+        cache_status = "LIVE_SPOTIFY_SYNC"
+
+    # 2b. Free Spotify Library sync (/v1/me/tracks + optional /v1/me/player/recently-played)
+    spotify_sync_info = _sync_from_spotify_library(sp_token) if sp_token else None
+    if spotify_sync_info:
+        sp_loved = int(spotify_sync_info.get("loved_total") or 0)
+        sp_tracks = list(spotify_sync_info.get("tracks") or [])
+        live_loved_count = max(live_loved_count, sp_loved)
+        raw_delta.extend(sp_tracks)
+        for st in sp_tracks:
+            if str(st.get("loved") or "") == "1":
+                la = (st.get("artist") or {}).get("#text") or ""
+                lt = st.get("name") or ""
+                if la and lt:
+                    loved_track_keys.add((_norm(la), _norm(lt)))
+        if lastfm_pro_blocked:
+            cache_status = "SPOTIFY_SYNC_LASTFM_PRO_REQUIRED"
+        elif lastfm_err_msg:
+            cache_status = "SPOTIFY_SYNC_LASTFM_ERROR"
+        elif not handle or not lfm_key:
+            cache_status = "LIVE_SPOTIFY_SYNC"
+            sync_warning = None
 
     # 3. Reconcile authoritative BigQuery counts when running with GCP credentials
     bq_rollup = _query_bq_user_rollup(uid, token) if token else None
@@ -3046,12 +3194,15 @@ def _sync_scrobbles_from_lastfm_sync(
                 "bpm_estimate": dna["bpm_estimate"],
                 "energy_estimate": dna["energy_estimate"],
                 "tags": dna["tags"],
+                "spotify_uri": raw.get("spotify_uri"),
             }
             by_norm[(anorm, tnorm)] = cat_row
+        if cat_row is not None and raw.get("spotify_uri") and not cat_row.get("spotify_uri"):
+            cat_row["spotify_uri"] = raw.get("spotify_uri")
 
-        sdoc_fields = {
+        sdoc_fields: dict[str, Any] = {
             "scrobble_id": doc_id,
-            "lastfm_user": handle,
+            "lastfm_user": handle or "spotify",
             "user_id": uid,
             "uts": uts,
             "played_at": played_iso,
@@ -3071,6 +3222,8 @@ def _sync_scrobbles_from_lastfm_sync(
             "energy_estimate": dna["energy_estimate"],
             "tags": dna["tags"],
         }
+        if raw.get("spotify_uri"):
+            sdoc_fields["spotify_uri"] = str(raw["spotify_uri"])
         new_fs_writes.append(
             {
                 "update": {
@@ -3172,13 +3325,28 @@ def _sync_scrobbles_from_lastfm_sync(
     resp = search_scrobbles(uid)
     resp.cache_status = cache_status
     resp.delta_added = delta_added
-    resp.loved_tracks_count = resp.analytics.loved_tracks_count or live_loved_count
+    resp.loved_tracks_count = max(resp.analytics.loved_tracks_count, live_loved_count)
+    if spotify_sync_info and lastfm_pro_blocked:
+        sp_loved_val = int(spotify_sync_info.get("loved_total") or 0)
+        sync_warning = (
+            f"Synced from your Spotify library ({sp_loved_val:,} liked tracks, "
+            f"+{delta_added} new items). Last.fm read API returned Error 33 (Pro Required) — "
+            "activate Last.fm Pro to also pull non-Spotify scrobbles."
+        )
     resp.sync_warning = sync_warning
     return resp
 
 
 async def sync_scrobbles_from_lastfm(
-    user_id: str, lastfm_username: str | None = None
+    user_id: str,
+    lastfm_username: str | None = None,
+    *,
+    spotify_access_token: str | None = None,
 ) -> ScrobbleSearchResponse:
-    """Triggers live incremental Last.fm delta sync strictly into ``user_id``'s isolated namespace."""
-    return await asyncio.to_thread(_sync_scrobbles_from_lastfm_sync, user_id, lastfm_username)
+    """Triggers incremental Last.fm + Spotify library sync strictly into ``user_id``'s namespace."""
+    return await asyncio.to_thread(
+        _sync_scrobbles_from_lastfm_sync,
+        user_id,
+        lastfm_username,
+        spotify_access_token=spotify_access_token,
+    )

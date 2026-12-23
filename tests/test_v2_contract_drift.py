@@ -319,3 +319,175 @@ async def test_scrobbles_sync_auto_resolves_paired_handle_and_surfaces_lastfm_er
     assert stats["is_seed_corpus"] is False
     scrobbles.clear_user_corpus("uid-paired-1")
     scrobbles.reset_corpus_caches()
+
+
+def test_audio_preview_resolves_spotify_embed_uri(monkeypatch: pytest.MonkeyPatch) -> None:
+    """/api/audio/preview returns spotify_uri + spotify_embed_url even when 30s audio is absent."""
+    from backend.app.routes import audio
+
+    audio._AUDIO_PREVIEW_CACHE.clear()
+
+    async def _no_sample(*_args: Any, **_kwargs: Any) -> Any:
+        return None
+
+    async def _fake_spotify_uri(*_args: Any, **_kwargs: Any) -> str:
+        return "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+
+    monkeypatch.setattr(audio, "_lookup_itunes", _no_sample)
+    monkeypatch.setattr(audio, "_lookup_deezer", _no_sample)
+    monkeypatch.setattr(audio, "_lookup_spotify_track_uri", _fake_spotify_uri)
+
+    client = TestClient(create_app(Settings(environment="local", weather_offline=False)))
+    res = client.get("/api/audio/preview?artist=J+Dilla&title=Nothing+Like+This")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["spotify_uri"] == "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+    assert body["spotify_embed_url"] == "https://open.spotify.com/embed/track/4uLU6hMCjMI75M1A2tKUQC"
+    audio._AUDIO_PREVIEW_CACHE.clear()
+
+
+@pytest.mark.asyncio
+async def test_scrobbles_sync_merges_spotify_liked_tracks_on_lastfm_error_33(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Last.fm returns error 33, paired Spotify /me/tracks still syncs liked tracks."""
+    import io
+    import json
+    import urllib.error
+
+    from backend.app.almanac import scrobbles
+
+    scrobbles.reset_corpus_caches()
+    monkeypatch.delenv("BG_WEATHER_OFFLINE", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(scrobbles, "_resolve_lastfm_api_key", lambda: "fake-key")
+    monkeypatch.setattr(scrobbles, "_get_gcp_token", lambda: None)
+    monkeypatch.setattr(scrobbles, "fetch_firestore_summary", lambda **_kw: None)
+
+    def _fake_urlopen(req_or_url: Any, timeout: float = 10.0) -> Any:
+        url = req_or_url if isinstance(req_or_url, str) else req_or_url.full_url
+        if "ws.audioscrobbler.com" in url:
+            err_body = json.dumps({"error": 33, "message": "Pro Required"}).encode("utf-8")
+            raise urllib.error.HTTPError(
+                url=url,
+                code=403,
+                msg="Forbidden",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(err_body),
+            )
+        if "api.spotify.com/v1/me/tracks" in url:
+
+            class _Resp:
+                def __init__(self, payload: dict[str, Any]) -> None:
+                    self._b = json.dumps(payload).encode("utf-8")
+
+                def read(self) -> bytes:
+                    return self._b
+
+                def __enter__(self) -> _Resp:
+                    return self
+
+                def __exit__(self, *_a: Any) -> None:
+                    return None
+
+            return _Resp(
+                {
+                    "total": 250,
+                    "items": [
+                        {
+                            "added_at": "2026-12-20T18:00:00Z",
+                            "track": {
+                                "name": "Donuts (Outro)",
+                                "uri": "spotify:track:1111111111111111111111",
+                                "artists": [{"name": "J Dilla"}],
+                                "album": {"name": "Donuts"},
+                            },
+                        }
+                    ],
+                    "next": None,
+                }
+            )
+        err_rp = json.dumps({"error": {"status": 403, "message": "Forbidden"}}).encode("utf-8")
+        raise urllib.error.HTTPError(url=url, code=403, msg="Forbidden", hdrs=None, fp=io.BytesIO(err_rp))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(scrobbles.urllib.request, "urlopen", _fake_urlopen)
+
+    synced = await scrobbles.sync_scrobbles_from_lastfm(
+        "uid-spotify-sync",
+        lastfm_username="alice_lfm",
+        spotify_access_token="sp-access-tok",
+    )
+    assert synced.cache_status == "SPOTIFY_SYNC_LASTFM_PRO_REQUIRED"
+    assert synced.delta_added >= 1
+    assert synced.loved_tracks_count == 250
+    assert "250 liked tracks" in (synced.sync_warning or "")
+    assert any(s.spotify_uri == "spotify:track:1111111111111111111111" for s in synced.scrobbles)
+    scrobbles.clear_user_corpus("uid-spotify-sync")
+    scrobbles.reset_corpus_caches()
+
+
+def test_discover_capabilities_and_identify_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """/api/discover/capabilities & /identify support paste-to-forge, Gemini hum audio, and prod auth."""
+    from backend.app.routes import discover
+
+    client = TestClient(create_app(Settings(environment="local", weather_offline=True)))
+    caps = client.get("/api/discover/capabilities")
+    assert caps.status_code == 200
+    assert caps.json()["google_hum_companion"] is True
+
+    # Paste mode (SoundHound / Google Hum-to-Search copy-paste) forges a setlist
+    paste_res = client.post(
+        "/api/discover/identify",
+        json={"mode": "paste", "query_text": "Boards of Canada - Roygbiv", "auto_forge": True, "length": 5},
+        headers={"Authorization": "Bearer dev:alice-123"},
+    )
+    assert paste_res.status_code == 200
+    pdata = paste_res.json()
+    assert pdata["recognized"] is True
+    assert pdata["artist"] == "Boards of Canada"
+    assert pdata["title"] == "Roygbiv"
+    assert len(pdata["forge_result"]["playlist"]["tracks"]) == 5
+
+    # Audio hum mode with mocked Vertex AI response
+    monkeypatch.setattr(discover, "get_gcp_adc_token", lambda: ("fake-gcp-tok", "example-gcp-project"))
+    monkeypatch.setattr(
+        discover,
+        "call_vertex_gemini4_json",
+        lambda **_kw: {
+            "recognized": True,
+            "artist": "Portishead",
+            "title": "Roads",
+            "confidence": 0.91,
+            "estimated_bpm": 88.0,
+            "recommended_theme_id": "nordic_fog",
+            "recommended_genre_id": "electronic-mist",
+            "mood_summary": "Hazy 88 BPM trip-hop torch ballad.",
+            "seed_tracks": ["Portishead - Roads"],
+            "_resolved_model": "gemini-helium",
+        },
+    )
+    live_client = TestClient(create_app(Settings(environment="local", weather_offline=False)))
+    hum_res = live_client.post(
+        "/api/discover/identify",
+        json={
+            "mode": "hum",
+            "audio_base64": "ZmFrZS1hdWRpby1ieXRlcw==",
+            "audio_mime_type": "audio/webm",
+            "auto_forge": False,
+        },
+        headers={"Authorization": "Bearer dev:alice-123"},
+    )
+    assert hum_res.status_code == 200
+    hdata = hum_res.json()
+    assert hdata["recognized"] is True
+    assert hdata["artist"] == "Portishead"
+    assert hdata["estimated_bpm"] == 88.0
+    assert hdata["recommended_theme_id"] == "nordic_fog"
+
+    # Prod fail-closed auth
+    prod_client = TestClient(create_app(Settings(environment="prod", weather_offline=True)))
+    assert (
+        prod_client.post("/api/discover/identify", json={"mode": "paste", "query_text": "x - y"}).status_code
+        == 401
+    )

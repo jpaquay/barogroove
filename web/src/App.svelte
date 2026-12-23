@@ -44,6 +44,13 @@
     <div class="top-actions">
       <button
         type="button"
+        class="btn-hw mono discover-btn"
+        onclick={() => (bgStore.discoverOpen = true)}
+      >
+        <span>🎙 DISCOVER</span>
+      </button>
+      <button
+        type="button"
         class="btn-hw mono palette-toggle"
         title="Cycle studio palette (Daylight · Helium · Volt · Cyber)"
         aria-label="Cycle studio palette"
@@ -111,6 +118,12 @@
 </div>
 
 <AdvisorBar />
+
+{#if bgStore.discoverOpen}
+  {#await import('./components/stage/DiscoverModal.svelte') then Mod}
+    <Mod.default />
+  {/await}
+{/if}
 
 {#if bgStore.settingsOpen}
   {#await import('./views/SettingsDrawer.svelte') then Mod}
@@ -189,9 +202,14 @@
     box-shadow: 0 0 8px var(--accent-primary);
     flex-shrink: 0;
   }
-  .palette-toggle {
+  .palette-toggle,
+  .discover-btn {
     font-size: 11px;
     padding: 0 11px;
+  }
+  .discover-btn {
+    border-color: var(--accent-secondary);
+    color: var(--accent-secondary);
   }
   .audio-toggle.active {
     border-color: var(--accent-orange);

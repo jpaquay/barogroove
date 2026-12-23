@@ -14,15 +14,20 @@
     previewUrl: null,
     artworkUrl: null,
     previewSource: 'none',
+    spotifyUri: null,
+    spotifyEmbedUrl: null,
     error: null,
   });
 
   let postcardSvg = $state<string | null>(null);
   let postcardOpen = $state(false);
   let postcardBusy = $state(false);
-  let showSpotifyEmbed = $state(false);
+  let playerPreference = $state<'auto' | 'spotify' | 'sample'>('auto');
+  let embedScope = $state<'playlist' | 'track'>('playlist');
   let copyNotice = $state<string | null>(null);
   let shareBusy = $state(false);
+  let voteToast = $state<string | null>(null);
+  let voteToastTimer: ReturnType<typeof setTimeout> | null = null;
 
   const unsub = previewPlayer.subscribe((next) => {
     snap = next;
@@ -83,18 +88,49 @@
       }));
   });
 
-  const spotifyEmbedUrl = $derived.by(() => {
+  const isLightTheme = $derived(bgStore.activePaletteLabel() === 'daylight');
+
+  const playlistEmbedUrl = $derived.by(() => {
     const plUrl = bgStore.playlist?.sink?.external_url;
     if (plUrl && plUrl.includes('open.spotify.com/playlist/')) {
       const id = plUrl.split('open.spotify.com/playlist/')[1]?.split('?')[0];
-      if (id) return `https://open.spotify.com/embed/playlist/${id}?theme=0`;
-    }
-    const uri = activeTrack?.track.spotify_uri;
-    if (uri?.startsWith('spotify:track:')) {
-      return `https://open.spotify.com/embed/track/${uri.slice('spotify:track:'.length)}?theme=0`;
+      if (id) {
+        return `https://open.spotify.com/embed/playlist/${id}${isLightTheme ? '' : '?theme=0'}`;
+      }
     }
     return null;
   });
+
+  const trackEmbedUrl = $derived.by(() => {
+    const uri = activeTrack?.track.spotify_uri || snap.spotifyUri;
+    if (uri?.startsWith('spotify:track:')) {
+      const id = uri.slice('spotify:track:'.length);
+      return `https://open.spotify.com/embed/track/${id}${isLightTheme ? '' : '?theme=0'}`;
+    }
+    if (snap.spotifyEmbedUrl) {
+      return isLightTheme ? snap.spotifyEmbedUrl : `${snap.spotifyEmbedUrl}?theme=0`;
+    }
+    return null;
+  });
+
+  const activeSpotifyEmbedUrl = $derived.by(() => {
+    if (embedScope === 'track' && trackEmbedUrl) return trackEmbedUrl;
+    if (playlistEmbedUrl) return playlistEmbedUrl;
+    return trackEmbedUrl;
+  });
+
+  const useSpotifyDefault = $derived(
+    Boolean(activeSpotifyEmbedUrl) && playerPreference !== 'sample'
+  );
+
+  async function handleVote(trackKey: string, signal: 'loved' | 'skipped') {
+    await bgStore.voteTrack(trackKey, signal);
+    voteToast = bgStore.lastVoteNotice;
+    if (voteToastTimer) clearTimeout(voteToastTimer);
+    voteToastTimer = setTimeout(() => {
+      voteToast = null;
+    }, 2800);
+  }
 
   async function openPostcard() {
     if (!bgStore.playlist) return;
@@ -210,8 +246,66 @@
       </div>
     {/if}
 
-    <!-- Now Playing Console -->
-    {#if activeTrack}
+    <!-- Audio Player Console: Spotify Embed default when available, 30s Sample fallback -->
+    <div class="player-mode-bar">
+      <div class="mode-pills" role="group" aria-label="Playback source">
+        {#if activeSpotifyEmbedUrl}
+          <button
+            type="button"
+            class="mode-btn mono"
+            class:active={useSpotifyDefault}
+            onclick={() => {
+              playerPreference = 'spotify';
+              previewPlayer.pause();
+            }}
+          >
+            Spotify Embed
+          </button>
+          <button
+            type="button"
+            class="mode-btn mono"
+            class:active={!useSpotifyDefault}
+            onclick={() => (playerPreference = 'sample')}
+          >
+            30s Sample
+          </button>
+          {#if useSpotifyDefault && playlistEmbedUrl && trackEmbedUrl}
+            <button
+              type="button"
+              class="mode-btn mono"
+              onclick={() => (embedScope = embedScope === 'playlist' ? 'track' : 'playlist')}
+            >
+              {embedScope === 'playlist' ? 'Switch to Active Track' : 'Switch to Full Playlist'}
+            </button>
+          {/if}
+        {:else}
+          <span class="mono mode-fallback-badge">30s Sample Fallback</span>
+        {/if}
+      </div>
+      {#if bgStore.playlist.sink?.external_url}
+        <a
+          class="chip-link mono"
+          href={bgStore.playlist.sink.external_url}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Open in Spotify ↗
+        </a>
+      {/if}
+    </div>
+
+    {#if useSpotifyDefault && activeSpotifyEmbedUrl}
+      <iframe
+        title="Spotify Player"
+        src={activeSpotifyEmbedUrl}
+        width="100%"
+        height={embedScope === 'playlist' && playlistEmbedUrl ? 352 : 152}
+        frameborder="0"
+        allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
+        loading="lazy"
+        style="border-radius: 10px;"
+      ></iframe>
+    {:else if activeTrack}
       <div class="now-playing">
         <div class="art-box">
           {#if snap.artworkUrl}
@@ -262,34 +356,8 @@
       </div>
     {/if}
 
-    {#if spotifyEmbedUrl}
-      <div class="spotify-bar">
-        <button type="button" class="chip-link mono" onclick={() => (showSpotifyEmbed = !showSpotifyEmbed)}>
-          {showSpotifyEmbed ? 'Hide Spotify Embed' : 'Open Spotify Embed'}
-        </button>
-        {#if bgStore.playlist.sink?.external_url}
-          <a
-            class="chip-link mono"
-            href={bgStore.playlist.sink.external_url}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Open in Spotify ↗
-          </a>
-        {/if}
-      </div>
-      {#if showSpotifyEmbed}
-        <iframe
-          title="Spotify Player"
-          src={spotifyEmbedUrl}
-          width="100%"
-          height="152"
-          frameborder="0"
-          allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
-          loading="lazy"
-          style="border-radius: 10px;"
-        ></iframe>
-      {/if}
+    {#if voteToast}
+      <div class="vote-toast mono" role="status">{voteToast}</div>
     {/if}
 
     <!-- Tracklist -->
@@ -301,7 +369,10 @@
           <button
             type="button"
             class="track-main"
-            onclick={() => previewPlayer.selectTrack(idx, true)}
+            onclick={() => {
+              if (useSpotifyDefault) embedScope = 'track';
+              void previewPlayer.selectTrack(idx, !useSpotifyDefault);
+            }}
           >
             <span class="mono idx">
               {#if current && snap.playing}
@@ -321,7 +392,7 @@
               class="vote-btn"
               class:loved={vote === 'loved'}
               title="Love track"
-              onclick={() => bgStore.voteTrack(st.track.key, 'loved')}
+              onclick={() => handleVote(st.track.key, 'loved')}
             >
               ♥
             </button>
@@ -330,7 +401,7 @@
               class="vote-btn"
               class:skipped={vote === 'skipped'}
               title="Skip track"
-              onclick={() => bgStore.voteTrack(st.track.key, 'skipped')}
+              onclick={() => handleVote(st.track.key, 'skipped')}
             >
               ✕
             </button>
@@ -550,10 +621,49 @@
     min-width: 40px;
     padding: 0 10px;
   }
-  .spotify-bar {
+  .player-mode-bar {
     display: flex;
+    flex-wrap: wrap;
     gap: 10px;
     align-items: center;
+    justify-content: space-between;
+  }
+  .mode-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .mode-btn {
+    padding: 4px 10px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-sunken);
+    color: var(--ink-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .mode-btn.active {
+    border-color: var(--accent-green);
+    background: var(--accent-green-soft);
+    color: var(--ink-primary);
+  }
+  .mode-fallback-badge {
+    font-size: 10.5px;
+    padding: 3px 9px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-sunken);
+    color: var(--ink-secondary);
+    border: 1px solid var(--border-hairline);
+  }
+  .vote-toast {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--accent-green-soft);
+    border: 1px solid var(--accent-green);
+    color: var(--ink-primary);
+    font-size: 11.5px;
   }
   .chip-link {
     font-size: 11.5px;

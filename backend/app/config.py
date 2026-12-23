@@ -135,6 +135,11 @@ class Settings(BaseSettings):
     spotify_api_base: str = "https://api.spotify.com/v1"
     spotify_accounts_base: str = "https://accounts.spotify.com"
 
+    # --- audio discovery (optional 3P keys) --------------------------------
+    houndify_client_id: str = ""
+    houndify_client_key: str = ""
+    audd_api_token: str = ""
+
     # --- crypto ------------------------------------------------------------
     #: Fernet key used to encrypt per-user provider tokens at rest in Firestore.
     #: Empty in local mode => tokens are stored with a loud "INSECURE-DEV" marker.

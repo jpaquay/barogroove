@@ -295,6 +295,29 @@ class SpotifySink:
         resolution = await self._resolver.resolve(playlist.plain_tracks(), token=token)
         uris = resolution.uris
 
+        # Enrich playlist tracks in-place so the UI can embed individual Spotify tracks immediately.
+        uri_by_key = {
+            r.key: r.uri
+            for r in getattr(resolution, "resolutions", [])
+            if getattr(r, "ok", False) and getattr(r, "uri", None)
+        }
+        if uri_by_key:
+            for idx, st in enumerate(playlist.tracks):
+                resolved_uri = uri_by_key.get(st.track.key)
+                if resolved_uri and not st.track.spotify_uri:
+                    tid = (
+                        resolved_uri.split(":")[-1]
+                        if resolved_uri.startswith("spotify:track:")
+                        else st.track.spotify_id
+                    )
+                    playlist.tracks[idx] = st.model_copy(
+                        update={
+                            "track": st.track.model_copy(
+                                update={"spotify_uri": resolved_uri, "spotify_id": tid}
+                            )
+                        }
+                    )
+
         if not uris:
             return self._fail(
                 requested,

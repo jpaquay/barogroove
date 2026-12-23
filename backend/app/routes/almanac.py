@@ -518,30 +518,51 @@ async def post_graph_on_demand(
 
 
 @router.post(
-    "/scrobbles/sync", response_model=ScrobbleSearchResponse, summary="Sync Last.fm scrobbles into Firestore"
+    "/scrobbles/sync",
+    response_model=ScrobbleSearchResponse,
+    summary="Sync Last.fm & Spotify library into Firestore",
 )
 async def sync_scrobbles(
-    # Optional ONLY when the caller already paired a Last.fm handle in TokenVault.
-    # Unpaired callers still receive 422 rather than silently syncing someone else's account.
+    # Optional when the caller already paired a Last.fm handle (or passes
+    # source=spotify with a paired Spotify token). Unpaired callers still
+    # receive 422 rather than silently syncing someone else's account.
     lastfm_user: str | None = Query(
         default=None,
         min_length=1,
         description="Last.fm username to sync (defaults to your paired Last.fm handle)",
     ),
+    source: str | None = Query(
+        default=None,
+        description="Optional sync source override ('spotify' allows syncing Spotify without Last.fm)",
+    ),
     user: AuthUser = Depends(_resolve_user),
 ) -> ScrobbleSearchResponse:
-    """Sync live recent scrobbles from Last.fm into Firestore `scrobbles` collection."""
+    """Sync live recent scrobbles from Last.fm + paired Spotify library into Firestore."""
     resolved_handle = (lastfm_user or "").strip()
     if not resolved_handle:
         from .pairing import _get_paired_account
 
         resolved_handle = str((await _get_paired_account(user.uid, "lastfm")) or "").strip()
-    if not resolved_handle:
+
+    spotify_tok: str | None = None
+    try:
+        from .pairing import get_spotify_auth
+
+        spotify_tok = await get_spotify_auth().access_token_for(user.uid)
+    except Exception:
+        spotify_tok = None
+
+    allow_spotify_only = (source or "").strip().lower() == "spotify" and bool(spotify_tok)
+    if not resolved_handle and not allow_spotify_only:
         raise HTTPException(
             status_code=422,
-            detail="Provide lastfm_user or pair your Last.fm account under Setup first.",
+            detail="Provide lastfm_user or pair Last.fm under Setup first.",
         )
-    return await sync_scrobbles_from_lastfm(user.uid, lastfm_username=resolved_handle)
+    return await sync_scrobbles_from_lastfm(
+        user.uid,
+        lastfm_username=resolved_handle or None,
+        spotify_access_token=spotify_tok,
+    )
 
 
 @router.get("/forges/{playlist_id}", summary="Fetch a full forged playlist from Almanac history")

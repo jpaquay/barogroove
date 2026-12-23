@@ -64,9 +64,18 @@
     syncBusy = true;
     syncNotice = null;
     try {
-      const res: ScrobbleSyncResponse = await api.syncScrobbles(
-        manualHandle.trim() || bgStore.pairStatus?.lastfm?.account || dashboard?.summary_stats?.lastfm_username || null
-      );
+      const targetHandle =
+        manualHandle.trim() ||
+        bgStore.pairStatus?.lastfm?.account ||
+        dashboard?.summary_stats?.lastfm_username ||
+        null;
+      const syncOpts =
+        !targetHandle && bgStore.pairStatus?.spotify?.connected
+          ? { source: 'spotify' as const }
+          : undefined;
+      const res: ScrobbleSyncResponse = syncOpts
+        ? await api.syncScrobbles(targetHandle, syncOpts)
+        : await api.syncScrobbles(targetHandle);
       await loadAlmanac();
       if (res.sync_warning) {
         syncNotice = { tone: 'warn', text: res.sync_warning };
@@ -287,13 +296,28 @@
               {/each}
             </div>
           {:else}
-            <p class="muted">
-              {#if (nudgeDiff.samples_until_active ?? 0) > 0}
-                Cold start: {nudgeDiff.samples_until_active} more love/skip votes needed to activate 9×7 personalization.
-              {:else}
-                No non-zero divergences recorded yet.
-              {/if}
-            </p>
+            {@const minSamples = nudgeDiff.min_samples ?? 12}
+            {@const remaining = nudgeDiff.samples_until_active ?? Math.max(0, minSamples - sampleCount)}
+            {@const pct = Math.min(100, Math.round((sampleCount / Math.max(1, minSamples)) * 100))}
+            <div class="nudge-cold-box">
+              <div class="nudge-cold-head mono">
+                <span>ALMANAC TRAINING PROGRESS</span>
+                <span>{sampleCount} / {minSamples} votes</span>
+              </div>
+              <div class="affinity-bar-track">
+                <div class="affinity-bar-fill nudge-fill" style:width={`${Math.max(4, pct)}%`}></div>
+              </div>
+              <p class="muted">
+                {#if remaining > 0}
+                  Cold start: {remaining} more love/skip votes needed on Stage ♥/✕ buttons to activate 9×7 personalization (separate from historical Last.fm scrobbles).
+                {:else}
+                  No non-zero divergences recorded yet.
+                {/if}
+              </p>
+              <button type="button" class="btn-hw" onclick={() => bgStore.navigate('stage')}>
+                Vote on Stage →
+              </button>
+            </div>
           {/if}
         </section>
       {/if}
@@ -577,6 +601,25 @@
     height: 100%;
     border-radius: 99px;
     background: linear-gradient(90deg, var(--theme-accent), var(--theme-accent-2));
+  }
+  .nudge-cold-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border-radius: var(--radius-module);
+    background: var(--bg-sunken);
+    border: 1px solid var(--border-hairline);
+  }
+  .nudge-cold-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--accent-sky);
+  }
+  .nudge-fill {
+    background: linear-gradient(90deg, var(--accent-primary), var(--accent-secondary));
   }
   .qna-form {
     display: flex;

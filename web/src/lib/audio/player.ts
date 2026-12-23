@@ -10,6 +10,8 @@ export interface PlayerSnapshot {
   previewUrl: string | null;
   artworkUrl: string | null;
   previewSource: 'itunes' | 'deezer' | 'none';
+  spotifyUri: string | null;
+  spotifyEmbedUrl: string | null;
   error: string | null;
 }
 
@@ -29,6 +31,8 @@ class PreviewAudioEngine {
     previewUrl: null,
     artworkUrl: null,
     previewSource: 'none',
+    spotifyUri: null,
+    spotifyEmbedUrl: null,
     error: null,
   };
 
@@ -86,6 +90,8 @@ class PreviewAudioEngine {
       this.state.previewUrl = null;
       this.state.artworkUrl = null;
       this.state.previewSource = 'none';
+      this.state.spotifyUri = null;
+      this.state.spotifyEmbedUrl = null;
       this.emit();
     }
   }
@@ -116,6 +122,12 @@ class PreviewAudioEngine {
       this.state.previewUrl = meta.preview_url;
       this.state.artworkUrl = meta.artwork_url;
       this.state.previewSource = meta.source;
+      this.state.spotifyUri = meta.spotify_uri ?? item.track.spotify_uri ?? null;
+      this.state.spotifyEmbedUrl =
+        meta.spotify_embed_url ??
+        (this.state.spotifyUri?.startsWith('spotify:track:')
+          ? `https://open.spotify.com/embed/track/${this.state.spotifyUri.slice('spotify:track:'.length)}`
+          : null);
       this.state.loading = false;
 
       if (autoPlay && meta.preview_url) {
@@ -128,6 +140,11 @@ class PreviewAudioEngine {
       this.state.loading = false;
       this.state.previewUrl = null;
       this.state.previewSource = 'none';
+      this.state.spotifyUri = item.track.spotify_uri ?? null;
+      this.state.spotifyEmbedUrl =
+        this.state.spotifyUri?.startsWith('spotify:track:')
+          ? `https://open.spotify.com/embed/track/${this.state.spotifyUri.slice('spotify:track:'.length)}`
+          : null;
       this.emit();
     }
   }

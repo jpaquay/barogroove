@@ -418,4 +418,77 @@ describe('BAROGROOVE v2 Svelte-to-FastAPI contract drift regressions', () => {
     await fireEvent.click(paletteBtn);
     expect(document.documentElement.getAttribute('data-theme')).toBe('cyber');
   });
+
+  it('SetlistDeck defaults to Spotify Embed when URI/URL exists and allows switching to 30s Sample', async () => {
+    bgStore.playlist = {
+      ...makePlaylist('forge-spotify-1'),
+      sink: {
+        kind: 'spotify',
+        ok: true,
+        external_url: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M',
+      },
+    };
+    const { container } = render(SetlistDeck);
+    await waitFor(() => {
+      const iframe = container.querySelector('iframe[title="Spotify Player"]');
+      expect(iframe).toBeTruthy();
+      expect(iframe?.getAttribute('src')).toContain('open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M');
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: '30s Sample' }));
+    await waitFor(() => {
+      expect(container.querySelector('iframe[title="Spotify Player"]')).toBeNull();
+      expect(screen.getByRole('button', { name: 'Play preview' })).toBeTruthy();
+    });
+  });
+
+  it('DiscoverModal renders SoundHound / Google Hum companions and submits paste-to-forge', async () => {
+    const DiscoverModal = (await import('../components/stage/DiscoverModal.svelte')).default;
+    vi.spyOn(api, 'discoverCapabilities').mockResolvedValue({
+      gemini_audio: true,
+      soundhound_houndify: false,
+      audd: false,
+      google_hum_companion: true,
+      notes: [],
+    });
+    const forged = makePlaylist('forge-disc-1');
+    const idSpy = vi.spyOn(api, 'discoverIdentify').mockResolvedValue({
+      recognized: true,
+      artist: 'Boards of Canada',
+      title: 'Roygbiv',
+      confidence: 0.9,
+      match_source: 'pasted_seed',
+      estimated_bpm: 94,
+      recommended_theme_id: 'golden_hour',
+      recommended_genre_id: 'electronic-mist',
+      mood_summary: 'Warm tape-saturated synths.',
+      seed_tracks: ['Boards of Canada - Roygbiv'],
+      engine_used: 'gemini-helium',
+      latency_ms: 42,
+      forge_result: { playlist: forged, degraded: [] },
+    });
+
+    render(DiscoverModal);
+    await fireEvent.click(screen.getByRole('button', { name: /SoundHound & Google Hum/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Open Google Hum-to-Search/i)).toBeTruthy();
+      expect(screen.getByText(/Open SoundHound/i)).toBeTruthy();
+    });
+
+    const input = screen.getByLabelText(/Paste discovered song/i) as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'Boards of Canada - Roygbiv' } });
+    await fireEvent.click(screen.getByRole('button', { name: /Forge Setlist/i }));
+
+    await waitFor(() => {
+      expect(idSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: 'paste',
+          query_text: 'Boards of Canada - Roygbiv',
+          auto_forge: true,
+        })
+      );
+      expect(bgStore.playlist?.id).toBe('forge-disc-1');
+    });
+  });
 });

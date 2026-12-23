@@ -183,7 +183,43 @@ export interface AudioPreviewResponse {
   artwork_url: string | null;
   track_view_url: string | null;
   duration_ms: number | null;
+  spotify_uri?: string | null;
+  spotify_embed_url?: string | null;
   cached: boolean;
+}
+
+export interface DiscoverCapabilities {
+  gemini_audio: boolean;
+  soundhound_houndify: boolean;
+  audd: boolean;
+  google_hum_companion: boolean;
+  notes: string[];
+}
+
+export interface DiscoverIdentifyRequest {
+  mode: 'listen' | 'hum' | 'paste';
+  audio_base64?: string | null;
+  audio_mime_type?: string | null;
+  query_text?: string | null;
+  geocache_id?: string | null;
+  auto_forge?: boolean;
+  length?: number;
+}
+
+export interface DiscoverIdentifyResponse {
+  recognized: boolean;
+  artist: string | null;
+  title: string | null;
+  confidence: number;
+  match_source: string;
+  estimated_bpm: number | null;
+  recommended_theme_id: string;
+  recommended_genre_id: string;
+  mood_summary: string;
+  seed_tracks: string[];
+  engine_used: string;
+  latency_ms: number;
+  forge_result: { playlist: Playlist; degraded: string[] } | null;
 }
 
 export interface AdvisorSuggestion {
@@ -452,6 +488,17 @@ class ApiClient {
     });
   }
 
+  discoverCapabilities(): Promise<DiscoverCapabilities> {
+    return this.request<DiscoverCapabilities>('/api/discover/capabilities');
+  }
+
+  discoverIdentify(body: DiscoverIdentifyRequest): Promise<DiscoverIdentifyResponse> {
+    return this.request<DiscoverIdentifyResponse>('/api/discover/identify', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
   pairStatus(): Promise<PairStatusResponse> {
     return this.request<PairStatusResponse>('/api/pair/status');
   }
@@ -488,10 +535,13 @@ class ApiClient {
     return this.request<DataVizDashboard>('/api/dataviz/dashboard');
   }
 
-  syncScrobbles(lastfmUser?: string | null): Promise<ScrobbleSyncResponse> {
+  syncScrobbles(lastfmUser?: string | null, opts?: { source?: 'spotify' | 'lastfm' }): Promise<ScrobbleSyncResponse> {
+    const params = new URLSearchParams();
     const clean = (lastfmUser ?? '').trim();
-    const qs = clean ? `?lastfm_user=${encodeURIComponent(clean)}` : '';
-    return this.request<ScrobbleSyncResponse>(`/api/almanac/scrobbles/sync${qs}`, {
+    if (clean) params.set('lastfm_user', clean);
+    if (opts?.source) params.set('source', opts.source);
+    const qs = params.toString();
+    return this.request<ScrobbleSyncResponse>(`/api/almanac/scrobbles/sync${qs ? `?${qs}` : ''}`, {
       method: 'POST',
     });
   }

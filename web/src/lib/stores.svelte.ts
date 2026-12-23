@@ -71,6 +71,8 @@ class BarogrooveStore {
   view = $state<ActiveView>('stage');
   settingsOpen = $state(false);
   advisorOpen = $state(false);
+  discoverOpen = $state(false);
+  lastVoteNotice = $state<string | null>(null);
   loadingStage = $state(true);
   forging = $state(false);
   simulating = $state(false);
@@ -399,11 +401,17 @@ class BarogrooveStore {
 
   async voteTrack(trackKey: string, signal: 'loved' | 'skipped'): Promise<void> {
     this.feedbackMap = { ...this.feedbackMap, [trackKey]: signal };
-    if (!this.playlist || !this.auth.uid) return;
+    if (!this.playlist || !this.auth.uid) {
+      this.lastVoteNotice = 'Vote noted locally — sign in under SETUP to train your 9×7 Almanac.';
+      return;
+    }
     try {
-      await api.recordFeedback(this.playlist.id, trackKey, signal);
+      const res = await api.recordFeedback(this.playlist.id, trackKey, signal);
+      this.lastVoteNotice = res.recorded
+        ? `${signal === 'loved' ? '♥ Loved' : '✕ Skipped'} saved to Almanac — training your 9×7 matrix.`
+        : 'Vote kept locally (Almanac temporarily unavailable).';
     } catch {
-      // local state kept; ignore if offline
+      this.lastVoteNotice = 'Vote kept locally (network hiccup).';
     }
   }
 
