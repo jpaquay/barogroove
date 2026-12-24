@@ -72,10 +72,49 @@
         font-size: 13px;
         line-height: 1.6;
       }
+      @keyframes bgDialSpin {
+        to { transform: rotate(360deg); }
+      }
+      .bg-boot-shell {
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        padding: 24px;
+        text-align: center;
+      }
+      .bg-boot-ring {
+        width: 52px;
+        height: 52px;
+        border-radius: 50%;
+        border: 2px solid rgba(148, 163, 184, 0.25);
+        border-top-color: #38bdf8;
+        animation: bgDialSpin 1.1s linear infinite;
+      }
+      .bg-boot-title {
+        margin: 0;
+        font-size: 1.15rem;
+        font-weight: 700;
+        letter-spacing: 0.16em;
+      }
+      .bg-boot-sub {
+        margin: 0;
+        font-family: 'JetBrains Mono', ui-monospace, monospace;
+        font-size: 0.78rem;
+        opacity: 0.72;
+      }
     </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <main class="bg-boot-shell" role="status" aria-live="polite">
+        <div class="bg-boot-ring" aria-hidden="true"></div>
+        <h1 class="bg-boot-title">BAROGROOVE</h1>
+        <p class="bg-boot-sub">Syncing live Brussels barometer &amp; sonic instrument…</p>
+      </main>
+    </div>
     <noscript>
       <div id="bg-noscript">
         <strong>BAROGROOVE</strong> needs JavaScript enabled for the live barometer dial, procedural
