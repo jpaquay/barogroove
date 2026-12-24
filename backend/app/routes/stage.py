@@ -10,6 +10,7 @@ cold-start budgets.
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -17,7 +18,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Response
 
-from ..contracts import Coordinates, ForgeRequest, resolve_theme_id
+from ..contracts import Coordinates, ForgeRequest, clamp, resolve_theme_id
 from .pairing import current_user_id
 
 router = APIRouter(prefix="/api/stage", tags=["stage"])
@@ -156,7 +157,8 @@ async def get_stage_init(
             list_geocaches(random_pick=False, exclude_id=None),
         )
         trend_norm = float((sky_res.get("vector") or {}).get("pressure_trend_6h") or 0.0)
-        custom_trend = max(-6.0, min(6.0, trend_norm * 10.0))
+        bounded_trend = clamp(trend_norm, -0.99, 0.99)
+        custom_trend = max(-12.0, min(12.0, math.atanh(bounded_trend) * 5.0))
         forge_req = await _prepare_request(
             ForgeRequest(
                 coordinates=Coordinates(latitude=eff_lat, longitude=eff_lon, label=eff_label),
@@ -210,7 +212,11 @@ async def get_stage_init(
 
     sky_vec_raw = sky_res.get("vector") or {}
     try:
-        sky_vec = SkyVector(**sky_vec_raw)
+        raw_temp_c = sky_res.get("temperature_c")
+        sky_vec = SkyVector(
+            **sky_vec_raw,
+            temperature_c=float(raw_temp_c) if isinstance(raw_temp_c, (int, float)) else None,
+        )
         suggested_theme, _ = suggest_theme(sky_vec)
         suggested_theme_id = suggested_theme.id
     except Exception:

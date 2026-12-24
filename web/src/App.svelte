@@ -18,8 +18,11 @@
 <div class="studio-shell">
   <header class="topbar panel">
     <div class="brand">
-      <span class="mono wordmark">BAROGROOVE</span>
-      <span class="mono version">v2 STUDIO</span>
+      <div class="brand-title-row">
+        <h1 class="mono wordmark">BAROGROOVE</h1>
+        <span class="mono version">v2 STUDIO</span>
+      </div>
+      <p class="brand-purpose">Barometric pressure &amp; local sky telemetry turned into weather-driven setlists.</p>
     </div>
 
     <nav class="nav-tabs" aria-label="Primary views">
@@ -152,13 +155,26 @@
   }
   .brand {
     display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .brand-title-row {
+    display: flex;
     align-items: baseline;
     gap: 8px;
   }
   .wordmark {
+    margin: 0;
     font-size: 15px;
     font-weight: 700;
     letter-spacing: 0.14em;
+    line-height: 1.2;
+  }
+  .brand-purpose {
+    margin: 0;
+    font-size: 11px;
+    color: var(--ink-secondary);
+    line-height: 1.3;
   }
   .version {
     font-size: 10.5px;

@@ -12,7 +12,7 @@ import {
 import { getIdTokenOrNull, subscribeAuth, type AuthSnapshot } from './firebaseAuth';
 import { LOCALES, normalizeLocale, type LocaleCode, type Strings } from './l10n';
 import { previewPlayer } from './audio/player';
-import { barometerDetentBucket, skySynth } from './audio/skySynth';
+import { barometerDetentBucket, skySynth, trendNormToHpa } from './audio/skySynth';
 
 export type ActiveView = 'stage' | 'almanac' | 'ops';
 export type ThemePreference = 'system' | 'daylight' | 'helium' | 'volt' | 'cyber' | 'dark' | 'light';
@@ -94,6 +94,7 @@ class BarogrooveStore {
   selectedThemeId = $state<string>('petrichor');
   selectedGenreId = $state<string>('any');
   activeScenario = $state<string | null>(null);
+  isSimulated = $state<boolean>(false);
 
   // Interactive barometer + timed setlist state
   skySliders = $state<Record<string, number>>({
@@ -273,8 +274,10 @@ class BarogrooveStore {
       this.suggestedThemeId = data.suggested_theme_id;
       this.setSelectedTheme(data.playlist?.theme_id || data.suggested_theme_id);
       this.selectedGenreId = data.playlist?.genre_id || 'any';
+      this.isSimulated = Boolean(opts.scenario);
+      this.simResult = null;
       this.skySliders = { ...data.sky.vector };
-      this.lastBucket = barometerDetentBucket((this.skySliders.pressure_trend_6h ?? 0) * 10);
+      this.lastBucket = barometerDetentBucket(trendNormToHpa(this.skySliders.pressure_trend_6h ?? 0));
       this.playlist = data.playlist;
       previewPlayer.setPlaylist(data.playlist?.tracks || []);
       skySynth.updateSky(this.skySliders);
@@ -306,7 +309,7 @@ class BarogrooveStore {
 
   updatePressureTrend(normValue: number): void {
     const clamped = Math.max(-1, Math.min(1, normValue));
-    const hpa = clamped * 10;
+    const hpa = trendNormToHpa(clamped);
     const bucket = barometerDetentBucket(hpa);
     if (bucket !== this.lastBucket) {
       this.lastBucket = bucket;
@@ -319,13 +322,28 @@ class BarogrooveStore {
         }
       }
     }
+    this.isSimulated = true;
+    this.activeScenario = null;
     this.skySliders = { ...this.skySliders, pressure_trend_6h: clamped };
     skySynth.updateSky(this.skySliders);
     this.scheduleSimulate();
   }
 
+  async resetToLiveSky(): Promise<void> {
+    this.isSimulated = false;
+    this.activeScenario = null;
+    this.simResult = null;
+    await this.bootstrapStage({
+      geocacheId: this.geocache?.id ?? null,
+      themeId: null,
+      genreId: this.selectedGenreId,
+      scenario: null,
+    });
+  }
+
   async applyScenario(scenario: string): Promise<void> {
     this.activeScenario = scenario;
+    this.isSimulated = true;
     this.simulating = true;
     try {
       const sim = await api.simulateSky({
@@ -336,7 +354,7 @@ class BarogrooveStore {
       });
       this.simResult = sim;
       this.skySliders = { ...sim.sky };
-      this.lastBucket = barometerDetentBucket((sim.sky.pressure_trend_6h ?? 0) * 10);
+      this.lastBucket = barometerDetentBucket(trendNormToHpa(sim.sky.pressure_trend_6h ?? 0));
       skySynth.updateSky(this.skySliders);
     } catch (err) {
       this.errorBanner = err instanceof Error ? err.message : 'Simulation failed';
@@ -376,7 +394,10 @@ class BarogrooveStore {
       const coords = this.geocache
         ? { latitude: this.geocache.lat, longitude: this.geocache.lon, label: this.geocache.label }
         : { latitude: 50.8503, longitude: 4.3517, label: 'Brussels' };
-      const customTrend = Math.max(-6, Math.min(6, (this.skySliders.pressure_trend_6h ?? 0) * 10));
+      const customTrend = Math.max(
+        -12,
+        Math.min(12, trendNormToHpa(this.skySliders.pressure_trend_6h ?? 0))
+      );
       const payload: Record<string, unknown> = {
         coordinates: coords,
         geocache_id: this.geocache?.id ?? null,

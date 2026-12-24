@@ -359,6 +359,10 @@ class SkyVector(BaseModel):
     # --- provenance --------------------------------------------------------
     observed_at: _dt.datetime | None = None
     coordinates: Coordinates | None = None
+    temperature_c: float | None = Field(
+        default=None,
+        description="Observed air temperature in °C when available (used for physical realism gating; excluded from 9D matrix).",
+    )
     stale: bool = Field(False, description="True when we served last-known-good after a fetch failure.")
     notes: list[str] = Field(default_factory=list, description="Human-readable extraction breadcrumbs.")
 

@@ -8,6 +8,7 @@ Degradation is reported in the payload, not in the status code.
 
 from __future__ import annotations
 
+import math
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
@@ -42,7 +43,7 @@ from ..sky.geocaches import (
 )
 from ..sonic.corridors import get_corridor
 from ..sonic.matrix import COEFFICIENT_NOTES, apply_transfer, explain_transfer
-from ..sonic.rationale import build_rationale, short_headline
+from ..sonic.rationale import PRESSURE_TREND_KNEE_HPA, build_rationale, short_headline
 from ..sonic.target import build_target
 from ..sonic.themes import get_theme, suggest_theme
 
@@ -83,10 +84,14 @@ def _payload(
         if vector.coordinates
         else None
     )
+    bounded_trend = clamp(vector.pressure_trend_6h, -0.99, 0.99)
+    pressure_delta_6h_hpa = round(math.atanh(bounded_trend) * PRESSURE_TREND_KNEE_HPA, 1)
     return {
         "dims": list(SKY_DIMS),
         "vector": vector.as_dict(),
         "array": vector.as_array(),
+        "pressure_delta_6h_hpa": pressure_delta_6h_hpa,
+        "temperature_c": vector.temperature_c,
         "summary": summary if summary is not None else summarise(vector),
         "notes": list(vector.notes),
         "observed_at": vector.observed_at.isoformat() if vector.observed_at else None,
@@ -162,22 +167,28 @@ def build_simulated_sky(request: SkySimulateRequest) -> SkyVector:
     values: dict[str, float] = {dim: 0.0 for dim in SKY_DIMS}
     coords: Coordinates | None = None
     observed_at: datetime | None = None
+    temperature_c: float | None = None
 
     if request.scenario and request.scenario in SCENARIOS:
         base_vec = extract_sky_vector(build_window(request.scenario))
         values.update(base_vec.as_dict())
         coords = base_vec.coordinates
         observed_at = base_vec.observed_at
+        temperature_c = base_vec.temperature_c
 
     if request.sky:
         for dim, val in request.sky.items():
             if dim in values and isinstance(val, (int, float)):
                 values[dim] = _clamp_sky_dim(dim, float(val))
+        if not request.scenario:
+            temperature_c = None
 
     for dim in SKY_DIMS:
         override = getattr(request, dim, None)
         if override is not None:
             values[dim] = _clamp_sky_dim(dim, float(override))
+            if not request.scenario:
+                temperature_c = None
 
     if request.location_label:
         base_lat = coords.latitude if coords else _DEFAULT_LAT
@@ -188,6 +199,7 @@ def build_simulated_sky(request: SkySimulateRequest) -> SkyVector:
         **values,
         coordinates=coords,
         observed_at=observed_at,
+        temperature_c=temperature_c,
     )
 
 

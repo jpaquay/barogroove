@@ -526,3 +526,38 @@ def test_sky_route_degrades_to_neutral_without_weather() -> None:
     assert body["degraded"] is True
     assert body["degradations"]
     assert all(value == 0.0 for value in body["vector"].values())
+
+
+def test_heatwave_cruise_blocked_in_cool_december_brussels() -> None:
+    from app.contracts import SkyVector
+    from app.sonic.themes import suggest_theme
+
+    december_brussels = SkyVector(
+        pressure_trend_6h=-0.07,
+        pressure_norm_deviation=0.57,
+        temp_norm_deviation=0.45,
+        sun_elevation=-0.07,
+        golden_hour_proximity=1.0,
+        gust_variance=0.17,
+        cloud_depth=0.80,
+        precip_intensity=0.0,
+        daylight_delta=0.03,
+        temperature_c=12.0,
+    )
+    theme, _ = suggest_theme(december_brussels)
+    assert theme.id != "heatwave_cruise"
+
+    summer_heatwave = SkyVector(
+        pressure_trend_6h=0.0,
+        pressure_norm_deviation=0.1,
+        temp_norm_deviation=0.85,
+        sun_elevation=0.7,
+        golden_hour_proximity=0.1,
+        gust_variance=0.05,
+        cloud_depth=0.1,
+        precip_intensity=0.0,
+        daylight_delta=0.0,
+        temperature_c=32.5,
+    )
+    summer_theme, _ = suggest_theme(summer_heatwave)
+    assert summer_theme.id == "heatwave_cruise"

@@ -1,13 +1,18 @@
 <script lang="ts">
   import { bgStore } from '../../lib/stores.svelte';
-  import { BAROMETRIC_THRESHOLDS_HPA, barometerDetentBucket } from '../../lib/audio/skySynth';
+  import {
+    BAROMETRIC_THRESHOLDS_HPA,
+    barometerDetentBucket,
+    hpaToTrendNorm,
+    trendNormToHpa,
+  } from '../../lib/audio/skySynth';
 
   let dialSvg: SVGSVGElement | undefined = $state();
   let dragging = $state(false);
   let showTimed = $state(false);
 
   const trendNorm = $derived(bgStore.skySliders.pressure_trend_6h ?? 0);
-  const hpaDelta = $derived(trendNorm * 10);
+  const hpaDelta = $derived(trendNormToHpa(trendNorm));
   const activeBucket = $derived(barometerDetentBucket(hpaDelta));
 
   const bpmDisplay = $derived.by(() => {
@@ -23,11 +28,32 @@
       'Reading local barometric pressure derivative.'
   );
 
+  // Align strictly with extract.py:summarise() thresholds (+/-0.25 normalized)
   const heroTone = $derived(
-    hpaDelta <= -2.0 ? 'FALLING' : hpaDelta >= 2.0 ? 'RISING' : 'STEADY'
+    trendNorm <= -0.25 ? 'FALLING' : trendNorm >= 0.25 ? 'RISING' : 'STEADY'
   );
 
-  // Dial sweep from -135 deg (-10 hPa) to +135 deg (+10 hPa)
+  const isSimulatedMode = $derived(bgStore.isSimulated || Boolean(bgStore.activeScenario));
+
+  const sourceLabel = $derived.by(() => {
+    if (bgStore.activeScenario) return `Scenario (${bgStore.activeScenario.replaceAll('_', ' ')})`;
+    if (bgStore.isSimulated) return 'What-If Simulator';
+    const raw = (bgStore.sky?.source || 'weather').toLowerCase();
+    if (raw.includes('google')) return 'Google Weather';
+    if (raw.includes('open-meteo')) return 'Open-Meteo';
+    if (raw.includes('fixture')) return 'Fixture Scenario';
+    return bgStore.sky?.source || 'Weather Feed';
+  });
+
+  const observedAsOf = $derived.by(() => {
+    const raw = bgStore.sky?.observed_at;
+    if (!raw) return null;
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return raw;
+    return `${d.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+  });
+
+  // Dial sweep from -135 deg (-1.0 norm) to +135 deg (+1.0 norm)
   const needleAngleDeg = $derived(Math.max(-135, Math.min(135, trendNorm * 135)));
   const needleTip = $derived(polarToCartesian(120, 114, 62, needleAngleDeg));
 
@@ -109,12 +135,33 @@
             ? 'var(--accent-sky)'
             : 'var(--accent-gold)'}
       ></span>
-      <span class="mono tag">{heroTone} BAROMETER</span>
-      {#if bgStore.sky?.stale}
-        <span class="mono badge-stale">STALE</span>
+      <span class="mono tag">
+        {isSimulatedMode ? `SIMULATED WHAT-IF · ${heroTone}` : `PAST 6H OBSERVED · ${heroTone}`}
+      </span>
+      {#if isSimulatedMode}
+        <span class="mono badge-sim">SIMULATED</span>
+      {:else if bgStore.sky?.stale}
+        <span class="mono badge-stale">STALE CACHE</span>
+      {:else}
+        <span class="mono badge-live">LIVE</span>
       {/if}
     </div>
     <span class="mono target-bpm">{bpmDisplay} BPM TARGET</span>
+  </div>
+
+  <div class="provenance-bar mono">
+    <span>Source: <strong>{sourceLabel}</strong></span>
+    {#if observedAsOf && !isSimulatedMode}
+      <span>As of <strong>{observedAsOf}</strong></span>
+    {/if}
+    {#if bgStore.geocache?.local_time}
+      <span>Local: {bgStore.geocache.local_time}</span>
+    {/if}
+    {#if isSimulatedMode}
+      <button type="button" class="reset-live-btn" onclick={() => bgStore.resetToLiveSky()}>
+        Reset to Live Sky ↺
+      </button>
+    {/if}
   </div>
 
   <div class="dial-stage">
@@ -157,9 +204,9 @@
         stroke-linecap="round"
         opacity="0.48"
       />
-      <!-- Detent ticks at -6, -3, 0, +3, +6 hPa -->
+      <!-- Detent ticks at -6, -3, 0, +3, +6 hPa positioned via tanh scale -->
       {#each BAROMETRIC_THRESHOLDS_HPA as th, idx}
-        {@const angle = (th / 10) * 135}
+        {@const angle = hpaToTrendNorm(th) * 135}
         {@const p1 = polarToCartesian(120, 114, 78, angle)}
         {@const p2 = polarToCartesian(120, 114, 96, angle)}
         <line
@@ -265,10 +312,20 @@
     </div>
   </div>
 
-  {#if forecastPoints}
+  {#if isSimulatedMode}
     <div class="forecast-strip">
       <div>
-        <span class="mono tag">6H LOOKAHEAD</span>
+        <span class="mono tag">NEXT 6H FORECAST</span>
+        <span class="forecast-note">Paused in What-If mode while dial or scenario is active.</span>
+      </div>
+      <button type="button" class="chip-btn" onclick={() => bgStore.resetToLiveSky()}>
+        Resume Live Sky
+      </button>
+    </div>
+  {:else if forecastPoints}
+    <div class="forecast-strip">
+      <div>
+        <span class="mono tag">NEXT 6H FORECAST (LIVE)</span>
         <span class="forecast-note">{bgStore.forecast?.note || ''}</span>
       </div>
       <svg viewBox="0 0 220 40" class="sparkline" aria-label="6-hour pressure trajectory">
@@ -358,6 +415,43 @@
     border-radius: 4px;
     background: var(--accent-gold-soft);
     color: var(--accent-gold);
+  }
+  .badge-live {
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: var(--accent-sky-soft);
+    color: var(--accent-sky);
+  }
+  .badge-sim {
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: var(--accent-orange-soft);
+    color: var(--accent-orange);
+  }
+  .provenance-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    font-size: 10.5px;
+    color: var(--ink-secondary);
+    padding: 6px 10px;
+    border-radius: var(--radius-module);
+    background: var(--bg-sunken);
+  }
+  .reset-live-btn {
+    margin-left: auto;
+    border: 1px solid var(--accent-sky);
+    background: var(--accent-sky-soft);
+    color: var(--ink-primary);
+    border-radius: var(--radius-pill);
+    padding: 2px 8px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    cursor: pointer;
   }
   .dial-stage {
     display: grid;

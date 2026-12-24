@@ -518,6 +518,18 @@ def _affinity_score(theme: Theme, sky: SkyVector) -> float:
     ):
         raw_score -= 0.45
 
+    # Physical weather realism gate: "Heatwave Cruise" ("Somewhere above thirty degrees...")
+    # must never be suggested in cool/cold weather or under a heavy dark cloud deck.
+    if theme.id == "heatwave_cruise":
+        if sky.temperature_c is not None and sky.temperature_c < 22.0:
+            raw_score -= 0.85
+        elif sky.temperature_c is None and (sky.sun_elevation < 0.22 or sky.cloud_depth > 0.65):
+            raw_score -= 0.65
+
+    # Physical weather realism gate: "First Frost" cannot be suggested in warm summer weather.
+    if theme.id == "first_frost" and sky.temperature_c is not None and sky.temperature_c > 12.0:
+        raw_score -= 0.85
+
     return max(-1.0, min(1.0, raw_score))
 
 

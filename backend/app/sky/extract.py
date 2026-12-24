@@ -679,6 +679,12 @@ def extract_sky_vector(
     if getattr(window, "stale", False):
         notes.append("using last-known-good weather")
 
+    observed_temp_c: float | None = None
+    if now_obs is not None:
+        observed_temp_c = _finite(getattr(now_obs, "temperature_2m", None))
+        if observed_temp_c is None:
+            observed_temp_c = _finite(getattr(now_obs, "apparent_temperature", None))
+
     return SkyVector(
         pressure_trend_6h=pressure_trend_6h,
         pressure_norm_deviation=pressure_norm_deviation,
@@ -691,6 +697,7 @@ def extract_sky_vector(
         precip_intensity=precip_intensity,
         observed_at=observed_at,
         coordinates=coords,
+        temperature_c=observed_temp_c,
         stale=bool(getattr(window, "stale", False)),
         notes=notes[:8],
     )

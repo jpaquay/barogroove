@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/svelte';
 import A2uiCardRenderer from '../components/a2ui/A2uiCardRenderer.svelte';
 import { parseA2uiEnvelopes } from '../lib/a2ui/types';
-import { barometerDetentBucket, SkySynth } from '../lib/audio/skySynth';
+import { barometerDetentBucket, hpaToTrendNorm, SkySynth, trendNormToHpa } from '../lib/audio/skySynth';
 import { LOCALES, normalizeLocale } from '../lib/l10n';
 import { resolveInitialRoute } from '../lib/stores.svelte';
 
@@ -15,6 +15,12 @@ describe('BAROGROOVE Web Studio unit gates', () => {
     expect(barometerDetentBucket(3.5)).toBe(4);
     expect(barometerDetentBucket(6.0)).toBe(5);
     expect(barometerDetentBucket(Number.NaN)).toBe(3);
+  });
+
+  it('inverts backend tanh(delta / 5.0) pressure trend without drift', () => {
+    const norm = hpaToTrendNorm(2.2);
+    expect(trendNormToHpa(norm)).toBeCloseTo(2.2, 2);
+    expect(trendNormToHpa(hpaToTrendNorm(-4.5))).toBeCloseTo(-4.5, 2);
   });
 
   it('keeps SkySynth muted by default and safe to dispose without Web Audio', async () => {

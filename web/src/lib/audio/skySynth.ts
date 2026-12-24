@@ -2,6 +2,20 @@
 // Strictly muted until the user explicitly toggles SKY AUDIO on (zero autoplay violation).
 
 export const BAROMETRIC_THRESHOLDS_HPA = [-6, -3, 0, 3, 6] as const;
+export const PRESSURE_TREND_KNEE_HPA = 5.0;
+
+/** Invert backend ``tanh(delta / 5.0)`` into physical ΔhPa/6h. */
+export function trendNormToHpa(trendNorm: number): number {
+  if (!Number.isFinite(trendNorm)) return 0;
+  const bounded = Math.max(-0.99, Math.min(0.99, trendNorm));
+  return Math.atanh(bounded) * PRESSURE_TREND_KNEE_HPA;
+}
+
+/** Map physical ΔhPa/6h into normalized ``[-1, 1]`` using backend ``tanh(delta / 5.0)``. */
+export function hpaToTrendNorm(hpa: number): number {
+  if (!Number.isFinite(hpa)) return 0;
+  return Math.tanh(hpa / PRESSURE_TREND_KNEE_HPA);
+}
 
 export function barometerDetentBucket(hpaDelta: number): number {
   if (!Number.isFinite(hpaDelta)) return 3;
