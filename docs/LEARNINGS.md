@@ -102,3 +102,7 @@
 
 ### 7.3 Unified `atanh` Pressure Scale, Seasonal Theme Realism & Provenance (`2026-12-24`)
 - **Single-Source Dial vs. Prose hPa Math**: UI `BarometerDial` and `skySynth.ts` now share `atanh(clamp(trend_norm, -0.99, 0.99)) * 5.0` with `backend/app/sonic/rationale.py` (`routes/sky.py` and `routes/stage.py` also export `pressure_delta_6h_hpa` and `temperature_c`), eliminating dial-vs-prose contradictions. Theme scoring gates `heatwave_cruise` (`< 22°C`) and `first_frost` (`> 12°C`) on observed temperature, and `App.svelte` separates `PAST 6H OBSERVED` from `NEXT 6H FORECAST` with `Source · As of` timestamps and an `<h1>`.
+
+### 7.4 Svelte 5 `mount()` Appends Without Clearing Inline Boot Skeletons (`2026-12-24`)
+- **Gotcha**: Svelte 5 `mount(App, { target })` appends the mounted component tree without clearing existing child nodes inside `target`. Placing `<main class="bg-boot-shell">` inside `<div id="app">` in `web/index.html` left the full-viewport (`100dvh`) loading screen pinned above the studio UI indefinitely (and duplicated `<main>` / `<h1>`).
+- **Pattern**: Always call `target.replaceChildren()` immediately before `mount(App, { target })` in `web/src/main.ts` when an inline boot skeleton lives inside `#app`, and bump `CACHE_NAME` in `web/public/sw.js` (`v9` → `v10`) so returning PWA clients drop stale cached bundles.

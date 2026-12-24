@@ -10,5 +10,7 @@ if ('serviceWorker' in navigator) {
 
 const target = document.getElementById('app');
 if (target) {
+  // Svelte 5 mount() appends without clearing inline boot fallback markup.
+  target.replaceChildren();
   mount(App, { target });
 }

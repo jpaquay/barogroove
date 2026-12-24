@@ -4,7 +4,7 @@
 // API, MCP, Auth, OAuth callbacks, and cross-origin URLs pass straight through.
 
 const CACHE_PREFIX = 'barogroove-pwa-';
-const CACHE_NAME = CACHE_PREFIX + 'v9';
+const CACHE_NAME = CACHE_PREFIX + 'v10';
 const MAX_ENTRIES = 120;
 const PRECACHE_URLS = [
   '/',
