@@ -30,6 +30,8 @@ export interface SavedOfflineDeck {
 }
 
 const OFFLINE_DECKS_KEY = 'barogroove.offline_decks.v1';
+const SKY_SWR_KEY = 'barogroove.sky_swr.v1';
+const SKY_SWR_TTL_MS = 2 * 60 * 60 * 1000;
 const LOCALE_KEY = 'barogroove.locale.v1';
 const THEME_PREF_KEY = 'barogroove.theme.v1';
 
@@ -257,6 +259,29 @@ class BarogrooveStore {
   } = {}): Promise<void> {
     this.loadingStage = true;
     this.errorBanner = null;
+    if (!opts.scenario && !this.sky) {
+      try {
+        const raw = localStorage.getItem(SKY_SWR_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { savedAt?: number; geocacheId?: string | null; sky?: SkyPayload; geocache?: Geocache | null };
+          const targetId = opts.geocacheId || null;
+          if (
+            parsed?.sky &&
+            typeof parsed.savedAt === 'number' &&
+            Date.now() - parsed.savedAt <= SKY_SWR_TTL_MS &&
+            (!targetId || targetId === parsed.geocacheId)
+          ) {
+            this.sky = { ...parsed.sky, stale: true };
+            if (parsed.geocache) this.geocache = parsed.geocache;
+            if (parsed.sky.vector) {
+              this.skySliders = { ...parsed.sky.vector };
+            }
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
     try {
       const data = await api.stageInit({
         geocacheId: opts.geocacheId,
@@ -281,6 +306,21 @@ class BarogrooveStore {
       this.playlist = data.playlist;
       previewPlayer.setPlaylist(data.playlist?.tracks || []);
       skySynth.updateSky(this.skySliders);
+      if (!opts.scenario) {
+        try {
+          localStorage.setItem(
+            SKY_SWR_KEY,
+            JSON.stringify({
+              savedAt: Date.now(),
+              geocacheId: data.geocache?.id ?? null,
+              sky: data.sky,
+              geocache: data.geocache,
+            })
+          );
+        } catch {
+          // ignore storage errors
+        }
+      }
     } catch (err) {
       this.errorBanner = err instanceof Error ? err.message : 'Unable to reach stage service';
     } finally {

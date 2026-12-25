@@ -11,11 +11,13 @@
   let dragging = $state(false);
   let showTimed = $state(false);
 
+  const isHydrating = $derived(!bgStore.sky && !bgStore.simResult && !bgStore.activeScenario);
   const trendNorm = $derived(bgStore.skySliders.pressure_trend_6h ?? 0);
   const hpaDelta = $derived(trendNormToHpa(trendNorm));
   const activeBucket = $derived(barometerDetentBucket(hpaDelta));
 
   const bpmDisplay = $derived.by(() => {
+    if (isHydrating) return null;
     if (bgStore.simResult?.bpm) return Math.round(bgStore.simResult.bpm);
     const sonic = bgStore.playlist?.sonic_target;
     if (sonic?.tempo_bpm) return Math.round(sonic.tempo_bpm);
@@ -23,9 +25,11 @@
   });
 
   const summaryText = $derived(
-    bgStore.simResult?.sky_summary ||
-      bgStore.sky?.summary ||
-      'Reading local barometric pressure derivative.'
+    isHydrating
+      ? 'Syncing live Brussels barometric pressure…'
+      : bgStore.simResult?.sky_summary ||
+          bgStore.sky?.summary ||
+          'Reading local barometric pressure derivative.'
   );
 
   // Align strictly with extract.py:summarise() thresholds (+/-0.25 normalized)
@@ -129,24 +133,32 @@
     <div class="head-left">
       <span
         class="led"
-        style:color={heroTone === 'FALLING'
-          ? 'var(--accent-orange)'
-          : heroTone === 'RISING'
-            ? 'var(--accent-sky)'
-            : 'var(--accent-gold)'}
+        style:color={isHydrating
+          ? 'var(--accent-teal)'
+          : heroTone === 'FALLING'
+            ? 'var(--accent-orange)'
+            : heroTone === 'RISING'
+              ? 'var(--accent-sky)'
+              : 'var(--accent-gold)'}
       ></span>
       <span class="mono tag">
-        {isSimulatedMode ? `SIMULATED WHAT-IF · ${heroTone}` : `PAST 6H OBSERVED · ${heroTone}`}
+        {isHydrating
+          ? 'SYNCING LOCAL SKY · STAND BY'
+          : isSimulatedMode
+            ? `SIMULATED WHAT-IF · ${heroTone}`
+            : `PAST 6H OBSERVED · ${heroTone}`}
       </span>
-      {#if isSimulatedMode}
+      {#if isHydrating}
+        <span class="mono badge-stale">SYNCING</span>
+      {:else if isSimulatedMode}
         <span class="mono badge-sim">SIMULATED</span>
       {:else if bgStore.sky?.stale}
-        <span class="mono badge-stale">STALE CACHE</span>
+        <span class="mono badge-stale">CACHED · SYNCING</span>
       {:else}
         <span class="mono badge-live">LIVE</span>
       {/if}
     </div>
-    <span class="mono target-bpm">{bpmDisplay} BPM TARGET</span>
+    <span class="mono target-bpm">{bpmDisplay === null ? '— BPM TARGET' : `${bpmDisplay} BPM TARGET`}</span>
   </div>
 
   <div class="provenance-bar mono">
@@ -232,9 +244,11 @@
       <circle cx="120" cy="114" r="9" fill="var(--bg-elevated)" stroke="var(--accent-orange)" stroke-width="2.5" />
 
       <text x="120" y="186" text-anchor="middle" class="dial-readout">
-        {hpaDelta >= 0 ? '+' : ''}{hpaDelta.toFixed(1)} hPa/6h
+        {isHydrating ? '— hPa/6h' : `${hpaDelta >= 0 ? '+' : ''}${hpaDelta.toFixed(1)} hPa/6h`}
       </text>
-      <text x="120" y="204" text-anchor="middle" class="dial-sub">DRAG DIAL OR SCRUB BELOW</text>
+      <text x="120" y="204" text-anchor="middle" class="dial-sub">
+        {isHydrating ? 'SYNCING BRUSSELS SKY' : 'DRAG DIAL OR SCRUB BELOW'}
+      </text>
     </svg>
 
     <div class="dial-controls">

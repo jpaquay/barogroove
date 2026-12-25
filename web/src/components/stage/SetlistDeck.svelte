@@ -209,7 +209,16 @@
 
 <section class="panel deck-card" aria-label="Setlist Audio Deck">
   {#if bgStore.loadingStage && !bgStore.playlist}
-    <div class="empty-state mono">BOOTING STAGE INSTRUMENT...</div>
+    <div class="deck-skeleton" role="status" aria-live="polite" aria-label="Syncing Brussels sky and setlist">
+      <div class="deck-skel-head">
+        <span class="mono tag">SYNCING SETLIST DECK</span>
+        <span class="mono deck-skel-pill">BRUSSELS</span>
+      </div>
+      <div class="deck-skel-bar lg" aria-hidden="true"></div>
+      <div class="deck-skel-bar md" aria-hidden="true"></div>
+      <div class="deck-skel-bar" aria-hidden="true"></div>
+      <div class="deck-skel-bar short" aria-hidden="true"></div>
+    </div>
   {:else if bgStore.playlist}
     <header class="deck-header" data-pad-theme={bgStore.playlist.theme_id}>
       <div class="title-block">
@@ -762,6 +771,52 @@
     text-align: center;
     color: var(--ink-secondary);
     font-size: 12.5px;
+  }
+  .deck-skeleton {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 18px 20px;
+  }
+  .deck-skel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--ink-secondary);
+  }
+  .deck-skel-pill {
+    font-size: 10px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: var(--accent-teal-soft, rgba(0, 212, 170, 0.14));
+    color: var(--accent-teal, #00d4aa);
+  }
+  .deck-skel-bar {
+    height: 12px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    animation: deckSkelPulse 1.6s ease-in-out infinite;
+  }
+  .deck-skel-bar.lg {
+    height: 22px;
+    width: 58%;
+  }
+  .deck-skel-bar.md {
+    width: 82%;
+  }
+  .deck-skel-bar.short {
+    width: 46%;
+  }
+  @keyframes deckSkelPulse {
+    0%, 100% { opacity: 0.48; }
+    50% { opacity: 0.92; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .deck-skel-bar {
+      animation: none !important;
+    }
   }
   .modal-backdrop {
     position: fixed;
