@@ -245,7 +245,12 @@ class TestContentSecurityPolicy:
         ):
             assert required in frame_src, f"Missing {required!r} in frame-src"
 
-        assert "https://fonts.googleapis.com" in csp.get("style-src", [])
+        assert "style-src" not in csp
+        style_src_elem = csp.get("style-src-elem", [])
+        assert "'self'" in style_src_elem
+        assert "https://fonts.googleapis.com" in style_src_elem
+        assert "'unsafe-inline'" not in style_src_elem
+        assert csp.get("style-src-attr") == ["'unsafe-inline'"]
         assert "https://fonts.gstatic.com" in csp.get("font-src", [])
 
 
