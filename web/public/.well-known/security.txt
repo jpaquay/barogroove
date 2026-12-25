@@ -1,0 +1,6 @@
+Contact: mailto:security@netdev.be
+Contact: https://github.com/jpaquay/barogroove/security/advisories/new
+Expires: 2027-12-25T00:00:00Z
+Preferred-Languages: en, fr, nl
+Canonical: https://bg.netdev.be/.well-known/security.txt
+Policy: https://github.com/jpaquay/barogroove/blob/main/SECURITY.md

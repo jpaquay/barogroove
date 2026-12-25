@@ -313,19 +313,40 @@ describe('BAROGROOVE v2 Svelte-to-FastAPI contract drift regressions', () => {
     expect(writeText).not.toHaveBeenCalled();
   });
 
-  it('App renders v3 Agentic Platform Team footer without copyright attribution', () => {
+  it('App renders lean 4-item OSS footer (GitHub, Made with ❤️ by web3.netdev.be, Privacy dialog, Cookies)', async () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
     vi.spyOn(bgStore, 'init').mockImplementation(() => {});
     const { container } = render(App);
+
+    const skipLink = container.querySelector('a.skip-link[href="#main-content"]');
+    expect(skipLink).toBeTruthy();
+
     const footer = container.querySelector('footer');
     expect(footer).toBeTruthy();
-    expect(footer?.textContent?.trim()).toBe(
-      'Built with ❤️ by the Agentic Platform Team at ⚡web3.netdev.be⚡'
-    );
-    expect(footer?.querySelector('em')).toBeTruthy();
+    expect(footer?.textContent).not.toContain('Agentic Platform Team');
     expect(footer?.textContent).not.toContain('© 2026 BAROGROOVE');
-    const link = footer?.querySelector('a');
-    expect(link?.getAttribute('href')).toBe('https://web3.netdev.be/');
+
+    const links = Array.from(footer?.querySelectorAll('a') ?? []);
+    expect(links.map((a) => a.getAttribute('href'))).toEqual([
+      'https://github.com/jpaquay/barogroove',
+      'https://web3.netdev.be/',
+    ]);
+    expect(links[0]?.textContent?.trim()).toBe('GitHub');
+    expect(links[1]?.textContent?.trim()).toBe('web3.netdev.be');
+    expect(footer?.textContent).toContain('Made with ❤️ by web3.netdev.be');
+
+    const buttons = Array.from(footer?.querySelectorAll('button') ?? []);
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual(['Privacy', 'Cookies']);
+    expect(buttons[1]?.hasAttribute('data-nd-consent')).toBe(true);
+
+    // Privacy button opens accessible native <dialog> disclosing Firebase Auth, Spotify/Last.fm OAuth, and GA4
+    await fireEvent.click(buttons[0]!);
+    const dialog = container.querySelector('dialog.privacy-dialog');
+    expect(dialog).toBeTruthy();
+    expect(dialog?.textContent).toContain('Firebase Auth');
+    expect(dialog?.textContent).toContain('Spotify');
+    expect(dialog?.textContent).toContain('Last.fm');
+    expect(dialog?.textContent).toContain('GA4');
   });
 
   it('AlmanacView displays Loved Tracks KPI, freshness timestamp, and surfaces Refresh & Sync warnings', async () => {

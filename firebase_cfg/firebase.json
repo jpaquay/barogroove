@@ -5,7 +5,10 @@
     "public": "web/dist",
     "ignore": [
       "firebase.json",
-      "**/.*",
+      "**/.git/**",
+      "**/.DS_Store",
+      "**/.firebase/**",
+      "**/.env*",
       "**/node_modules/**",
       "**/*.map"
     ],
@@ -124,15 +127,6 @@
         ]
       },
       {
-        "source": "/nd-analytics.js",
-        "headers": [
-          {
-            "key": "Cache-Control",
-            "value": "no-cache, no-store, must-revalidate"
-          }
-        ]
-      },
-      {
         "source": "/version.json",
         "headers": [
           {
@@ -176,7 +170,7 @@
           },
           {
             "key": "Permissions-Policy",
-            "value": "geolocation=(self), microphone=(self), camera=(), payment=(), usb=(), interest-cohort=()"
+            "value": "geolocation=(self), microphone=(self), camera=(), payment=(), usb=(), interest-cohort=(), browsing-topics=()"
           },
           {
             "key": "Strict-Transport-Security",
@@ -187,8 +181,42 @@
             "value": "unsafe-none"
           },
           {
+            "key": "Cross-Origin-Resource-Policy",
+            "value": "same-origin"
+          },
+          {
             "key": "Content-Security-Policy",
-            "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://netdev.be https://www.googletagmanager.com https://*.googletagmanager.com https://www.gstatic.com https://apis.google.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://bg.netdev.be https://*.googleusercontent.com https://i.scdn.co https://*.scdn.co https://lastfm.freetls.fastly.net https://*.mzstatic.com https://*.dzcdn.net https://www.gstatic.com https://www.google-analytics.com https://*.google-analytics.com https://www.googletagmanager.com; media-src 'self' blob: https://*.apple.com https://*.mzstatic.com https://*.dzcdn.net https://p.scdn.co; connect-src 'self' https://bg.netdev.be https://netdev.be https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com https://apis.google.com https://accounts.google.com https://*.firebaseapp.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseinstallations.googleapis.com https://firebase.googleapis.com https://fonts.googleapis.com https://fonts.gstatic.com https://www.gstatic.com https://*.googleusercontent.com https://api.spotify.com https://ws.audioscrobbler.com https://itunes.apple.com https://*.mzstatic.com https://i.scdn.co https://lastfm.freetls.fastly.net; frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://open.spotify.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+            "value": "default-src 'self'; script-src 'self' https://netdev.be https://www.googletagmanager.com https://*.googletagmanager.com https://www.gstatic.com https://apis.google.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://bg.netdev.be https://*.googleusercontent.com https://i.scdn.co https://*.scdn.co https://lastfm.freetls.fastly.net https://*.mzstatic.com https://*.dzcdn.net https://www.gstatic.com https://www.google-analytics.com https://*.google-analytics.com https://www.googletagmanager.com; media-src 'self' blob: https://*.apple.com https://*.mzstatic.com https://*.dzcdn.net https://p.scdn.co; connect-src 'self' https://bg.netdev.be https://netdev.be https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com https://apis.google.com https://accounts.google.com https://*.firebaseapp.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseinstallations.googleapis.com https://firebase.googleapis.com https://fonts.googleapis.com https://fonts.gstatic.com https://www.gstatic.com https://*.googleusercontent.com https://api.spotify.com https://ws.audioscrobbler.com https://itunes.apple.com https://*.mzstatic.com https://i.scdn.co https://lastfm.freetls.fastly.net; frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://open.spotify.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
+          }
+        ]
+      },
+      {
+        "source": "/nd-analytics.js",
+        "headers": [
+          {
+            "key": "Access-Control-Allow-Origin",
+            "value": "*"
+          },
+          {
+            "key": "Cross-Origin-Resource-Policy",
+            "value": "cross-origin"
+          },
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, no-store, must-revalidate"
+          }
+        ]
+      },
+      {
+        "source": "/.well-known/security.txt",
+        "headers": [
+          {
+            "key": "Content-Type",
+            "value": "text/plain; charset=utf-8"
+          },
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=3600, s-maxage=86400"
           }
         ]
       }

@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const mountMock = vi.fn();
 
@@ -31,5 +33,18 @@ describe('main boot mount', () => {
     expect(childrenAtMount).toBe(0);
     expect(skeletonAtMount).toBeNull();
     expect(target.querySelector('.bg-boot-shell')).toBeNull();
+  });
+
+  it('ships an accessible light/dark pre-hydration instrument card with reduced-motion safeguard and sw cache bump', () => {
+    const webRoot = path.resolve(__dirname, '../..');
+    const indexHtml = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf-8');
+    const swJs = fs.readFileSync(path.join(webRoot, 'public', 'sw.js'), 'utf-8');
+
+    expect(indexHtml).toContain('bg-boot-topbar');
+    expect(indexHtml).toContain('bg-boot-dial-svg');
+    expect(indexHtml).toContain('Brussels');
+    expect(indexHtml).toContain('prefers-color-scheme: light');
+    expect(indexHtml).toContain('prefers-reduced-motion: reduce');
+    expect(swJs).toContain("CACHE_PREFIX + 'v12'");
   });
 });
