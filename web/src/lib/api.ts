@@ -243,11 +243,80 @@ export interface AdvisorLiveResponse {
   latency_ms: number;
 }
 
+export interface ProviderPairEntry {
+  provider: string;
+  paired: boolean;
+  configured?: boolean;
+  detail?: string | null;
+  scopes_ok?: boolean | null;
+  missing_scopes?: string[];
+  expires_in_s?: number | null;
+}
+
+export interface SpotifyPairSummary {
+  connected: boolean;
+  paired: boolean;
+  account: string | null;
+  scopes_ok?: boolean | null;
+  missing_scopes?: string[];
+  detail?: string | null;
+}
+
 export interface PairStatusResponse {
   user_id: string | null;
   signed_in: boolean;
-  spotify: { connected: boolean; paired: boolean; account: string | null };
+  providers?: ProviderPairEntry[];
+  spotify: SpotifyPairSummary;
   lastfm: { connected: boolean; paired: boolean; account: string | null };
+}
+
+export interface SpotifyScopeState {
+  connected: boolean;
+  scopesOk: boolean;
+  missingScopes: string[];
+  needsRepair: boolean;
+  detail: string | null;
+}
+
+export function getSpotifyScopeState(
+  status: PairStatusResponse | null | undefined
+): SpotifyScopeState {
+  if (!status) {
+    return {
+      connected: false,
+      scopesOk: true,
+      missingScopes: [],
+      needsRepair: false,
+      detail: null,
+    };
+  }
+  const sp = status.spotify;
+  const providerEntry = Array.isArray(status.providers)
+    ? status.providers.find((p) => p.provider === 'spotify')
+    : undefined;
+  const connected = Boolean(sp?.connected ?? sp?.paired ?? providerEntry?.paired);
+  const rawMissing = Array.isArray(sp?.missing_scopes)
+    ? sp.missing_scopes
+    : Array.isArray(providerEntry?.missing_scopes)
+      ? providerEntry.missing_scopes
+      : [];
+  const missingScopes = rawMissing.filter(
+    (s): s is string => typeof s === 'string' && s.trim().length > 0
+  );
+  const rawScopesOk = sp?.scopes_ok ?? providerEntry?.scopes_ok;
+  const scopesOk = !connected
+    ? true
+    : rawScopesOk === false
+      ? false
+      : missingScopes.length === 0;
+  const detail = sp?.detail ?? providerEntry?.detail ?? null;
+  return {
+    connected,
+    scopesOk,
+    missingScopes,
+    needsRepair: connected && !scopesOk,
+    detail,
+  };
 }
 
 export interface DataVizDashboard {
@@ -510,10 +579,16 @@ class ApiClient {
     });
   }
 
-  startSpotifyPair(returnTo: string): Promise<{ authorize_url?: string; url?: string }> {
+  startSpotifyPair(
+    returnTo?: string,
+    opts?: { showDialog?: boolean }
+  ): Promise<{ authorize_url?: string; url?: string }> {
+    const body: Record<string, unknown> = {};
+    if (returnTo) body.return_to = returnTo;
+    if (opts?.showDialog) body.show_dialog = true;
     return this.request<{ authorize_url?: string; url?: string }>('/api/pair/spotify/start', {
       method: 'POST',
-      body: JSON.stringify({ return_to: returnTo }),
+      body: JSON.stringify(body),
     });
   }
 

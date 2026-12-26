@@ -99,8 +99,16 @@
         <span class="led" style:color={bgStore.skyAudioEnabled ? 'var(--accent-orange)' : 'var(--ink-muted)'}></span>
         <span>{bgStore.skyAudioEnabled ? bgStore.t.skyAudioOn : bgStore.t.skyAudioOff}</span>
       </button>
-      <button type="button" class="btn-hw mono" onclick={() => (bgStore.settingsOpen = true)}>
-        {bgStore.t.settingsBtn}
+      <button
+        type="button"
+        class="btn-hw mono"
+        title={bgStore.spotifyNeedsRepair ? 'Spotify permissions need re-pairing' : undefined}
+        onclick={() => (bgStore.settingsOpen = true)}
+      >
+        {#if bgStore.spotifyNeedsRepair}
+          <span class="led repair-led" aria-hidden="true"></span>
+        {/if}
+        <span>{bgStore.t.settingsBtn}</span>
       </button>
     </div>
   </header>
@@ -296,6 +304,10 @@
   .audio-toggle.active {
     border-color: var(--accent-orange);
     color: var(--accent-orange);
+  }
+  .repair-led {
+    background: var(--accent-gold);
+    color: var(--accent-gold);
   }
   .error-banner {
     padding: 10px 14px;

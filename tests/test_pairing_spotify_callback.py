@@ -226,3 +226,119 @@ class TestSpotifyCallbackFailsHonestly:
         assert res.status_code == 400, res.text
         assert res.json()["error"] == "spotify_exchange_failed"
         assert pairing._states.peek(state) is not None
+
+
+class TestSpotifyScopeStatusAndRepair:
+    """One-click scope repair: expose scopes in top-level status and force dialog on re-pair."""
+
+    @pytest.mark.asyncio
+    async def test_pair_status_exposes_missing_playback_scopes_on_spotify_summary(
+        self, browser: Any, pairing: Any, live_spotify: Any
+    ) -> None:
+        from backend.app.sinks.spotify_auth import SPOTIFY_SCOPES, InMemoryTokenVault, SpotifyTokens
+
+        vault = InMemoryTokenVault()
+        legacy_scopes = [
+            s for s in SPOTIFY_SCOPES if s not in ("user-read-playback-state", "user-modify-playback-state")
+        ]
+        await vault.put(
+            "uid-jerome",
+            SpotifyTokens(
+                access_token="access-old",
+                refresh_token="refresh-old",
+                scope=" ".join(legacy_scopes),
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            ),
+        )
+        pairing.set_token_vault(vault)
+        try:
+            res = browser.get("/api/pair/status", headers={"X-Barogroove-User": "uid-jerome"})
+            assert res.status_code == 200, res.text
+            body = res.json()
+            expected_missing = ["user-read-playback-state", "user-modify-playback-state"]
+
+            sp_provider = next(p for p in body["providers"] if p["provider"] == "spotify")
+            assert sp_provider["paired"] is True
+            assert sp_provider["scopes_ok"] is False
+            assert sp_provider["missing_scopes"] == expected_missing
+            assert sp_provider["detail"]
+
+            sp_summary = body["spotify"]
+            assert sp_summary["connected"] is True
+            assert sp_summary["paired"] is True
+            assert sp_summary["scopes_ok"] is False
+            assert sp_summary["missing_scopes"] == expected_missing
+            assert sp_summary["detail"] == sp_provider["detail"]
+        finally:
+            pairing.set_token_vault(None)
+
+    @pytest.mark.asyncio
+    async def test_spotify_start_sets_show_dialog_explicitly_and_on_repair(
+        self, browser: Any, pairing: Any, live_spotify: Any
+    ) -> None:
+        from urllib.parse import parse_qs, urlparse
+
+        from backend.app.sinks.spotify_auth import SPOTIFY_SCOPES, InMemoryTokenVault, SpotifyTokens
+
+        vault = InMemoryTokenVault()
+        pairing.set_token_vault(vault)
+        try:
+            # Fresh user: omit show_dialog by default
+            fresh = browser.post("/api/pair/spotify/start", headers={"X-Barogroove-User": "uid-fresh"})
+            assert fresh.status_code == 200, fresh.text
+            fresh_qs = parse_qs(urlparse(fresh.json()["authorize_url"]).query)
+            assert "show_dialog" not in fresh_qs
+
+            # Explicit JSON body flag
+            body_flag = browser.post(
+                "/api/pair/spotify/start",
+                headers={"X-Barogroove-User": "uid-fresh"},
+                json={"show_dialog": True},
+            )
+            assert body_flag.status_code == 200, body_flag.text
+            body_qs = parse_qs(urlparse(body_flag.json()["authorize_url"]).query)
+            assert body_qs.get("show_dialog") == ["true"]
+
+            # Explicit query param flag
+            query_flag = browser.post(
+                "/api/pair/spotify/start?show_dialog=true",
+                headers={"X-Barogroove-User": "uid-fresh"},
+            )
+            assert query_flag.status_code == 200, query_flag.text
+            query_qs = parse_qs(urlparse(query_flag.json()["authorize_url"]).query)
+            assert query_qs.get("show_dialog") == ["true"]
+
+            # Existing user with legacy scopes: automatically force show_dialog=true and upgrade in place
+            legacy_scopes = [
+                s
+                for s in SPOTIFY_SCOPES
+                if s not in ("user-read-playback-state", "user-modify-playback-state")
+            ]
+            await vault.put(
+                "uid-repair",
+                SpotifyTokens(
+                    access_token="access-legacy",
+                    refresh_token="refresh-legacy",
+                    scope=" ".join(legacy_scopes),
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                ),
+            )
+            repair_start = browser.post(
+                "/api/pair/spotify/start", headers={"X-Barogroove-User": "uid-repair"}
+            )
+            assert repair_start.status_code == 200, repair_start.text
+            repair_json = repair_start.json()
+            repair_qs = parse_qs(urlparse(repair_json["authorize_url"]).query)
+            assert repair_qs.get("show_dialog") == ["true"]
+
+            cb = _callback(browser, str(repair_json["state"]))
+            assert cb.status_code == 200, cb.text
+
+            status = browser.get("/api/pair/status", headers={"X-Barogroove-User": "uid-repair"})
+            assert status.status_code == 200, status.text
+            sp_summary = status.json()["spotify"]
+            assert sp_summary["connected"] is True
+            assert sp_summary["scopes_ok"] is True
+            assert sp_summary["missing_scopes"] == []
+        finally:
+            pairing.set_token_vault(None)

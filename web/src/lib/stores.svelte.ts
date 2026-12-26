@@ -1,5 +1,6 @@
 import {
   api,
+  getSpotifyScopeState,
   type ForecastPayload,
   type Geocache,
   type GenreItem,
@@ -39,11 +40,14 @@ export function resolveInitialRoute(loc: Location): {
   view: ActiveView;
   scenario: string | null;
   geocacheId: string | null;
+  openSettings: boolean;
 } {
-  if (loc.pathname.startsWith('/ops')) {
-    return { view: 'ops', scenario: null, geocacheId: null };
-  }
   const q = new URLSearchParams(loc.search);
+  const openSettings =
+    q.get('repair') === 'spotify' || q.get('setup') === '1' || q.get('paired') === 'spotify';
+  if (loc.pathname.startsWith('/ops')) {
+    return { view: 'ops', scenario: null, geocacheId: null, openSettings };
+  }
   const rawView = (q.get('view') || q.get('screen') || '').trim().toLowerCase();
   const view: ActiveView =
     rawView === 'almanac' || rawView === 'dataviz' ? 'almanac' : 'stage';
@@ -66,7 +70,7 @@ export function resolveInitialRoute(loc: Location): {
   };
   const scenario = scenarioMap[rawScenario] ?? null;
   const geocacheId = q.get('geocache') || q.get('geocache_id') || null;
-  return { view, scenario, geocacheId };
+  return { view, scenario, geocacheId, openSettings };
 }
 
 class BarogrooveStore {
@@ -131,6 +135,7 @@ class BarogrooveStore {
   private lastBucket = 3;
 
   t = $derived<Strings>(LOCALES[this.locale]);
+  spotifyNeedsRepair = $derived(getSpotifyScopeState(this.pairStatus).needsRepair);
 
   init(): void {
     if (typeof window === 'undefined') return;
@@ -156,6 +161,9 @@ class BarogrooveStore {
     const route = resolveInitialRoute(window.location);
     this.view = route.view;
     this.activeScenario = route.scenario;
+    if (route.openSettings) {
+      this.settingsOpen = true;
+    }
 
     api.setTokenGetter(getIdTokenOrNull);
     void subscribeAuth((snap) => {

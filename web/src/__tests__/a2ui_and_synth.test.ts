@@ -50,6 +50,7 @@ describe('BAROGROOVE Web Studio unit gates', () => {
       view: 'stage',
       scenario: 'front_collapse',
       geocacheId: 'hosier_lane_melbourne',
+      openSettings: false,
     });
 
     const r2 = resolveInitialRoute({ pathname: '/ops', search: '' } as Location);

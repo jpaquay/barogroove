@@ -985,6 +985,9 @@ async def pair_status(
             "connected": sp_status.paired,
             "paired": sp_status.paired,
             "account": sp_account,
+            "scopes_ok": sp_status.scopes_ok,
+            "missing_scopes": list(sp_status.missing_scopes),
+            "detail": sp_status.detail,
         },
         lastfm={
             "connected": lfm_status.paired,
@@ -1511,6 +1514,10 @@ async def spotify_start(
     request: Request,
     return_to: str | None = Query(default=None, description="App deep link to bounce back to."),
     redirect_uri: str | None = Query(default=None, description="Custom Spotify redirect URI."),
+    show_dialog: bool = Query(
+        default=False,
+        description="Force Spotify consent dialog (useful when re-pairing to widen scopes).",
+    ),
     user_id: str | None = Depends(current_user_id),
     auth: SpotifyAuth = Depends(get_spotify_auth),
 ) -> Any:
@@ -1528,10 +1535,17 @@ async def spotify_start(
             )
 
     body_redirect: str | None = None
+    body_show_dialog = False
     try:
         body = await request.json()
-        if isinstance(body, dict) and body.get("redirect_uri"):
-            body_redirect = str(body["redirect_uri"]).strip()
+        if isinstance(body, dict):
+            if body.get("redirect_uri"):
+                body_redirect = str(body["redirect_uri"]).strip()
+            raw_show = body.get("show_dialog")
+            if isinstance(raw_show, bool):
+                body_show_dialog = raw_show
+            elif isinstance(raw_show, str):
+                body_show_dialog = raw_show.strip().lower() in ("1", "true", "yes")
     except Exception:
         pass
 
@@ -1546,6 +1560,13 @@ async def spotify_start(
                 "redirect_uri must match the configured Spotify callback or same-origin /api/pair/ path.",
             )
 
+    already_paired = False
+    try:
+        already_paired = (await get_token_vault().get(user_id)) is not None
+    except Exception:
+        already_paired = False
+    force_dialog = bool(show_dialog or body_show_dialog or already_paired)
+
     pkce = PkcePair()
     state = _states.mint(
         _PendingPairing("spotify", user_id, pkce.verifier, safe_return_to, redirect_uri=chosen_redirect)
@@ -1559,7 +1580,13 @@ async def spotify_start(
         )
 
     try:
-        url = auth.build_authorize_url(state, SPOTIFY_SCOPES, pkce=pkce, redirect_uri=chosen_redirect)
+        url = auth.build_authorize_url(
+            state,
+            SPOTIFY_SCOPES,
+            pkce=pkce,
+            redirect_uri=chosen_redirect,
+            show_dialog=force_dialog,
+        )
     except PairingError:
         base = _external_base_url(request)
         return StartSpotifyResponse(

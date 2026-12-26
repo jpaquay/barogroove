@@ -48,6 +48,6 @@ describe('main boot mount', () => {
     expect(indexHtml).not.toMatch(/<style\b/i);
     expect(bootCss).toContain('prefers-color-scheme: light');
     expect(bootCss).toContain('prefers-reduced-motion: reduce');
-    expect(swJs).toContain("CACHE_PREFIX + 'v14'");
+    expect(swJs).toContain("CACHE_PREFIX + 'v15'");
   });
 });

@@ -1,12 +1,99 @@
 <script lang="ts">
-  import { api } from '../lib/api';
+  import { api, getSpotifyScopeState } from '../lib/api';
   import { signInWithGoogle, signOutGoogle } from '../lib/firebaseAuth';
   import { bgStore, type ThemePreference } from '../lib/stores.svelte';
   import type { LocaleCode } from '../lib/l10n';
 
+  const POLL_INTERVAL_MS = 2500;
+  const POLL_TIMEOUT_MS = 180_000;
+  const VOLUNTARY_RETURN_MIN_MS = 1500;
+
   let lastfmInput = $state('');
   let busy = $state(false);
+  let pairingSpotify = $state(false);
   let statusMsg = $state<string | null>(null);
+
+  const spScope = $derived(getSpotifyScopeState(bgStore.pairStatus));
+
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let cleanupListeners: (() => void) | null = null;
+
+  function stopSpotifyPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (cleanupListeners) {
+      cleanupListeners();
+      cleanupListeners = null;
+    }
+    pairingSpotify = false;
+  }
+
+  $effect(() => {
+    return () => {
+      stopSpotifyPolling();
+    };
+  });
+
+  function startSpotifyPolling(wasConnected: boolean, wasNeedsRepair: boolean) {
+    stopSpotifyPolling();
+    pairingSpotify = true;
+    const startedAt = Date.now();
+    let checking = false;
+
+    const checkStatus = async (fromReturn: boolean) => {
+      if (checking || !pairingSpotify) return;
+      if (Date.now() - startedAt > POLL_TIMEOUT_MS) {
+        stopSpotifyPolling();
+        statusMsg = 'Stopped waiting for Spotify. Re-open Setup or click Re-pair to retry.';
+        return;
+      }
+      if (wasConnected && !wasNeedsRepair && (!fromReturn || Date.now() - startedAt < VOLUNTARY_RETURN_MIN_MS)) {
+        return;
+      }
+      checking = true;
+      try {
+        await bgStore.refreshPairStatus();
+        const next = getSpotifyScopeState(bgStore.pairStatus);
+        if (wasConnected && !wasNeedsRepair) {
+          stopSpotifyPolling();
+          statusMsg = 'Spotify pairing refreshed.';
+        } else if (next.connected && !next.needsRepair) {
+          stopSpotifyPolling();
+          statusMsg = wasNeedsRepair
+            ? 'Spotify permissions updated — all scopes active.'
+            : 'Spotify connected.';
+        }
+      } finally {
+        checking = false;
+      }
+    };
+
+    const onFocus = () => {
+      void checkStatus(true);
+    };
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void checkStatus(true);
+      }
+    };
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    cleanupListeners = () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+    pollTimer = setInterval(() => {
+      void checkStatus(false);
+    }, POLL_INTERVAL_MS);
+  }
+
+  function cancelSpotifyPairing() {
+    stopSpotifyPolling();
+    statusMsg = null;
+  }
 
   async function doSignIn() {
     busy = true;
@@ -37,13 +124,24 @@
     }
   }
 
-  async function connectSpotify() {
+  async function connectSpotify(opts?: { showDialog?: boolean }) {
     busy = true;
     statusMsg = null;
+    const wasConnected = spScope.connected;
+    const wasNeedsRepair = spScope.needsRepair;
     try {
-      const res = await api.startSpotifyPair(window.location.href);
+      const res = await api.startSpotifyPair(undefined, {
+        showDialog: Boolean(opts?.showDialog || wasConnected),
+      });
       const url = res.authorize_url || res.url;
-      if (url) window.open(url, '_blank', 'noopener');
+      if (url) {
+        window.open(url, '_blank', 'noopener');
+        statusMsg =
+          'Finish authorizing in the Spotify tab — this drawer updates automatically when you return.';
+        startSpotifyPolling(wasConnected, wasNeedsRepair);
+      } else {
+        statusMsg = 'Spotify pairing did not return an authorize URL.';
+      }
     } catch (err) {
       statusMsg = err instanceof Error ? err.message : 'Spotify pairing unavailable';
     } finally {
@@ -52,6 +150,9 @@
   }
 
   async function disconnect(provider: 'spotify' | 'lastfm') {
+    if (provider === 'spotify') {
+      stopSpotifyPolling();
+    }
     busy = true;
     try {
       await api.disconnectProvider(provider);
@@ -119,23 +220,65 @@
           </form>
         {/if}
 
-        <div class="pair-row">
-          <span>
-            Spotify:
-            <strong class="mono">
-              {bgStore.pairStatus?.spotify.connected
-                ? bgStore.pairStatus.spotify.account || 'Connected'
-                : 'Not paired'}
-            </strong>
-          </span>
-          {#if bgStore.pairStatus?.spotify.connected}
-            <button type="button" class="btn-hw" onclick={() => disconnect('spotify')}>Unpair</button>
-          {:else}
-            <button type="button" class="btn-hw" disabled={busy} onclick={connectSpotify}>
-              Pair Spotify
-            </button>
-          {/if}
+        <div class="pair-row pair-row-wrap">
+          <div class="pair-label">
+            <span>
+              Spotify:
+              <strong class="mono">
+                {spScope.connected ? bgStore.pairStatus?.spotify.account || 'Connected' : 'Not paired'}
+              </strong>
+            </span>
+            {#if spScope.connected && spScope.needsRepair}
+              <span class="repair-pill mono" role="status">Permissions needed</span>
+            {/if}
+          </div>
+          <div class="pair-actions">
+            {#if pairingSpotify}
+              <button type="button" class="btn-hw" onclick={cancelSpotifyPairing}>Cancel</button>
+            {/if}
+            {#if spScope.connected && spScope.needsRepair}
+              <button
+                type="button"
+                class="btn-hw btn-primary"
+                disabled={busy}
+                onclick={() => connectSpotify({ showDialog: true })}
+              >
+                Re-pair scopes
+              </button>
+              <button type="button" class="btn-hw" disabled={busy} onclick={() => disconnect('spotify')}>
+                Unpair
+              </button>
+            {:else if spScope.connected}
+              <button
+                type="button"
+                class="btn-hw"
+                disabled={busy}
+                onclick={() => connectSpotify({ showDialog: true })}
+              >
+                Re-pair
+              </button>
+              <button type="button" class="btn-hw" disabled={busy} onclick={() => disconnect('spotify')}>
+                Unpair
+              </button>
+            {:else}
+              <button type="button" class="btn-hw" disabled={busy} onclick={() => connectSpotify()}>
+                Pair Spotify
+              </button>
+            {/if}
+          </div>
         </div>
+        {#if spScope.connected && spScope.needsRepair}
+          <div class="repair-note">
+            <p class="repair-note-body">
+              Grant missing Spotify permissions in one step without unpairing first.
+            </p>
+            {#if spScope.missingScopes.length > 0}
+              <div class="mono repair-scopes">
+                Missing: {spScope.missingScopes.join(', ')}
+              </div>
+            {/if}
+          </div>
+        {/if}
       </section>
     {/if}
 
@@ -261,6 +404,52 @@
     justify-content: space-between;
     gap: 10px;
     font-size: 13px;
+  }
+  .pair-row-wrap {
+    flex-wrap: wrap;
+  }
+  .pair-label {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .pair-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .repair-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--accent-gold);
+    background: var(--accent-gold-soft);
+    border: 1px solid var(--accent-gold);
+  }
+  .repair-note {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--bg-sunken);
+    border: 1px solid var(--border-hairline);
+    border-left: 3px solid var(--accent-gold);
+    font-size: 12px;
+  }
+  .repair-note-body {
+    margin: 0;
+    color: var(--ink-secondary);
+  }
+  .repair-scopes {
+    font-size: 11px;
+    color: var(--accent-gold);
+    overflow-wrap: anywhere;
   }
   .sub {
     font-size: 11px;
