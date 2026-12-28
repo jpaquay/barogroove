@@ -477,13 +477,16 @@ class ApiClient {
     return (await res.json()) as T;
   }
 
-  stageInit(params: {
-    geocacheId?: string | null;
-    themeId?: string | null;
-    genreId?: string | null;
-    scenario?: string | null;
-    length?: number;
-  } = {}): Promise<StageInitResponse> {
+  stageInit(
+    params: {
+      geocacheId?: string | null;
+      themeId?: string | null;
+      genreId?: string | null;
+      scenario?: string | null;
+      length?: number;
+    } = {},
+    signal?: AbortSignal
+  ): Promise<StageInitResponse> {
     const q = new URLSearchParams();
     if (params.geocacheId) q.set('geocache_id', params.geocacheId);
     if (params.themeId) q.set('theme_id', params.themeId);
@@ -491,13 +494,14 @@ class ApiClient {
     if (params.scenario) q.set('scenario', params.scenario);
     if (params.length) q.set('length', String(params.length));
     const qs = q.toString();
-    return this.request<StageInitResponse>(`/api/stage/init${qs ? `?${qs}` : ''}`);
+    return this.request<StageInitResponse>(`/api/stage/init${qs ? `?${qs}` : ''}`, { signal });
   }
 
-  simulateSky(body: Record<string, unknown>): Promise<SimulateResponse> {
+  simulateSky(body: Record<string, unknown>, signal?: AbortSignal): Promise<SimulateResponse> {
     return this.request<SimulateResponse>('/api/sky/simulate', {
       method: 'POST',
       body: JSON.stringify(body),
+      signal,
     });
   }
 

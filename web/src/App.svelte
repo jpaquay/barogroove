@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import AdvisorBar from './components/advisor/AdvisorBar.svelte';
   import BarometerDial from './components/stage/BarometerDial.svelte';
   import GeocacheRoulette from './components/stage/GeocacheRoulette.svelte';
@@ -9,9 +9,15 @@
   import { bgStore } from './lib/stores.svelte';
 
   let privacyDialog: HTMLDialogElement | null = $state(null);
+  let privacyTrigger: HTMLElement | null = null;
+  let liveAnnouncement = $state('');
+  let prevGeocacheId: string | null = null;
+  let prevPlaylistId: string | null = null;
+  let prevScenario: string | null = null;
 
   function openPrivacyDialog(): void {
     if (!privacyDialog) return;
+    privacyTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (typeof privacyDialog.showModal === 'function') {
       if (!privacyDialog.open) privacyDialog.showModal();
     } else {
@@ -26,6 +32,8 @@
     } else {
       privacyDialog.removeAttribute('open');
     }
+    privacyTrigger?.focus();
+    privacyTrigger = null;
   }
 
   function onPrivacyBackdropClick(e: MouseEvent): void {
@@ -34,12 +42,60 @@
     }
   }
 
+  function openSettings(): void {
+    (bgStore as { ensureAuthSubscribed?: () => void }).ensureAuthSubscribed?.();
+    bgStore.settingsOpen = true;
+  }
+
+  $effect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = bgStore.locale;
+    }
+  });
+
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    if (bgStore.view === 'almanac') {
+      document.title = `BAROGROOVE — ${bgStore.t.almanacTab}`;
+    } else if (bgStore.view === 'ops') {
+      document.title = 'BAROGROOVE — AI Telemetry Inspector';
+    } else {
+      document.title = 'BAROGROOVE — your sky has a soundtrack';
+    }
+  });
+
+  $effect(() => {
+    const gc = bgStore.geocache;
+    const pl = bgStore.playlist;
+    const scenario = bgStore.activeScenario;
+    untrack(() => {
+      if (gc?.id && prevGeocacheId !== null && gc.id !== prevGeocacheId) {
+        liveAnnouncement = `Location updated to ${gc.city}, ${gc.name}.`;
+      }
+      if (gc?.id) prevGeocacheId = gc.id;
+
+      if (pl?.id && prevPlaylistId !== null && pl.id !== prevPlaylistId) {
+        liveAnnouncement = `Setlist updated: ${pl.title}, ${pl.tracks.length} tracks.`;
+      }
+      if (pl?.id) prevPlaylistId = pl.id;
+
+      if (scenario && scenario !== prevScenario) {
+        liveAnnouncement = `Barometer scenario active: ${scenario.replaceAll('_', ' ')}.`;
+      }
+      prevScenario = scenario;
+    });
+  });
+
   onMount(() => {
     bgStore.init();
   });
 </script>
 
-<a href="#main-content" class="skip-link">Skip to main content</a>
+<a href="#main-content" class="skip-link">{bgStore.t.skipToMain}</a>
+
+<div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+  {liveAnnouncement}
+</div>
 
 <SkyCanvas sky={bgStore.skySliders} themeId={bgStore.selectedThemeId} palette={bgStore.themePref} />
 
@@ -53,11 +109,12 @@
       <p class="brand-purpose">Barometric pressure &amp; local sky telemetry turned into weather-driven setlists.</p>
     </div>
 
-    <nav class="nav-tabs" aria-label="Primary views">
+    <nav class="nav-tabs" aria-label={bgStore.t.primaryNavLabel}>
       <button
         type="button"
         class="nav-pill mono"
         class:active={bgStore.view === 'stage'}
+        aria-current={bgStore.view === 'stage' ? 'page' : undefined}
         onclick={() => bgStore.navigate('stage')}
       >
         {bgStore.t.stageTab}
@@ -66,6 +123,7 @@
         type="button"
         class="nav-pill mono"
         class:active={bgStore.view === 'almanac'}
+        aria-current={bgStore.view === 'almanac' ? 'page' : undefined}
         onclick={() => bgStore.navigate('almanac')}
       >
         {bgStore.t.almanacTab}
@@ -76,34 +134,44 @@
       <button
         type="button"
         class="btn-hw mono discover-btn"
+        aria-haspopup="dialog"
+        aria-expanded={bgStore.discoverOpen}
         onclick={() => (bgStore.discoverOpen = true)}
       >
-        <span>🎙 DISCOVER</span>
+        <span aria-hidden="true">🎙</span>
+        <span>{bgStore.t.discoverBtn}</span>
       </button>
       <button
         type="button"
         class="btn-hw mono palette-toggle"
         title="Cycle studio palette (Daylight · Helium · Volt · Cyber)"
-        aria-label="Cycle studio palette"
+        aria-label={bgStore.t.paletteToggleLabel}
         onclick={() => bgStore.cyclePalette()}
       >
-        <span class="swatch-dot"></span>
+        <span class="swatch-dot" aria-hidden="true"></span>
         <span>{bgStore.activePaletteLabel().toUpperCase()}</span>
       </button>
       <button
         type="button"
         class="btn-hw mono audio-toggle"
         class:active={bgStore.skyAudioEnabled}
+        aria-pressed={bgStore.skyAudioEnabled}
         onclick={() => bgStore.toggleSkyAudio()}
       >
-        <span class="led" style:color={bgStore.skyAudioEnabled ? 'var(--accent-orange)' : 'var(--ink-muted)'}></span>
+        <span
+          class="led"
+          aria-hidden="true"
+          style:color={bgStore.skyAudioEnabled ? 'var(--accent-orange)' : 'var(--ink-muted)'}
+        ></span>
         <span>{bgStore.skyAudioEnabled ? bgStore.t.skyAudioOn : bgStore.t.skyAudioOff}</span>
       </button>
       <button
         type="button"
         class="btn-hw mono"
+        aria-haspopup="dialog"
+        aria-expanded={bgStore.settingsOpen}
         title={bgStore.spotifyNeedsRepair ? 'Spotify permissions need re-pairing' : undefined}
-        onclick={() => (bgStore.settingsOpen = true)}
+        onclick={openSettings}
       >
         {#if bgStore.spotifyNeedsRepair}
           <span class="led repair-led" aria-hidden="true"></span>
@@ -113,18 +181,20 @@
     </div>
   </header>
 
-  {#if bgStore.errorBanner}
-    <div class="panel error-banner" role="alert">
-      <span>{bgStore.errorBanner}</span>
-      <button type="button" class="btn-hw" onclick={() => (bgStore.errorBanner = null)}>Dismiss</button>
-    </div>
-  {/if}
-
-  {#if !bgStore.auth.uid}
-    <div class="zero-cred-note mono">{bgStore.t.signInBanner}</div>
-  {/if}
-
   <main id="main-content" tabindex="-1" class="studio-main">
+    {#if bgStore.errorBanner}
+      <div class="panel error-banner" role="alert">
+        <span>{bgStore.errorBanner}</span>
+        <button type="button" class="btn-hw" onclick={() => (bgStore.errorBanner = null)}>
+          {bgStore.t.dismissBtn}
+        </button>
+      </div>
+    {/if}
+
+    {#if !bgStore.auth.uid}
+      <div class="zero-cred-note mono">{bgStore.t.signInBanner}</div>
+    {/if}
+
     {#if bgStore.view === 'stage'}
       <div class="stage-grid">
         <div class="left-rack">
@@ -138,27 +208,40 @@
       </div>
     {:else if bgStore.view === 'almanac'}
       {#await import('./views/AlmanacView.svelte')}
-        <div class="panel lazy-loading mono">LOADING ALMANAC & QNA...</div>
+        <div class="panel lazy-loading mono" role="status" aria-live="polite">
+          LOADING ALMANAC & QNA...
+        </div>
       {:then Mod}
         <Mod.default />
       {/await}
     {:else if bgStore.view === 'ops'}
       {#await import('./views/OpsTelemetryView.svelte')}
-        <div class="panel lazy-loading mono">LOADING OPS TELEMETRY...</div>
+        <div class="panel lazy-loading mono" role="status" aria-live="polite">
+          LOADING OPS TELEMETRY...
+        </div>
       {:then Mod}
         <Mod.default />
       {/await}
     {/if}
   </main>
 
+  <AdvisorBar />
+
   <footer class="studio-footer">
     <a href="https://github.com/jpaquay/barogroove" target="_blank" rel="noopener noreferrer">GitHub</a>
     <span aria-hidden="true" class="footer-sep">·</span>
-    <span>Made with ❤️ by <a href="https://web3.netdev.be/" target="_blank" rel="noopener noreferrer">web3.netdev.be</a></span>
+    <span>
+      Made with <span aria-hidden="true">❤️</span> by
+      <a href="https://web3.netdev.be/" target="_blank" rel="noopener noreferrer">web3.netdev.be</a>
+    </span>
     <span aria-hidden="true" class="footer-sep">·</span>
-    <button type="button" class="footer-btn" onclick={openPrivacyDialog}>Privacy</button>
+    <button type="button" class="footer-btn" onclick={openPrivacyDialog}>
+      {bgStore.t.privacyBtn}
+    </button>
     <span aria-hidden="true" class="footer-sep">·</span>
-    <button type="button" class="footer-btn" data-nd-consent="1">Cookies</button>
+    <button type="button" class="footer-btn" data-nd-consent="1">
+      {bgStore.t.cookiesBtn}
+    </button>
   </footer>
 </div>
 
@@ -166,12 +249,21 @@
   bind:this={privacyDialog}
   class="privacy-dialog panel"
   aria-labelledby="privacy-dialog-title"
+  oncancel={(e) => {
+    e.preventDefault();
+    closePrivacyDialog();
+  }}
   onclick={onPrivacyBackdropClick}
 >
   <div class="privacy-dialog-head">
     <h2 id="privacy-dialog-title" class="mono">BAROGROOVE PRIVACY</h2>
-    <button type="button" class="btn-hw" aria-label="Close privacy dialog" onclick={closePrivacyDialog}>
-      Close
+    <button
+      type="button"
+      class="btn-hw"
+      aria-label="Close privacy dialog"
+      onclick={closePrivacyDialog}
+    >
+      {bgStore.t.closeBtn}
     </button>
   </div>
   <div class="privacy-dialog-body">
@@ -194,8 +286,6 @@
   </div>
 </dialog>
 
-<AdvisorBar />
-
 {#if bgStore.discoverOpen}
   {#await import('./components/stage/DiscoverModal.svelte') then Mod}
     <Mod.default />
@@ -214,7 +304,7 @@
     z-index: 1;
     max-width: 1260px;
     margin: 0 auto;
-    padding: 14px 16px 84px;
+    padding: 14px 16px 28px;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -260,11 +350,12 @@
     background: var(--bg-sunken);
     padding: 3px;
     border-radius: 10px;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     gap: 4px;
   }
   .nav-pill {
-    padding: 7px 14px;
+    min-height: 34px;
+    padding: 6px 14px;
     border: none;
     border-radius: 7px;
     background: transparent;
@@ -309,6 +400,12 @@
     background: var(--accent-gold);
     color: var(--accent-gold);
   }
+  .studio-main {
+    outline: none;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
   .error-banner {
     padding: 10px 14px;
     border-color: var(--accent-rose);
@@ -325,7 +422,7 @@
   }
   .stage-grid {
     display: grid;
-    grid-template-columns: minmax(340px, 520px) minmax(0, 1fr);
+    grid-template-columns: minmax(min(340px, 100%), 520px) minmax(0, 1fr);
     gap: 14px;
     align-items: start;
   }
@@ -347,9 +444,6 @@
     font-size: 12px;
     color: var(--ink-secondary);
   }
-  .studio-main {
-    outline: none;
-  }
   .studio-footer {
     margin-top: 8px;
     padding: 10px 4px;
@@ -357,18 +451,22 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: center;
-    gap: 8px 12px;
+    gap: 6px 10px;
     text-align: center;
     font-size: 12px;
     color: var(--ink-muted);
   }
   .studio-footer a,
   .studio-footer .footer-btn {
+    display: inline-flex;
+    align-items: center;
+    min-height: 28px;
+    padding: 2px 6px;
+    border-radius: 6px;
     color: var(--accent-sky);
     text-decoration: none;
     background: none;
     border: none;
-    padding: 0;
     font: inherit;
     cursor: pointer;
   }

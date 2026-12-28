@@ -27,6 +27,8 @@ DataViz QnA, Almanac analytics, and AI Observability) follows identical contract
 from __future__ import annotations
 
 import atexit
+import base64
+import binascii
 import contextlib
 import json
 import logging
@@ -202,6 +204,19 @@ def sanitize_untrusted_text(value: str | None, *, max_len: int = 160) -> str:
     return cleaned
 
 
+def _has_valid_audio_magic(raw: bytes) -> bool:
+    """Return True if ``raw`` begins with a supported audio container signature."""
+    if len(raw) < 4:
+        return False
+    if raw.startswith((b"RIFF", b"ID3", b"OggS", b"fLaC", b"#!AMR", b"\x1a\x45\xdf\xa3")):
+        return True
+    if raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0:
+        return True
+    if len(raw) >= 8 and raw[4:8] == b"ftyp":
+        return True
+    return False
+
+
 def validate_advisor_inputs(
     prompt: str | None,
     audio_base64: str | None,
@@ -237,7 +252,17 @@ def validate_advisor_inputs(
             raise BarogrooveError(f"Unsupported audio MIME type: {base_mime!r}.")
         if not _BASE64_RE.match(audio_str):
             raise BarogrooveError("Audio payload contains invalid base64 characters.")
-        clean_audio = re.sub(r"\s+", "", audio_str)
+        normalized_b64 = re.sub(r"\s+", "", audio_str)
+        try:
+            b64_std = normalized_b64.replace("-", "+").replace("_", "/")
+            if len(b64_std) % 4:
+                b64_std += "=" * (4 - len(b64_std) % 4)
+            decoded = base64.b64decode(b64_std, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise BarogrooveError("Audio payload is not valid base64.") from exc
+        if not _has_valid_audio_magic(decoded):
+            raise BarogrooveError("Audio payload does not match a recognized audio container signature.")
+        clean_audio = normalized_b64
 
     return clean_prompt, clean_audio, base_mime
 

@@ -101,8 +101,9 @@ class TestSecurityHeaders:
 
     def test_permissions_policy_matches_frontend_capabilities(self, headers: dict[str, str]) -> None:
         policy = _parse_permissions_policy(headers.get("Permissions-Policy", ""))
-        for disabled in ("camera", "payment", "usb", "interest-cohort"):
+        for disabled in ("camera", "payment", "usb"):
             assert policy.get(disabled) == "()", f"{disabled} must be disabled in Permissions-Policy"
+        assert "interest-cohort" not in policy
         assert policy.get("geolocation") == "(self)"
         # Advisor voice input in frontend/lib/advisor/voice_io_web.dart actively uses
         # SpeechRecognition / webkitSpeechRecognition; retain microphone=(self) while used.
@@ -176,8 +177,9 @@ class TestContentSecurityPolicy:
         assert "'unsafe-eval'" not in script_src
         assert "*" not in script_src
         assert "https:" not in script_src
+        assert "https://netdev.be" not in script_src
         for required in (
-            "https://netdev.be",
+            "https://www.googletagmanager.com",
             "https://www.gstatic.com",
             "https://apis.google.com",
             "https://accounts.google.com",
@@ -229,11 +231,14 @@ class TestContentSecurityPolicy:
             "https://accounts.google.com",
             "https://*.firebaseapp.com",
             "https://fonts.gstatic.com",
+        ):
+            assert required in connect_src, f"Missing required origin {required!r} in connect_src"
+        for unused in (
             "https://api.spotify.com",
             "https://ws.audioscrobbler.com",
             "https://itunes.apple.com",
         ):
-            assert required in connect_src, f"Missing required origin {required!r} in connect-src"
+            assert unused not in connect_src, f"Unused origin {unused!r} still in connect-src"
 
     def test_frame_style_and_font_src_preserve_integrations(self, csp: dict[str, list[str]]) -> None:
         frame_src = csp.get("frame-src", [])

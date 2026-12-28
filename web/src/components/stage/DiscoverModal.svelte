@@ -8,6 +8,9 @@
   import { previewPlayer } from '../../lib/audio/player';
   import { bgStore } from '../../lib/stores.svelte';
 
+  let dialogEl: HTMLDialogElement | undefined = $state();
+  let closeBtn: HTMLButtonElement | undefined = $state();
+  let previousFocus: HTMLElement | null = null;
   let tab = $state<'mic' | 'companion'>('mic');
   let micMode = $state<'listen' | 'hum'>('listen');
   let pasteInput = $state('');
@@ -26,7 +29,51 @@
   let stopTimer: ReturnType<typeof setTimeout> | null = null;
   let rafId = 0;
 
+  function closeModal() {
+    if (dialogEl && typeof dialogEl.close === 'function' && dialogEl.open) {
+      dialogEl.close();
+    } else if (dialogEl) {
+      dialogEl.removeAttribute('open');
+    }
+    bgStore.discoverOpen = false;
+    previousFocus?.focus();
+    previousFocus = null;
+  }
+
+  function onDialogKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+      return;
+    }
+    if (e.key !== 'Tab' || !dialogEl) return;
+    const focusables = Array.from(
+      dialogEl.querySelectorAll<HTMLElement>(
+        'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+      )
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
   onMount(async () => {
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (dialogEl) {
+      if (typeof dialogEl.showModal === 'function') {
+        if (!dialogEl.open) dialogEl.showModal();
+      } else {
+        dialogEl.setAttribute('open', '');
+      }
+      closeBtn?.focus();
+    }
     try {
       caps = await api.discoverCapabilities();
     } catch {
@@ -36,6 +83,9 @@
 
   onDestroy(() => {
     stopStream();
+    if (dialogEl && typeof dialogEl.close === 'function' && dialogEl.open) {
+      dialogEl.close();
+    }
   });
 
   function stopStream() {
@@ -74,7 +124,12 @@
       ctx.fillStyle = micMode === 'hum' ? '#facc15' : '#00d4aa';
       ctx.fillRect(x, y, barW, barH);
     }
-    rafId = requestAnimationFrame(drawWaveform);
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    if (!reduceMotion) {
+      rafId = requestAnimationFrame(drawWaveform);
+    }
   }
 
   async function toggleRecord() {
@@ -197,15 +252,33 @@
   }
 </script>
 
-<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Discover and Hum Studio">
-  <section class="panel discover-card">
+<dialog
+  bind:this={dialogEl}
+  class="modal-dialog panel"
+  aria-labelledby="discover-modal-title"
+  oncancel={(e) => {
+    e.preventDefault();
+    closeModal();
+  }}
+  onclick={(e) => {
+    if (e.target === dialogEl) closeModal();
+  }}
+  onkeydown={onDialogKeyDown}
+>
+  <section class="discover-card">
     <div class="head">
       <div>
-        <span class="mono kicker">LIVE AUDIO & HUM DISCOVERY STUDIO</span>
-        <h3>Catch a song or hum -> Forge a setlist</h3>
+        <span class="mono kicker">LIVE AUDIO &amp; HUM DISCOVERY STUDIO</span>
+        <h2 id="discover-modal-title">{bgStore.t.discoverTitle}</h2>
       </div>
-      <button type="button" class="btn-hw" onclick={() => (bgStore.discoverOpen = false)}>
-        Close
+      <button
+        bind:this={closeBtn}
+        type="button"
+        class="btn-hw"
+        aria-label="Close Discover Studio"
+        onclick={closeModal}
+      >
+        {bgStore.t.closeBtn}
       </button>
     </div>
 
@@ -214,6 +287,7 @@
         type="button"
         class="tab-btn mono"
         class:active={tab === 'mic'}
+        aria-pressed={tab === 'mic'}
         onclick={() => (tab = 'mic')}
       >
         Listen / Hum (Mic)
@@ -222,6 +296,7 @@
         type="button"
         class="tab-btn mono"
         class:active={tab === 'companion'}
+        aria-pressed={tab === 'companion'}
         onclick={() => (tab = 'companion')}
       >
         SoundHound & Google Hum
@@ -234,6 +309,7 @@
           type="button"
           class="chip-btn"
           class:active={micMode === 'listen'}
+          aria-pressed={micMode === 'listen'}
           onclick={() => (micMode = 'listen')}
         >
           Room Song (Listen)
@@ -242,6 +318,7 @@
           type="button"
           class="chip-btn"
           class:active={micMode === 'hum'}
+          aria-pressed={micMode === 'hum'}
           onclick={() => (micMode = 'hum')}
         >
           Hum / Sing Melody
@@ -253,12 +330,13 @@
           type="button"
           class="rec-btn mono"
           class:recording
+          aria-pressed={recording}
           disabled={busy}
           onclick={toggleRecord}
         >
           {recording ? '■ STOP & FORGE' : busy ? 'ANALYZING...' : micMode === 'hum' ? '● START HUMMING' : '● LISTEN NOW'}
         </button>
-        <canvas bind:this={waveCanvas} width="320" height="44" class="wave-canvas"></canvas>
+        <canvas bind:this={waveCanvas} width="320" height="44" class="wave-canvas" aria-hidden="true"></canvas>
       </div>
     {:else}
       <div class="companion-box">
@@ -322,7 +400,7 @@
           <button
             type="button"
             class="btn-hw btn-primary"
-            onclick={() => (bgStore.discoverOpen = false)}
+            onclick={closeModal}
           >
             Load "{lastResult.forge_result.playlist.title}" on Stage →
           </button>
@@ -334,21 +412,23 @@
       <div class="err-box" role="alert">{errorMsg}</div>
     {/if}
   </section>
-</div>
+</dialog>
 
 <style>
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 65;
+  .modal-dialog {
+    width: min(560px, calc(100% - 2rem));
+    margin: auto;
+    padding: 0;
+    color: var(--ink-primary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-chassis);
+  }
+  .modal-dialog::backdrop {
     background: rgba(2, 6, 23, 0.74);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
+    backdrop-filter: blur(4px);
   }
   .discover-card {
-    width: min(560px, 100%);
     padding: 20px;
     display: flex;
     flex-direction: column;
@@ -366,7 +446,7 @@
     letter-spacing: 0.08em;
     color: var(--accent-secondary);
   }
-  h3 {
+  h2 {
     margin: 4px 0 0;
     font-size: 18px;
   }
@@ -428,7 +508,7 @@
     padding: 0 22px;
     border-radius: var(--radius-pill);
     border: none;
-    background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
+    background: var(--btn-primary-bg);
     color: var(--primary-fg);
     font-size: 13px;
     font-weight: 700;
@@ -480,7 +560,7 @@
     min-height: 40px;
     padding: 0 12px;
     border-radius: 8px;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-sunken);
     color: var(--ink-primary);
   }

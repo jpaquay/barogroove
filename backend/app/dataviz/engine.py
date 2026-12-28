@@ -43,6 +43,8 @@ import logging
 import math
 import os
 from pathlib import Path
+
+from backend.app.identity import ANONYMOUS_USER_ID
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
@@ -286,7 +288,7 @@ class DataVizQnAResponse(BaseModel):
     )
 
 
-def _source_query_payload(question: str) -> dict[str, Any]:
+def _source_query_payload(question: str, *, user_id: str | None = None) -> dict[str, Any]:
     """Run the BigQuery Data QnA agent for `question` and extract card provenance.
 
     Blocking and best-effort: any failure yields an empty payload so a Data Viz
@@ -297,7 +299,7 @@ def _source_query_payload(question: str) -> dict[str, Any]:
     try:
         from backend.app.almanac.data_qna import DataQnARequest, ask_data_qna
 
-        qna = ask_data_qna(DataQnARequest(question=question))
+        qna = ask_data_qna(DataQnARequest(question=question), user_id=user_id)
         spec = qna.chart_spec.model_dump(mode="json") if qna.chart_spec else None
         if spec is not None and not spec.get("series"):
             # An empty series is not a chart; let the client render its no-rows
@@ -1011,7 +1013,7 @@ def _call_vertex_gemini_qna(
 class DataVizEngine:
     """Core engine serving BaroGroove Data Visualization telemetry and Gemini 4 Neon QnA."""
 
-    def get_dashboard(self, user_id: str = "jpaquay") -> DataVizDashboardResponse:
+    def get_dashboard(self, user_id: str = ANONYMOUS_USER_ID) -> DataVizDashboardResponse:
         """Aggregates the scrobble corpus for `GET /api/dataviz/dashboard`.
 
         Every KPI is read off the corpus or left null. It used to substitute
@@ -1067,7 +1069,7 @@ class DataVizEngine:
     async def answer_question(
         self,
         req: DataVizQnARequest,
-        user_id: str = "jpaquay",
+        user_id: str = ANONYMOUS_USER_ID,
     ) -> DataVizQnAResponse:
         """Answers a natural-language or voice question about the user's Sonic Almanac telemetry."""
         import time
@@ -1089,7 +1091,7 @@ class DataVizEngine:
         t0 = time.perf_counter()
         clean_question = validate_dataviz_question(req.question)
         req = req.model_copy(update={"question": clean_question})
-        uid = req.user_id or user_id or "demo"
+        uid = (user_id or "").strip() or ANONYMOUS_USER_ID
         store = get_telemetry_store()
 
         sess = store.resolve_or_create_session(
@@ -1295,7 +1297,7 @@ class DataVizEngine:
         # Attach SOURCE QUERY / chart geometry / row count from the BigQuery
         # Data QnA agent so the Data Viz answer card is one round trip. Runs
         # off the event loop because `ask_data_qna` is blocking.
-        provenance = await asyncio.to_thread(_source_query_payload, req.question)
+        provenance = await asyncio.to_thread(_source_query_payload, req.question, user_id=uid)
         if provenance:
             res.generated_sql = provenance.get("generated_sql", "")
             res.chart_spec = provenance.get("chart_spec")

@@ -108,6 +108,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url="/api/docs" if is_local else None,
         redoc_url=None,
         openapi_url="/api/openapi.json" if is_local else None,
+        redirect_slashes=False,
     )
     app.state.settings = settings
     app.state.missing_routers = []
@@ -127,8 +128,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=allowed_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Mcp-Session-Id",
+            *(["X-Barogroove-User"] if is_local else []),
+        ],
     )
 
     try:
@@ -166,10 +172,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["X-Barogroove-Ms"] = f"{elapsed_ms:.1f}"
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-        response.headers.setdefault("Permissions-Policy", "microphone=(self), geolocation=(self)")
-        if request.url.path in _PWA_SHELL_PATHS:
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload"
+        )
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "unsafe-none")
+        response.headers.setdefault(
+            "Permissions-Policy",
+            "geolocation=(self), microphone=(self), camera=(), payment=(), usb=(), browsing-topics=()",
+        )
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'",
+        )
+        path = request.url.path
+        if path in _PWA_SHELL_PATHS:
             response.headers.setdefault("Cache-Control", "no-cache, max-age=0, must-revalidate")
+        elif request.method == "GET" and (
+            path in ("/api/themes", "/api/genres")
+            or (
+                path == "/api/sky/geocaches"
+                and request.query_params.get("random", "").strip().lower() not in ("1", "true")
+            )
+        ):
+            response.headers.setdefault("Cache-Control", "public, max-age=3600")
+        elif path.startswith("/api/") or path in ("/mcp", "/mcp/") or path.startswith("/auth/") or path == "/callback":
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     @app.exception_handler(BarogrooveError)
@@ -252,7 +281,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return RedirectResponse(url=target, status_code=302)
 
     @app.get("/api/health", tags=["ops"], summary="Liveness + capability report")
-    async def health() -> dict[str, object]:
+    async def health(request: Request) -> dict[str, object]:
+        if not is_local:
+            authed = False
+            try:
+                from .firebase.auth import current_user_optional
+
+                user = await current_user_optional(request)
+                authed = bool(user and user.uid)
+            except Exception:
+                authed = False
+            if not authed:
+                return {
+                    "status": "ok",
+                    "service": "barogroove",
+                    "version": "1.0.0",
+                    "region": settings.gcp_region,
+                }
         s = stats()
         container = getattr(app.state, "container", None)
         telemetry_summary: dict[str, object] = {}

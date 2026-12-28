@@ -412,7 +412,7 @@ def _qna_unavailable(req: DataQnARequest, exc: Exception) -> DataQnAResponse:
     )
 
 
-def _guarded_qna_sse(req: DataQnARequest) -> Iterator[str]:
+def _guarded_qna_sse(req: DataQnARequest, *, user_id: str | None = None) -> Iterator[str]:
     """Wrap the SSE generator so a mid-stream failure ends the stream cleanly.
 
     Without this, an exception raised while the generator is being consumed
@@ -424,7 +424,7 @@ def _guarded_qna_sse(req: DataQnARequest) -> Iterator[str]:
     import json as _json
 
     try:
-        yield from stream_data_qna_sse(req)
+        yield from stream_data_qna_sse(req, user_id=user_id)
     except Exception as exc:  # noqa: BLE001 - a stream must never tear down
         logger.warning(
             "data QnA stream failed (%s); closing stream cleanly", type(exc).__name__, exc_info=True
@@ -449,10 +449,12 @@ def _next_sse_chunk(gen: Iterator[str]) -> Any:
     return next(gen, _STREAM_END)
 
 
-async def _async_guarded_qna_sse(req: DataQnARequest) -> AsyncIterator[str]:
+async def _async_guarded_qna_sse(
+    req: DataQnARequest, *, user_id: str | None = None
+) -> AsyncIterator[str]:
     """Drive the blocking SSE generator in a worker threadpool so it never
     stalls the asyncio event loop."""
-    gen = _guarded_qna_sse(req)
+    gen = _guarded_qna_sse(req, user_id=user_id)
     try:
         while True:
             chunk = await run_in_threadpool(_next_sse_chunk, gen)
@@ -486,7 +488,7 @@ async def post_data_qna_ask(
 ) -> DataQnAResponse:
     """Executes a conversational BigQuery Data QnA turn and returns answer markdown, SQL, tabular rows, and QnAChartSpec."""
     try:
-        return await run_in_threadpool(ask_data_qna, req)
+        return await run_in_threadpool(ask_data_qna, req, user_id=user.uid)
     except Exception as exc:  # noqa: BLE001 - a QnA turn must never 500
         logger.warning("data QnA turn failed (%s); serving neutral answer", type(exc).__name__, exc_info=True)
         return _qna_unavailable(req, exc)
@@ -501,7 +503,7 @@ async def post_data_qna_stream(
     user: AuthUser = Depends(_resolve_user),
 ) -> StreamingResponse:
     """Streams THOUGHT, SQL, CHART, FINAL_RESPONSE, and SUGGESTION events in real time."""
-    return StreamingResponse(_async_guarded_qna_sse(req), media_type="text/event-stream")
+    return StreamingResponse(_async_guarded_qna_sse(req, user_id=user.uid), media_type="text/event-stream")
 
 
 @router.post(

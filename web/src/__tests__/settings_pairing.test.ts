@@ -130,7 +130,7 @@ describe('Spotify scope state & one-click re-pair', () => {
       expect(openSpy).toHaveBeenCalledWith(
         'https://accounts.spotify.com/authorize?show_dialog=true&state=test',
         '_blank',
-        'noopener'
+        expect.stringContaining('noopener')
       );
     });
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();

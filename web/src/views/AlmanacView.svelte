@@ -148,13 +148,14 @@
       </button>
     </section>
   {:else if loading && !dashboard}
-    <section class="panel empty-panel mono">LOADING ALMANAC & 9×7 RIDGE DELTA...</section>
+    <section class="panel empty-panel mono" role="status" aria-live="polite">LOADING ALMANAC & 9×7 RIDGE DELTA...</section>
   {:else if errorMsg && !dashboard}
-    <section class="panel empty-panel">
+    <section class="panel empty-panel" role="alert">
       <p>{errorMsg}</p>
       <button type="button" class="btn-hw" onclick={loadAlmanac}>Retry</button>
     </section>
   {:else if dashboard}
+    <h2 class="sr-only">Personal Sonic Almanac</h2>
     <!-- Freshness & Interactive Refresh Bar -->
     <section class="panel sync-bar" aria-label="Almanac Freshness and Sync">
       <div class="sync-meta">
@@ -180,7 +181,9 @@
       </div>
       <div class="sync-controls">
         {#if !bgStore.pairStatus?.lastfm?.account && !dashboard.summary_stats.lastfm_username}
+          <label class="sr-only" for="almanac-sync-handle">Last.fm username to sync</label>
           <input
+            id="almanac-sync-handle"
             type="text"
             class="sync-handle-input mono"
             bind:value={manualHandle}
@@ -205,7 +208,8 @@
         class="panel sync-notice"
         class:warn={syncNotice.tone === 'warn'}
         class:err={syncNotice.tone === 'err'}
-        role="status"
+        role={syncNotice.tone === 'err' ? 'alert' : 'status'}
+        aria-live="polite"
       >
         <span>{syncNotice.text}</span>
         <button type="button" class="btn-hw" onclick={() => (syncNotice = null)}>Dismiss</button>
@@ -249,7 +253,7 @@
         {@const deltaMatrix = nudgeDiff.delta_matrix ?? nudgeDiff.matrix_delta}
         {@const divergences = nudgeDiff.divergences ?? nudgeDiff.top_divergences ?? []}
         <section class="panel card-pad">
-          <div class="mono lbl">9×7 RIDGE NUDGE DIFF ({sampleCount} samples · conf {confidence.toFixed(2)})</div>
+          <h3 class="mono lbl">9×7 RIDGE NUDGE DIFF ({sampleCount} samples · conf {confidence.toFixed(2)})</h3>
           {#if deltaMatrix && deltaMatrix.length === 9}
             <div class="heatmap-wrap" role="img" aria-label="9x7 Sky to Sonic Ridge Regression Heatmap">
               <div class="hm-row hm-head mono">
@@ -323,9 +327,9 @@
       {/if}
 
       <section class="panel card-pad">
-        <div class="mono lbl">PRESSURE VS BPM & WEATHER AFFINITY</div>
+        <h3 class="mono lbl">PRESSURE VS BPM & WEATHER AFFINITY</h3>
         {#if scatterPoints.length > 0}
-          <svg viewBox="0 0 340 140" class="scatter-svg" aria-label="Barometric pressure versus track BPM scatter plot">
+          <svg viewBox="0 0 340 140" class="scatter-svg" role="img" aria-label="Barometric pressure versus track BPM scatter plot">
             <line x1="24" y1="120" x2="316" y2="120" stroke="var(--border-hairline)" />
             <line x1="24" y1="16" x2="24" y2="120" stroke="var(--border-hairline)" />
             {#each scatterPoints as pt}
@@ -367,7 +371,7 @@
 
     <!-- BigQuery Data QnA -->
     <section class="panel card-pad">
-      <div class="mono lbl">BIGQUERY DATA QNA (GEMINI 4 NEON)</div>
+      <h3 class="mono lbl">BIGQUERY DATA QNA (GEMINI 4 NEON)</h3>
       <form
         class="qna-form"
         onsubmit={(e) => {
@@ -375,17 +379,20 @@
           void askQna();
         }}
       >
+        <label class="sr-only" for="almanac-qna-input">{bgStore.t.almanacQnaLabel}</label>
         <input
+          id="almanac-qna-input"
           type="text"
           bind:value={qnaPrompt}
           placeholder="Ask about your BPM vs pressure, top rainy artists..."
+          aria-label={bgStore.t.almanacQnaLabel}
         />
         <button type="submit" class="btn-hw btn-primary" disabled={qnaBusy}>
           {qnaBusy ? 'Querying...' : 'Ask'}
         </button>
       </form>
       {#if qnaReply}
-        <div class="qna-answer">
+        <div class="qna-answer" role="status" aria-live="polite">
           <div class="mono badge-row">
             <span>{qnaReply.key_metric_badge}</span>
             <span>{qnaReply.model_used} · {Math.round(qnaReply.latency_ms)} ms</span>
@@ -403,7 +410,7 @@
 
     {#if history.length > 0}
       <section class="panel card-pad">
-        <div class="mono lbl">RECENT FORGED SETS</div>
+        <h3 class="mono lbl">RECENT FORGED SETS</h3>
         <div class="diff-list">
           {#each history as item}
             <div class="diff-row">
@@ -418,7 +425,7 @@
 
   <!-- Offline Saved Decks (always available even when signed out) -->
   <section class="panel card-pad">
-    <div class="mono lbl">OFFLINE SAVED DECKS ({bgStore.offlineDecks.length})</div>
+    <h3 class="mono lbl">OFFLINE SAVED DECKS ({bgStore.offlineDecks.length})</h3>
     {#if bgStore.offlineDecks.length === 0}
       <p class="muted">No sets saved locally yet. Click "Save Offline" on any forged playlist.</p>
     {:else}
@@ -487,7 +494,7 @@
     min-height: 40px;
     padding: 0 11px;
     border-radius: 8px;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-sunken);
     color: var(--ink-primary);
     font-size: 12px;
@@ -512,6 +519,7 @@
   }
   .tag,
   .lbl {
+    margin: 0;
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.08em;
@@ -630,7 +638,7 @@
     min-height: 40px;
     padding: 0 12px;
     border-radius: 8px;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-sunken);
     color: var(--ink-primary);
   }

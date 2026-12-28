@@ -93,9 +93,9 @@ def reset_share_rate_limiter() -> None:
 def _client_ip(request: Request) -> str:
     xff = (request.headers.get("x-forwarded-for") or "").strip()
     if xff:
-        first_ip = xff.split(",")[0].strip()
-        if first_ip:
-            return first_ip
+        parts = [part.strip() for part in xff.split(",") if part.strip()]
+        if parts:
+            return parts[-1]
     client = getattr(request, "client", None)
     host = getattr(client, "host", None) if client is not None else None
     return str(host) if host else "unknown"

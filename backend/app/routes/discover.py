@@ -24,6 +24,7 @@ from backend.app.errors import BarogrooveError
 from backend.app.firebase.auth import current_user_optional
 from backend.app.gcp_auth import get_gcp_adc_token
 from backend.app.gemini_client import (
+    MAX_AUDIO_BASE64_CHARS,
     call_vertex_gemini4_json,
     sanitize_untrusted_text,
     select_advisor_route,
@@ -77,7 +78,7 @@ class DiscoverCapabilities(BaseModel):
 
 class DiscoverIdentifyRequest(BaseModel):
     mode: Literal["listen", "hum", "paste"] = "listen"
-    audio_base64: str | None = None
+    audio_base64: str | None = Field(default=None, max_length=MAX_AUDIO_BASE64_CHARS + 256)
     audio_mime_type: str | None = None
     query_text: str | None = Field(default=None, max_length=600)
     geocache_id: str | None = None

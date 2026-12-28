@@ -23,6 +23,8 @@ substitutions:
   #   gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)'
   _PROJECT_NUMBER: "PROJECT_NUMBER"
   _TAG: "v1"
+  _ALLOWED_IAM_USERS: ""
+  _ALLOW_EMPTY_IAM_ALLOWLIST: "false"
 
 options:
   logging: CLOUD_LOGGING_ONLY
@@ -144,6 +146,51 @@ steps:
           -e "s|__PROJECT_NUMBER__|$${PROJECT_NUMBER}|g" \
           -e "s|__PROJECT_ID__|${PROJECT_ID}|g" \
           deploy/cloudrun.yaml > /workspace/cloudrun.rendered.yaml
+        python3 - "${_ALLOWED_IAM_USERS}" "${_ALLOW_EMPTY_IAM_ALLOWLIST}" <<'PY'
+        import os, re, sys
+        from pathlib import Path
+
+        allowed_sub = sys.argv[1].strip()
+        allow_empty = sys.argv[2].strip().lower() in ("1", "true", "yes")
+        manifest_path = Path("/workspace/cloudrun.rendered.yaml")
+        text = manifest_path.read_text(encoding="utf-8")
+
+        def extract_env(src: str, name: str) -> str | None:
+            m = re.search(
+                rf'^\s*-\s*name:\s*{re.escape(name)}\s*\n\s*value:\s*"?([^"\n]*)"?',
+                src,
+                re.MULTILINE,
+            )
+            return m.group(1).strip() if m else None
+
+        bg_env = (extract_env(text, "BG_ENVIRONMENT") or "prod").lower()
+        cur_allowed = extract_env(text, "BG_ALLOWED_IAM_USERS")
+
+        if allowed_sub and not cur_allowed:
+            anchor = '            - name: BG_ENVIRONMENT\n'
+            idx = text.find(anchor)
+            if idx != -1:
+                line_end = text.find('\n', idx + len(anchor))
+                if line_end != -1:
+                    inject = (
+                        '            - name: BG_ALLOWED_IAM_USERS\n'
+                        f'              value: "{allowed_sub}"\n'
+                    )
+                    text = text[: line_end + 1] + inject + text[line_end + 1 :]
+                    manifest_path.write_text(text, encoding="utf-8")
+                    cur_allowed = allowed_sub
+
+        emails = [e.strip().lower() for e in (cur_allowed or "").split(",") if e.strip()]
+        is_placeholder = (not emails) or all(e.endswith("@example.com") for e in emails)
+        if bg_env not in ("local", "test") and is_placeholder and not allow_empty:
+            print(
+                f"ERROR: refusing to deploy BG_ENVIRONMENT={bg_env} without a non-empty, "
+                "non-placeholder BG_ALLOWED_IAM_USERS (set _ALLOWED_IAM_USERS or pass "
+                "_ALLOW_EMPTY_IAM_ALLOWLIST=true).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        PY
         echo "--- rendered manifest (secret REFERENCES only, no values) ---"
         cat /workspace/cloudrun.rendered.yaml
 

@@ -15,6 +15,7 @@ Provides a clean ``DurableTTLStore`` protocol and two implementations:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import logging
@@ -340,17 +341,40 @@ class FirestoreTTLStore:
                     type(exc).__name__,
                 )
 
+    def _active_client(self) -> Any | None:
+        if self._explicit_client is not None:
+            return self._explicit_client
+        return self._lazy_client
+
     def pop(self, key: str) -> dict[str, Any] | None:
         local_val = self._fallback.pop(key)
         col = self._collection()
         if col is not None:
             try:
                 doc_ref = col.document(self._doc_id(key))
-                snap = doc_ref.get()
-                if not getattr(snap, "exists", False):
-                    return None
-                data = snap.to_dict() or {}
-                doc_ref.delete()
+                client = self._active_client()
+                tx_factory = getattr(client, "transaction", None)
+                if callable(tx_factory):
+                    from google.cloud import firestore  # noqa: PLC0415
+
+                    @firestore.transactional
+                    def _pop_in_txn(transaction: Any) -> dict[str, Any] | None:
+                        snap = doc_ref.get(transaction=transaction)
+                        if not getattr(snap, "exists", False):
+                            return None
+                        data = snap.to_dict() or {}
+                        transaction.delete(doc_ref)
+                        return data
+
+                    data = _pop_in_txn(tx_factory())
+                    if data is None:
+                        return None
+                else:
+                    snap = doc_ref.get()
+                    if not getattr(snap, "exists", False):
+                        return None
+                    data = snap.to_dict() or {}
+                    doc_ref.delete()
                 now_wall = self._now_wall()
                 if self._is_expired(data, now_wall):
                     return None
@@ -366,6 +390,21 @@ class FirestoreTTLStore:
                 )
                 return local_val
         return local_val
+
+    async def aget(self, key: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.get, key)
+
+    async def aset(self, key: str, value: Mapping[str, Any], *, ttl_s: float | None = None) -> None:
+        await asyncio.to_thread(self.set, key, value, ttl_s=ttl_s)
+
+    async def apop(self, key: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.pop, key)
+
+    async def adelete(self, key: str) -> bool:
+        return await asyncio.to_thread(self.delete, key)
+
+    async def alist_values(self, *, limit: int = 100) -> list[tuple[str, dict[str, Any]]]:
+        return await asyncio.to_thread(self.list_values, limit=limit)
 
     def delete(self, key: str) -> bool:
         removed = self._fallback.delete(key)

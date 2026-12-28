@@ -1415,7 +1415,7 @@ class TestFlutterA2uiTransformAndLivePairing:
             auth_allow_insecure_dev_tokens=False,
         )
 
-        # Allowed email passes in production
+        # Unset or placeholder-only allowlist MUST fail closed in production
         with patch(
             "app.firebase.auth._verify_with_admin_sdk",
             new=AsyncMock(
@@ -1426,8 +1426,31 @@ class TestFlutterA2uiTransformAndLivePairing:
                 }
             ),
         ):
-            user = asyncio.run(verify_bearer_token("fake-jwt", settings=prod_settings))
-            assert user.email == "maintainer@example.com"
+            with pytest.raises(AuthError) as exc_info:
+                asyncio.run(verify_bearer_token("fake-jwt", settings=prod_settings))
+            assert exc_info.value.status_code == 403
+
+        prod_configured = SimpleNamespace(
+            environment="production",
+            gcp_project="barogroove-project",
+            firebase_project_id="barogroove-project",
+            auth_allow_insecure_dev_tokens=False,
+            allowed_iam_users="operator@barogroove.test",
+        )
+
+        # Allowed email passes in production when explicitly configured
+        with patch(
+            "app.firebase.auth._verify_with_admin_sdk",
+            new=AsyncMock(
+                return_value={
+                    "user_id": "u123",
+                    "email": "operator@barogroove.test",
+                    "name": "Operator",
+                }
+            ),
+        ):
+            user = asyncio.run(verify_bearer_token("fake-jwt", settings=prod_configured))
+            assert user.email == "operator@barogroove.test"
 
         # Disallowed email raises 403 Forbidden in production
         with patch(
@@ -1441,5 +1464,5 @@ class TestFlutterA2uiTransformAndLivePairing:
             ),
         ):
             with pytest.raises(AuthError) as exc_info:
-                asyncio.run(verify_bearer_token("fake-jwt", settings=prod_settings))
+                asyncio.run(verify_bearer_token("fake-jwt", settings=prod_configured))
             assert exc_info.value.status_code == 403

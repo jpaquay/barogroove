@@ -49,13 +49,16 @@ export function resolveA2uiValue(
   return raw;
 }
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function lookupPath(root: Record<string, unknown>, path: string): unknown {
   const clean = path.replace(/^\/+/, '');
   if (!clean) return root;
   const parts = clean.split('/');
   let cur: unknown = root;
   for (const part of parts) {
-    if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+    if (FORBIDDEN_KEYS.has(part)) return undefined;
+    if (cur && typeof cur === 'object' && !Array.isArray(cur) && Object.hasOwn(cur, part)) {
       cur = (cur as Record<string, unknown>)[part];
     } else {
       return undefined;
@@ -120,10 +123,13 @@ export function parseA2uiEnvelopes(envelopes: A2uiEnvelope[]): {
         }
       } else {
         const parts = p.split('/');
+        if (parts.some((seg) => !seg || FORBIDDEN_KEYS.has(seg))) {
+          continue;
+        }
         let cursor: Record<string, unknown> = dataModel;
         for (let i = 0; i < parts.length - 1; i += 1) {
           const seg = parts[i];
-          if (!cursor[seg] || typeof cursor[seg] !== 'object') {
+          if (!Object.hasOwn(cursor, seg) || !cursor[seg] || typeof cursor[seg] !== 'object') {
             cursor[seg] = {};
           }
           cursor = cursor[seg] as Record<string, unknown>;

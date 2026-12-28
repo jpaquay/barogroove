@@ -587,11 +587,16 @@ class PlaylistForge:
         if self._oracle is None:
             ledger.note("taste", "no oracle configured; theme-only")
             return TasteVector.empty()
+        oracle_ledger = getattr(self._oracle, "ledger", None)
+        before_entries = len(oracle_ledger.entries) if oracle_ledger is not None else 0
         try:
             taste = await self._oracle.taste_vector(request.lastfm_user)
         except Exception as exc:  # noqa: BLE001
             ledger.note("taste", f"profile for '{request.lastfm_user}' unavailable ({exc})")
             return TasteVector.empty()
+        finally:
+            if oracle_ledger is not None and len(oracle_ledger.entries) > before_entries:
+                ledger.extend(oracle_ledger.entries[before_entries:])
         if not isinstance(taste, TasteVector):
             ledger.note("taste", "oracle returned a non-TasteVector; ignoring")
             return TasteVector.empty()
@@ -654,6 +659,8 @@ class PlaylistForge:
             effective_length * ENGINE_TUNING["pool_per_track"],
         )
         limit = int(min(configured, wanted))
+        oracle_ledger = getattr(self._oracle, "ledger", None)
+        before_entries = len(oracle_ledger.entries) if oracle_ledger is not None else 0
         try:
             return await gather_candidates(
                 oracle=self._oracle,
@@ -667,6 +674,9 @@ class PlaylistForge:
         except Exception as exc:  # noqa: BLE001 - gather is already defensive; belt and braces
             ledger.note("candidates", f"pool assembly failed ({exc})")
             return []
+        finally:
+            if oracle_ledger is not None and len(oracle_ledger.entries) > before_entries:
+                ledger.extend(oracle_ledger.entries[before_entries:])
 
     def _select(
         self,

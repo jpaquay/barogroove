@@ -1,3 +1,4 @@
+/// <reference types="node" />
 import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -46,8 +47,9 @@ describe('main boot mount', () => {
     expect(indexHtml).toContain('Brussels');
     expect(indexHtml).toContain('href="/src/styles/boot.css"');
     expect(indexHtml).not.toMatch(/<style\b/i);
+    expect(indexHtml).toContain('rel="preload"');
     expect(bootCss).toContain('prefers-color-scheme: light');
     expect(bootCss).toContain('prefers-reduced-motion: reduce');
-    expect(swJs).toContain("CACHE_PREFIX + 'v15'");
+    expect(swJs).toContain("CACHE_PREFIX + 'v16'");
   });
 });

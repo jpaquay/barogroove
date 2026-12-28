@@ -27,6 +27,7 @@ from ..config import Settings, get_settings
 from ..contracts import Coordinates, WeatherObservation, WeatherWindow
 from ..errors import DegradationLedger
 from ..gcp_auth import get_gcp_adc_headers
+from ..http import get_client
 from .cache import WeatherWindowCache
 from .extract import daylight_seconds_for
 from .open_meteo import OpenMeteoSource
@@ -115,84 +116,91 @@ class GoogleWeatherSource:
         if bool(getattr(self._settings, "weather_offline", False)):
             return await self._fallback.window(coords, ref_time)
 
-        cached = await self._cache.get(coords, ref_time)
-        if cached is not None:
-            return cached
-        headers = await asyncio.to_thread(self._get_adc_headers)
-        if not headers:
-            return await self._fallback.window(coords, ref_time)
+        async def _fetch_window() -> WeatherWindow:
+            headers = await asyncio.to_thread(self._get_adc_headers)
+            if not headers:
+                return await self._fallback.window(coords, ref_time)
 
-        params_cur = {
-            "location.latitude": f"{coords.latitude:.4f}",
-            "location.longitude": f"{coords.longitude:.4f}",
-        }
-        params_hist = {
-            "location.latitude": f"{coords.latitude:.4f}",
-            "location.longitude": f"{coords.longitude:.4f}",
-            "hours": "24",
-        }
+            params_cur = {
+                "location.latitude": f"{coords.latitude:.4f}",
+                "location.longitude": f"{coords.longitude:.4f}",
+            }
+            params_hist = {
+                "location.latitude": f"{coords.latitude:.4f}",
+                "location.longitude": f"{coords.longitude:.4f}",
+                "hours": "24",
+            }
 
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            try:
+                client = await get_client(self._settings)
                 cur_resp, hist_resp = await asyncio.gather(
                     client.get(_CURRENT_URL, params=params_cur, headers=headers),
                     client.get(_HISTORY_URL, params=params_hist, headers=headers),
                 )
 
-            if cur_resp.status_code != 200:
-                logger.warning(
-                    "Google Weather currentConditions returned %s: %s",
-                    cur_resp.status_code,
-                    cur_resp.text[:200],
-                )
-                return await self._fallback.window(coords, ref_time)
+                if cur_resp.status_code != 200:
+                    logger.warning(
+                        "Google Weather currentConditions returned %s: %s",
+                        cur_resp.status_code,
+                        cur_resp.text[:200],
+                    )
+                    return await self._fallback.window(coords, ref_time)
 
-            cur_data = cur_resp.json()
-            now_ts = _parse_iso(cur_data.get("currentTime")) or ref_time
-            now_obs = _obs_from_google_payload(cur_data, now_ts)
+                cur_data = cur_resp.json()
+                now_ts = _parse_iso(cur_data.get("currentTime")) or ref_time
+                now_obs = _obs_from_google_payload(cur_data, now_ts)
 
-            google_history: list[WeatherObservation] = []
-            if hist_resp.status_code == 200:
-                hist_data = hist_resp.json()
-                for row in hist_data.get("historyHours", []):
-                    ts = _parse_iso(row.get("interval", {}).get("startTime"))
-                    if ts is not None:
-                        google_history.append(_obs_from_google_payload(row, ts))
+                google_history: list[WeatherObservation] = []
+                if hist_resp.status_code == 200:
+                    hist_data = hist_resp.json()
+                    for row in hist_data.get("historyHours", []):
+                        ts = _parse_iso(row.get("interval", {}).get("startTime"))
+                        if ts is not None:
+                            google_history.append(_obs_from_google_payload(row, ts))
 
-            # Optionally enrich older (>24h) baseline history from OpenMeteo for 7-day z-scores
-            merged_by_hour: dict[int, WeatherObservation] = {}
-            try:
-                om_win = await self._fallback.window(coords, ref_time)
-                for obs in om_win.history:
+                # Only enrich older (>24h) baseline history from Open-Meteo when
+                # Google Weather returned fewer than 24 hourly points.
+                merged_by_hour: dict[int, WeatherObservation] = {}
+                if len(google_history) < 24:
+                    try:
+                        om_win = await self._fallback.window(coords, ref_time)
+                        for obs in om_win.history:
+                            hour_key = int(obs.time.timestamp() // 3600)
+                            merged_by_hour[hour_key] = obs
+                    except Exception:
+                        pass
+
+                for obs in google_history:
                     hour_key = int(obs.time.timestamp() // 3600)
                     merged_by_hour[hour_key] = obs
-            except Exception:
-                pass
 
-            for obs in google_history:
-                hour_key = int(obs.time.timestamp() // 3600)
-                merged_by_hour[hour_key] = obs
+                now_key = int(now_obs.time.timestamp() // 3600)
+                merged_by_hour[now_key] = now_obs
 
-            now_key = int(now_obs.time.timestamp() // 3600)
-            merged_by_hour[now_key] = now_obs
+                history_sorted = sorted(merged_by_hour.values(), key=lambda o: o.time)
 
-            history_sorted = sorted(merged_by_hour.values(), key=lambda o: o.time)
+                daylight_today = daylight_seconds_for(coords.latitude, ref_time)
+                daylight_yest = daylight_seconds_for(coords.latitude, ref_time - timedelta(days=1))
 
-            daylight_today = daylight_seconds_for(coords.latitude, ref_time)
-            daylight_yest = daylight_seconds_for(coords.latitude, ref_time - timedelta(days=1))
+                win = WeatherWindow(
+                    coordinates=coords,
+                    generated_at=datetime.now(UTC),
+                    now=now_obs,
+                    history=history_sorted,
+                    daylight_seconds=daylight_today,
+                    daylight_seconds_yesterday=daylight_yest,
+                    stale=False,
+                    source="google-weather",
+                )
+                await self._cache.set(coords, win, ref_time)
+                return win
+            except Exception as exc:
+                logger.warning("Google Weather lookup failed (%s); falling back to Open-Meteo", exc)
+                return await self._fallback.window(coords, ref_time)
 
-            win = WeatherWindow(
-                coordinates=coords,
-                generated_at=datetime.now(UTC),
-                now=now_obs,
-                history=history_sorted,
-                daylight_seconds=daylight_today,
-                daylight_seconds_yesterday=daylight_yest,
-                stale=False,
-                source="google-weather",
-            )
-            await self._cache.set(coords, win, ref_time)
-            return win
-        except Exception as exc:
-            logger.warning("Google Weather lookup failed (%s); falling back to Open-Meteo", exc)
-            return await self._fallback.window(coords, ref_time)
+        return await self._cache.get_or_fetch(
+            coords,
+            ref_time,
+            _fetch_window,
+            namespace="google_weather",
+        )

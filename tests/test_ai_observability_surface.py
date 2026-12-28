@@ -663,11 +663,11 @@ def test_r3_dislike_does_not_trigger_positive_like_and_canonical_landmark_id_pre
     uid = "verify_user_r3_regression"
     r1 = client.post(
         "/api/advisor/live",
+        headers={"Authorization": f"Bearer dev:{uid}"},
         json={
             "prompt": "I dislike harsh noise at wall_poetry_reykjavik",
             "current_geocache_id": "wall_poetry_reykjavik",
             "auto_forge": False,
-            "user_id": uid,
         },
     )
     assert r1.status_code == 200
@@ -690,12 +690,12 @@ def test_r3_dislike_does_not_trigger_positive_like_and_canonical_landmark_id_pre
     # Trigger subsequent turn and inspect TrajectoryRecord.system_instruction
     r2 = client.post(
         "/api/advisor/live",
+        headers={"Authorization": f"Bearer dev:{uid}"},
         json={
             "prompt": "What music would you recommend next?",
             "session_id": session_id,
             "conversation_id": conversation_id,
             "auto_forge": False,
-            "user_id": uid,
         },
     )
     assert r2.status_code == 200

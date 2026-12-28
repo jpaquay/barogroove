@@ -2,7 +2,7 @@
   import { bgStore } from '../../lib/stores.svelte';
 </script>
 
-<section class="panel pad-card" aria-label="Theme and Genre Corridor Pad">
+<section class="panel pad-card" aria-label={bgStore.t.themePadSectionLabel}>
   <div class="pad-header">
     <span class="mono section-title">THEME LENS</span>
     <span class="mono suggest-note">SKY SUGGESTS: {bgStore.suggestedThemeId.replaceAll('_', ' ').toUpperCase()}</span>
@@ -16,6 +16,7 @@
         type="button"
         class="theme-pad interactive-lift"
         class:active
+        aria-pressed={active}
         data-pad-theme={theme.id}
         onclick={() => {
           bgStore.setSelectedTheme(theme.id);
@@ -44,6 +45,7 @@
           type="button"
           class="corridor-pill"
           class:active={bgStore.selectedGenreId === g.id}
+          aria-pressed={bgStore.selectedGenreId === g.id}
           onclick={() => {
             bgStore.selectedGenreId = g.id;
             void bgStore.runSimulateNow();
@@ -175,9 +177,10 @@
     gap: 6px;
   }
   .corridor-pill {
+    min-height: 30px;
     padding: 5px 10px;
     border-radius: var(--radius-pill);
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-sunken);
     color: var(--ink-secondary);
     font-size: 12px;

@@ -2,7 +2,7 @@
   import { bgStore } from '../../lib/stores.svelte';
 </script>
 
-<section class="panel geocache-card" aria-label="Street-Art Geo-Cache Landmark">
+<section class="panel geocache-card" aria-label={bgStore.t.geocacheSectionLabel}>
   <div class="top-row">
     <div class="loc-meta">
       <span class="mono label">WORLD STREET-ART GEO-CACHE</span>
@@ -27,7 +27,7 @@
 
   <div class="controls-row">
     <select
-      aria-label="Select Street-Art Landmark"
+      aria-label={bgStore.t.geocacheSelectLabel}
       class="geo-select"
       value={bgStore.geocache?.id || ''}
       onchange={(e) => {
@@ -114,10 +114,10 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    min-height: 36px;
+    min-height: 40px;
     padding: 0 10px;
     border-radius: 8px;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-sunken);
     color: var(--ink-primary);
     font-size: 13px;

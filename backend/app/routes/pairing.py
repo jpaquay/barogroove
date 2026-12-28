@@ -156,50 +156,75 @@ class _PendingPairing:
         return f"_PendingPairing(provider={self.provider!r}, verifier=<redacted>)"
 
 
+def _derive_fernet_subkey(ikm: bytes, *, info: bytes) -> bytes:
+    """Derive a domain-separated 32-byte Fernet key using HKDF-SHA256."""
+    import base64
+
+    from cryptography.hazmat.primitives import hashes  # noqa: PLC0415
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF  # noqa: PLC0415
+
+    derived = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=b"barogroove-state-kdf-v1",
+        info=info,
+    ).derive(ikm)
+    return base64.urlsafe_b64encode(derived)
+
+
 def _get_state_fernet() -> Any | None:
     """Return a Fernet cipher for sealing stateless ``bg1.<fernet>`` OAuth state tokens.
 
-    Uses an explicit ``oauth_state_secret`` / ``BG_OAUTH_STATE_SECRET`` (or
-    ``token_encryption_key``) when configured. When no explicit secret is
-    configured, generates and caches an ephemeral per-process 32-byte CSPRNG
-    secret via ``secrets.token_bytes(32)``. Never falls back to
-    ``firebase_project_id`` or a static literal string.
+    Uses ``oauth_state_secret`` / ``BG_OAUTH_STATE_SECRET`` directly when
+    configured. When falling back to ``token_encryption_key``, derives a
+    domain-separated HKDF subkey (``info=b"oauth-state"``) so OAuth state
+    sealing never shares the exact raw key material with token-vault encryption.
+    When neither secret is configured, derives from an ephemeral per-process
+    32-byte CSPRNG secret via ``secrets.token_bytes(32)``.
     """
     global _EPHEMERAL_STATE_SECRET
     try:
-        import base64
-        import hashlib
         import os
 
         from cryptography.fernet import Fernet  # noqa: PLC0415
 
         settings = get_settings()
-        raw_key = str(
+        explicit_state_secret = str(
             getattr(settings, "oauth_state_secret", "")
             or os.environ.get("BG_OAUTH_STATE_SECRET", "")
-            or getattr(settings, "token_encryption_key", "")
             or ""
         ).strip()
-        if raw_key:
+        if explicit_state_secret:
             try:
                 from ..config import resolve_secret  # noqa: PLC0415
 
-                resolved = resolve_secret(raw_key, settings)
+                resolved = resolve_secret(explicit_state_secret, settings)
                 if resolved:
-                    raw_key = str(resolved).strip()
+                    explicit_state_secret = str(resolved).strip()
             except Exception:
                 pass
-        if raw_key:
+        if explicit_state_secret:
             try:
-                return Fernet(raw_key.encode("utf-8"))
+                return Fernet(explicit_state_secret.encode("utf-8"))
             except Exception:
-                derived = base64.urlsafe_b64encode(hashlib.sha256(raw_key.encode("utf-8")).digest())
-                return Fernet(derived)
+                return Fernet(_derive_fernet_subkey(explicit_state_secret.encode("utf-8"), info=b"oauth-state"))
+
+        shared_key = str(getattr(settings, "token_encryption_key", "") or "").strip()
+        if shared_key:
+            try:
+                from ..config import resolve_secret  # noqa: PLC0415
+
+                resolved = resolve_secret(shared_key, settings)
+                if resolved:
+                    shared_key = str(resolved).strip()
+            except Exception:
+                pass
+        if shared_key:
+            return Fernet(_derive_fernet_subkey(shared_key.encode("utf-8"), info=b"oauth-state"))
 
         if _EPHEMERAL_STATE_SECRET is None:
             _EPHEMERAL_STATE_SECRET = secrets.token_bytes(32)
-        derived = base64.urlsafe_b64encode(hashlib.sha256(_EPHEMERAL_STATE_SECRET).digest())
-        return Fernet(derived)
+        return Fernet(_derive_fernet_subkey(_EPHEMERAL_STATE_SECRET, info=b"oauth-state"))
     except Exception:
         return None
 

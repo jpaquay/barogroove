@@ -29,9 +29,29 @@
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const motionQuery =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+    let reduceMotion = Boolean(motionQuery?.matches);
     let raf = 0;
+    let resizeRaf = 0;
     let t = 0;
+    let viewW = window.innerWidth;
+    let viewH = window.innerHeight;
+    let currentDpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    // Offscreen aura cache avoids re-allocating 2 radial gradients + filling viewport every frame.
+    let auraCanvas: HTMLCanvasElement | null = null;
+    let auraCtx: CanvasRenderingContext2D | null = null;
+    let auraKey = '';
+    try {
+      auraCanvas = document.createElement('canvas');
+      auraCtx = auraCanvas.getContext('2d');
+    } catch {
+      auraCanvas = null;
+      auraCtx = null;
+    }
 
     const particles = Array.from({ length: 42 }, (_, i) => ({
       x: (i * 0.6180339887) % 1,
@@ -40,32 +60,58 @@
       len: 10 + (i % 7) * 4,
     }));
 
-    function resize() {
-      if (!canvas) return;
+    function applySize() {
+      if (!canvas || !ctx) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.floor(window.innerWidth * dpr);
-      canvas.height = Math.floor(window.innerHeight * dpr);
-      ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const nextW = window.innerWidth;
+      const nextH = window.innerHeight;
+      const pixelW = Math.floor(nextW * dpr);
+      const pixelH = Math.floor(nextH * dpr);
+      if (canvas.width !== pixelW || canvas.height !== pixelH || currentDpr !== dpr) {
+        viewW = nextW;
+        viewH = nextH;
+        currentDpr = dpr;
+        canvas.width = pixelW;
+        canvas.height = pixelH;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        auraKey = '';
+      }
     }
-    resize();
-    window.addEventListener('resize', resize);
 
-    function draw() {
-      if (!ctx || !canvas) return;
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      ctx.clearRect(0, 0, w, h);
+    function scheduleResize() {
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        applySize();
+        if (reduceMotion) draw();
+      });
+    }
 
-      const trend = sky.pressure_trend_6h ?? 0;
-      const sun = sky.sun_elevation ?? 0.2;
-      const golden = sky.golden_hour_proximity ?? 0;
-      const gust = sky.gust_variance ?? 0.2;
-      const cloud = sky.cloud_depth ?? 0.5;
-      const precip = sky.precip_intensity ?? 0;
+    applySize();
+    window.addEventListener('resize', scheduleResize, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => scheduleResize());
+      ro.observe(canvas);
+    }
+
+    function ensureAuraCache(w: number, h: number, sun: number, golden: number): boolean {
+      if (!auraCanvas || !auraCtx) return false;
+      const nextKey = `${w}x${h}@${currentDpr}|${themeId}|${palette}|${sun.toFixed(2)}|${golden.toFixed(2)}`;
+      if (nextKey === auraKey) return true;
+      auraKey = nextKey;
+
+      const pw = Math.max(1, Math.floor(w * currentDpr));
+      const ph = Math.max(1, Math.floor(h * currentDpr));
+      if (auraCanvas.width !== pw || auraCanvas.height !== ph) {
+        auraCanvas.width = pw;
+        auraCanvas.height = ph;
+      }
+      auraCtx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+      auraCtx.clearRect(0, 0, w, h);
+
       const [c1, c2] = THEME_AURORA[themeId] ?? THEME_AURORA.petrichor;
-
-      // Dual-radial chromatic atmospheric aura inspired by agentic-platform Helium/Volt meshes
-      const auraA = ctx.createRadialGradient(
+      const auraA = auraCtx.createRadialGradient(
         w * (0.22 + golden * 0.32),
         h * (0.14 + (1 - Math.max(-0.5, sun)) * 0.18),
         16,
@@ -76,10 +122,10 @@
       auraA.addColorStop(0, c1);
       auraA.addColorStop(0.55, c2);
       auraA.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = auraA;
-      ctx.fillRect(0, 0, w, h);
+      auraCtx.fillStyle = auraA;
+      auraCtx.fillRect(0, 0, w, h);
 
-      const auraB = ctx.createRadialGradient(
+      const auraB = auraCtx.createRadialGradient(
         w * 0.85,
         h * 0.78,
         12,
@@ -96,8 +142,42 @@
             : 'rgba(71, 77, 255, 0.12)'
       );
       auraB.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = auraB;
-      ctx.fillRect(0, 0, w, h);
+      auraCtx.fillStyle = auraB;
+      auraCtx.fillRect(0, 0, w, h);
+      return true;
+    }
+
+    function draw() {
+      if (!ctx || !canvas) return;
+      const w = viewW;
+      const h = viewH;
+      ctx.clearRect(0, 0, w, h);
+
+      const trend = sky.pressure_trend_6h ?? 0;
+      const sun = sky.sun_elevation ?? 0.2;
+      const golden = sky.golden_hour_proximity ?? 0;
+      const gust = sky.gust_variance ?? 0.2;
+      const cloud = sky.cloud_depth ?? 0.5;
+      const precip = sky.precip_intensity ?? 0;
+
+      if (ensureAuraCache(w, h, sun, golden) && auraCanvas) {
+        ctx.drawImage(auraCanvas, 0, 0, w, h);
+      } else {
+        const [c1, c2] = THEME_AURORA[themeId] ?? THEME_AURORA.petrichor;
+        const auraA = ctx.createRadialGradient(
+          w * (0.22 + golden * 0.32),
+          h * (0.14 + (1 - Math.max(-0.5, sun)) * 0.18),
+          16,
+          w * 0.45,
+          h * 0.32,
+          Math.max(w, h) * 0.72
+        );
+        auraA.addColorStop(0, c1);
+        auraA.addColorStop(0.55, c2);
+        auraA.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = auraA;
+        ctx.fillRect(0, 0, w, h);
+      }
 
       // Isobar contour lines driven by pressure trend + gust speed
       const lineCount = 6;
@@ -144,20 +224,31 @@
 
     draw();
 
-    const onVisibility = () => {
+    const syncMotionAndVisibility = () => {
+      cancelAnimationFrame(raf);
+      raf = 0;
       if (!document.hidden && !reduceMotion) {
-        cancelAnimationFrame(raf);
         raf = requestAnimationFrame(draw);
-      } else {
-        cancelAnimationFrame(raf);
+      } else if (reduceMotion) {
+        draw();
       }
     };
-    document.addEventListener('visibilitychange', onVisibility);
+
+    const onMotionChange = (ev: MediaQueryListEvent) => {
+      reduceMotion = ev.matches;
+      syncMotionAndVisibility();
+    };
+
+    document.addEventListener('visibilitychange', syncMotionAndVisibility);
+    motionQuery?.addEventListener?.('change', onMotionChange);
 
     return () => {
       cancelAnimationFrame(raf);
-      window.removeEventListener('resize', resize);
-      document.removeEventListener('visibilitychange', onVisibility);
+      cancelAnimationFrame(resizeRaf);
+      ro?.disconnect();
+      window.removeEventListener('resize', scheduleResize);
+      document.removeEventListener('visibilitychange', syncMotionAndVisibility);
+      motionQuery?.removeEventListener?.('change', onMotionChange);
     };
   });
 </script>

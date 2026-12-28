@@ -250,8 +250,12 @@ def test_security_and_mobile_pwa_cache_headers() -> None:
     assert r_health.status_code == 200
     assert r_health.headers.get("X-Content-Type-Options") == "nosniff"
     assert r_health.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
-    assert r_health.headers.get("X-Frame-Options") == "SAMEORIGIN"
+    assert r_health.headers.get("X-Frame-Options") == "DENY"
     assert "microphone=(self)" in (r_health.headers.get("Permissions-Policy") or "")
+    assert "max-age=31536000" in (r_health.headers.get("Strict-Transport-Security") or "")
+    assert r_health.headers.get("Cross-Origin-Resource-Policy") == "same-origin"
+    assert "default-src 'none'" in (r_health.headers.get("Content-Security-Policy") or "")
+    assert "no-store" in (r_health.headers.get("Cache-Control") or "")
 
     r_manifest = client.get("/manifest.json")
     assert "no-cache" in (r_manifest.headers.get("Cache-Control") or "")

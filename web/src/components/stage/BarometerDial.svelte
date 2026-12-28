@@ -99,6 +99,36 @@
     }
   }
 
+  const dialValueText = $derived.by(() => {
+    if (isHydrating) return 'Syncing Brussels barometric pressure';
+    const sign = hpaDelta >= 0 ? '+' : '';
+    const toneWord =
+      heroTone === 'FALLING' ? 'falling' : heroTone === 'RISING' ? 'rising' : 'steady';
+    return `${sign}${hpaDelta.toFixed(1)} hPa over 6 hours, ${toneWord}`;
+  });
+
+  function onDialKeyDown(e: KeyboardEvent) {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      bgStore.updatePressureTrend(trendNorm - 0.1);
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      bgStore.updatePressureTrend(trendNorm + 0.1);
+    } else if (e.key === 'PageDown') {
+      e.preventDefault();
+      bgStore.updatePressureTrend(trendNorm - 0.25);
+    } else if (e.key === 'PageUp') {
+      e.preventDefault();
+      bgStore.updatePressureTrend(trendNorm + 0.25);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      bgStore.updatePressureTrend(-1);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      bgStore.updatePressureTrend(1);
+    }
+  }
+
   const bipolarMetrics = $derived([
     { label: 'P vs Norm', val: bgStore.skySliders.pressure_norm_deviation ?? 0, unit: 'σ' },
     { label: 'T vs Norm', val: bgStore.skySliders.temp_norm_deviation ?? 0, unit: 'σ' },
@@ -128,13 +158,14 @@
   });
 </script>
 
-<section class="panel instrument-card" aria-label="Barometric Instrument">
+<section class="panel instrument-card" aria-label={bgStore.t.barometerSectionLabel}>
   <div class="card-head">
     <div class="head-left">
       <span
         class="led"
+        aria-hidden="true"
         style:color={isHydrating
-          ? 'var(--accent-teal)'
+          ? 'var(--accent-secondary)'
           : heroTone === 'FALLING'
             ? 'var(--accent-orange)'
             : heroTone === 'RISING'
@@ -183,22 +214,15 @@
       class="dial-svg"
       role="slider"
       tabindex="0"
-      aria-label="6-hour barometric pressure trend in hPa"
-      aria-valuemin={-10}
-      aria-valuemax={10}
+      aria-label={bgStore.t.barometerSliderLabel}
+      aria-valuemin={-13.2}
+      aria-valuemax={13.2}
       aria-valuenow={Number(hpaDelta.toFixed(1))}
+      aria-valuetext={dialValueText}
       onpointerdown={onPointerDown}
       onpointermove={onPointerMove}
       onpointerup={onPointerUp}
-      onkeydown={(e) => {
-        if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
-          e.preventDefault();
-          bgStore.updatePressureTrend(trendNorm - 0.1);
-        } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
-          e.preventDefault();
-          bgStore.updatePressureTrend(trendNorm + 0.1);
-        }
-      }}
+      onkeydown={onDialKeyDown}
     >
       <defs>
         <linearGradient id="baroArcGrad" x1="0%" y1="0%" x2="100%" y2="0%">
@@ -258,7 +282,7 @@
         max="1"
         step="0.02"
         value={trendNorm}
-        aria-label="Pressure trend scrubber"
+        aria-label={bgStore.t.barometerScrubberLabel}
         class="scrubber"
         oninput={(e) => bgStore.updatePressureTrend(Number((e.target as HTMLInputElement).value))}
       />
@@ -270,6 +294,7 @@
           type="button"
           class="chip-btn"
           class:active={bgStore.activeScenario === 'front_collapse'}
+          aria-pressed={bgStore.activeScenario === 'front_collapse'}
           onclick={() => bgStore.applyScenario('front_collapse')}
         >
           {bgStore.t.flipFalling}
@@ -278,6 +303,7 @@
           type="button"
           class="chip-btn"
           class:active={bgStore.activeScenario === 'ridge_building'}
+          aria-pressed={bgStore.activeScenario === 'ridge_building'}
           onclick={() => bgStore.applyScenario('ridge_building')}
         >
           {bgStore.t.flipRising}
@@ -286,6 +312,7 @@
           type="button"
           class="chip-btn"
           class:active={bgStore.activeScenario === 'flat_grey'}
+          aria-pressed={bgStore.activeScenario === 'flat_grey'}
           onclick={() => bgStore.applyScenario('flat_grey')}
         >
           {bgStore.t.flipSteady}
@@ -342,21 +369,27 @@
         <span class="mono tag">NEXT 6H FORECAST (LIVE)</span>
         <span class="forecast-note">{bgStore.forecast?.note || ''}</span>
       </div>
-      <svg viewBox="0 0 220 40" class="sparkline" aria-label="6-hour pressure trajectory">
+      <svg viewBox="0 0 220 40" class="sparkline" role="img" aria-label="6-hour pressure trajectory">
         <polyline fill="none" stroke="var(--accent-sky)" stroke-width="2" points={forecastPoints} />
       </svg>
     </div>
   {/if}
 
   <div class="timed-disclosure">
-    <button type="button" class="link-toggle mono" onclick={() => (showTimed = !showTimed)}>
-      {showTimed ? '▾' : '▸'} {bgStore.t.timedSet}
+    <button
+      type="button"
+      class="link-toggle mono"
+      aria-expanded={showTimed}
+      aria-controls="timed-set-controls"
+      onclick={() => (showTimed = !showTimed)}
+    >
+      <span aria-hidden="true">{showTimed ? '▾' : '▸'}</span> {bgStore.t.timedSet}
       {#if bgStore.durationMin}
         ({bgStore.durationMin}m{bgStore.frontEtaMin !== null ? ` · peak +${bgStore.frontEtaMin}m` : ''})
       {/if}
     </button>
     {#if showTimed}
-      <div class="timed-controls">
+      <div id="timed-set-controls" class="timed-controls">
         <label class="mono">
           DURATION ({bgStore.durationMin ?? 'AUTO'}m)
           <input
@@ -508,6 +541,7 @@
   }
   .scrubber {
     width: 100%;
+    min-height: 28px;
     accent-color: var(--accent-orange);
     cursor: pointer;
   }
@@ -522,10 +556,11 @@
     gap: 6px;
   }
   .chip-btn {
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-surface);
     color: var(--ink-secondary);
     border-radius: var(--radius-pill);
+    min-height: 30px;
     padding: 6px 11px;
     font-size: 12px;
     font-weight: 600;
@@ -642,9 +677,13 @@
     padding-top: 8px;
   }
   .link-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
     background: none;
     border: none;
-    padding: 4px 0;
+    padding: 4px 2px;
     color: var(--ink-secondary);
     font-size: 11px;
     font-weight: 600;

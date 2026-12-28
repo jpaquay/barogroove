@@ -22,7 +22,9 @@ export default defineConfig({
     cssCodeSplit: true,
     modulePreload: {
       resolveDependencies(_filename, deps) {
-        return deps.filter((d) => !/(AlmanacView|OpsTelemetryView|SettingsDrawer|firebase)/.test(d));
+        return deps.filter(
+          (d) => !/(AlmanacView|OpsTelemetryView|SettingsDrawer|DiscoverModal|firebase)/.test(d)
+        );
       },
     },
     rollupOptions: {

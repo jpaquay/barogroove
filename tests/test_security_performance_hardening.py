@@ -449,7 +449,11 @@ class TestProdAppSurfaceAndCloudBuildManifestRendering:
 
             health = client.get("/api/health")
             assert health.status_code == 200
-            assert health.json()["telemetry"] == {}
+            health_body = health.json()
+            assert set(health_body) == {"status", "service", "version", "region"}
+            assert health_body["status"] == "ok"
+            assert "telemetry" not in health_body
+            assert "capabilities" not in health_body
 
             cors_localhost = client.options(
                 "/api/health",
@@ -953,8 +957,10 @@ class TestWave1BSecurityAndTelemetryHardening:
     def test_configurable_iam_allowlist_from_settings(self) -> None:
         from backend.app.firebase.auth import ALLOWED_IAM_USERS, get_allowed_iam_users
 
-        default_set = get_allowed_iam_users(Settings(environment="prod", allowed_iam_users=""))
-        assert default_set == ALLOWED_IAM_USERS
+        # Prod with empty or placeholder allowlist fails closed
+        assert get_allowed_iam_users(Settings(environment="prod", allowed_iam_users="")) == frozenset()
+        # Local preserves built-in placeholder fallback
+        assert get_allowed_iam_users(Settings(environment="local", allowed_iam_users="")) == ALLOWED_IAM_USERS
 
         custom_set = get_allowed_iam_users(
             Settings(
@@ -992,13 +998,21 @@ class TestWave1BSecurityAndTelemetryHardening:
             # Unprotected route (/healthz) is not rate-limited
             assert client.get("/healthz").status_code == 200
 
-            # Different bearer token gets its own bucket
-            r_other = client.get(
+            # Unverified bearer token does NOT bypass IP rate-limit bucket
+            r_unverified = client.get(
                 "/api/sky/vector",
                 params={"lat": 50.85, "lon": 4.35},
                 headers={"Authorization": "Bearer distinct-user-token"},
             )
-            assert r_other.status_code == 200
+            assert r_unverified.status_code == 429
+
+            # Distinct rightmost X-Forwarded-For IP gets its own bucket
+            r_other_ip = client.get(
+                "/api/sky/vector",
+                params={"lat": 50.85, "lon": 4.35},
+                headers={"X-Forwarded-For": "10.0.0.1, 198.51.100.77"},
+            )
+            assert r_other_ip.status_code == 200
 
 
 class TestSurfacesActionDictEnvelope:

@@ -17,6 +17,7 @@ the whole product is single-node. Swapping this for Redis later means reimplemen
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
@@ -109,8 +110,53 @@ class WeatherWindowCache:
         self._max_entries = max(1, int(max_entries))
         self._fresh: dict[str, _Entry] = {}
         self._last_good: dict[str, _Entry] = {}
+        self._inflight: dict[str, asyncio.Future[WeatherWindow]] = {}
         self._counters = _Counters()
         self._lock = asyncio.Lock()
+
+    async def get_or_fetch(
+        self,
+        coords: Coordinates,
+        at: datetime | None,
+        fetcher: Callable[[], Awaitable[WeatherWindow]],
+        *,
+        namespace: str = "default",
+    ) -> WeatherWindow:
+        """Coalesce concurrent cache misses onto one in-flight upstream fetch."""
+        cached = await self.get(coords, at)
+        if cached is not None:
+            return cached
+
+        sf_key = f"{namespace}:{cache_key(coords, at)}"
+        async with self._lock:
+            existing_fut = self._inflight.get(sf_key)
+            if existing_fut is not None and not existing_fut.done():
+                fut = existing_fut
+                is_owner = False
+            else:
+                fut = asyncio.get_running_loop().create_future()
+                self._inflight[sf_key] = fut
+                is_owner = True
+
+        if not is_owner:
+            return await asyncio.shield(fut)
+
+        try:
+            result = await fetcher()
+        except BaseException as exc:
+            async with self._lock:
+                if self._inflight.get(sf_key) is fut:
+                    self._inflight.pop(sf_key, None)
+            if not fut.done():
+                fut.set_exception(exc)
+            raise
+        else:
+            async with self._lock:
+                if self._inflight.get(sf_key) is fut:
+                    self._inflight.pop(sf_key, None)
+            if not fut.done():
+                fut.set_result(result)
+            return result
 
     # -- reads ---------------------------------------------------------------
 

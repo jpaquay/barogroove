@@ -109,6 +109,7 @@ class ClientStats:
 
 _STATS = ClientStats()
 _CLIENT: httpx.AsyncClient | None = None
+_CLIENT_FACTORY: Any = None
 _LOCK = asyncio.Lock()
 
 
@@ -118,27 +119,33 @@ def stats() -> ClientStats:
 
 async def get_client(settings: Settings | None = None) -> httpx.AsyncClient:
     """Lazily create the shared client. One connection pool for the process."""
-    global _CLIENT
-    if _CLIENT is not None and not _CLIENT.is_closed:
+    global _CLIENT, _CLIENT_FACTORY
+    current_factory = httpx.AsyncClient
+    if _CLIENT is not None and _CLIENT_FACTORY is current_factory and not getattr(_CLIENT, "is_closed", False):
         return _CLIENT
     async with _LOCK:
-        if _CLIENT is None or _CLIENT.is_closed:
+        current_factory = httpx.AsyncClient
+        if _CLIENT is None or _CLIENT_FACTORY is not current_factory or getattr(_CLIENT, "is_closed", False):
             s = settings or get_settings()
-            _CLIENT = httpx.AsyncClient(
+            _CLIENT = current_factory(
                 timeout=httpx.Timeout(s.http_timeout_s, connect=s.http_connect_timeout_s),
                 follow_redirects=True,
                 headers={"User-Agent": "barogroove/1.0 (+https://bg.netdev.be)"},
                 limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
             )
+            _CLIENT_FACTORY = current_factory
     return _CLIENT
 
 
 async def close_client() -> None:
     """Shut the pool down on app teardown."""
-    global _CLIENT
-    if _CLIENT is not None and not _CLIENT.is_closed:
-        await _CLIENT.aclose()
+    global _CLIENT, _CLIENT_FACTORY
+    if _CLIENT is not None and not getattr(_CLIENT, "is_closed", False):
+        aclose = getattr(_CLIENT, "aclose", None)
+        if callable(aclose):
+            await aclose()
     _CLIENT = None
+    _CLIENT_FACTORY = None
 
 
 def reset_client() -> None:
@@ -155,9 +162,13 @@ def reset_client() -> None:
     close it eagerly and swallow whatever the teardown throws — by this point
     the client is being discarded anyway, and a noisy shutdown is not a failure.
     """
-    global _CLIENT
+    global _CLIENT, _CLIENT_FACTORY
     client, _CLIENT = _CLIENT, None
-    if client is None or client.is_closed:
+    _CLIENT_FACTORY = None
+    if client is None or getattr(client, "is_closed", False):
+        return
+    aclose = getattr(client, "aclose", None)
+    if not callable(aclose):
         return
     with contextlib.suppress(Exception):  # pragma: no cover - best-effort teardown
         asyncio.run(client.aclose())
@@ -269,6 +280,12 @@ async def request_json(
 
         if resp.status_code in DEPRECATED_STATUS:
             _STATS.failures += 1
+            log.warning(
+                "%s HTTP %d on %s — endpoint retired or forbidden; not retrying",
+                service,
+                resp.status_code,
+                resp.request.url.path,
+            )
             raise UpstreamError(
                 service,
                 f"{resp.status_code} on {resp.request.url.path} — endpoint retired or forbidden; "

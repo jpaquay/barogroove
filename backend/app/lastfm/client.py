@@ -26,6 +26,9 @@ uniformly. This module never constructs an ``httpx`` client of its own.
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
+import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any, Final, Literal
 
@@ -51,6 +54,8 @@ __all__ = [
 ]
 
 SERVICE: Final[str] = "lastfm"
+CIRCUIT_BREAKER_TTL_S: Final[float] = 300.0
+logger = logging.getLogger("barogroove.lastfm")
 
 #: The ``period`` values ``user.getTopArtists`` / ``user.getTopTracks`` accept.
 LastfmPeriod = Literal["overall", "7day", "1month", "3month", "6month", "12month"]
@@ -453,6 +458,28 @@ class LastfmClient:
         self._settings = settings or get_settings()
         self._concurrency = max(1, concurrency)
         self._semaphore = asyncio.Semaphore(self._concurrency)
+        self._circuit_open_until: float = 0.0
+        self._circuit_reason: str = ""
+        self._circuit_lock = threading.Lock()
+
+    @property
+    def circuit_open(self) -> bool:
+        with self._circuit_lock:
+            return time.monotonic() < self._circuit_open_until
+
+    def _open_circuit(self, reason: str, *, ttl_s: float = CIRCUIT_BREAKER_TTL_S) -> None:
+        now = time.monotonic()
+        with self._circuit_lock:
+            was_open = now < self._circuit_open_until
+            self._circuit_open_until = now + max(1.0, float(ttl_s))
+            self._circuit_reason = reason
+        if not was_open:
+            logger.warning("Last.fm circuit breaker opened for %.0fs (%s)", ttl_s, reason)
+
+    def reset_circuit(self) -> None:
+        with self._circuit_lock:
+            self._circuit_open_until = 0.0
+            self._circuit_reason = ""
 
     # -- plumbing ---------------------------------------------------------
     @property
@@ -493,6 +520,12 @@ class LastfmClient:
         if not self._settings.lastfm_api_key:
             raise OracleUnavailable("last.fm: no API key configured")
 
+        with self._circuit_lock:
+            if time.monotonic() < self._circuit_open_until:
+                raise OracleUnavailable(
+                    f"last.fm {method}: circuit open ({self._circuit_reason})"
+                )
+
         params = self._params(method, **kwargs)
         try:
             async with self._semaphore:
@@ -503,7 +536,13 @@ class LastfmClient:
                     settings=self._settings,
                 )
         except UpstreamError as exc:
+            if exc.status in (401, 403):
+                self._open_circuit(f"HTTP {exc.status} on {method}")
             raise OracleUnavailable(f"last.fm {method}: {exc}") from exc
+        if isinstance(payload, dict) and "error" in payload:
+            err_code = as_int(payload.get("error")) or 0
+            if err_code in FATAL_ERROR_CODES:
+                self._open_circuit(f"Last.fm fatal error {err_code} on {method}")
         return _raise_for_lastfm_error(payload, method=method)
 
     @staticmethod

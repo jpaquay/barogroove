@@ -1257,15 +1257,18 @@ class _MCPTransport:
 
 
 def _attach_transport(app: FastAPI, transport: _MCPTransport) -> str:
-    """Register the exact-path ``/mcp`` route on the host router.
+    """Register exact-path ``/mcp`` and ``/mcp/`` routes on the host router.
 
-    ``methods`` is left unset so the route matches POST (requests), GET (the SSE stream)
-    and DELETE (session teardown) alike - the streamable-HTTP transport uses all three
-    and decides for itself which are acceptable.
+    Both forms are mounted explicitly so disabling FastAPI ``redirect_slashes``
+    never breaks trailing-slash clients or triggers a 307 to an internal host.
+    ``methods`` is left unset so the route matches POST (requests), GET (the SSE
+    stream) and DELETE (session teardown) alike - the streamable-HTTP transport
+    uses all three and decides for itself which are acceptable.
     """
     from starlette.routing import Route
 
     app.router.routes.append(Route(MCP_MOUNT_PATH, endpoint=transport, name="mcp"))
+    app.router.routes.append(Route(f"{MCP_MOUNT_PATH}/", endpoint=transport, name="mcp_slash"))
     return f"exact-path route at {MCP_MOUNT_PATH}"
 
 

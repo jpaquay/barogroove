@@ -1,4 +1,22 @@
 import { api, type AudioPreviewResponse, type ScoredTrack } from '../api';
+import {
+  sanitizeArtworkUrl,
+  sanitizeAudioPreviewUrl,
+  sanitizeSpotifyEmbedUrl,
+} from '../urlSafety';
+
+function safeSpotifyEmbedFromTrack(
+  spotifyUri?: string | null,
+  rawEmbedUrl?: string | null
+): string | null {
+  const safeDirect = sanitizeSpotifyEmbedUrl(rawEmbedUrl);
+  if (safeDirect) return safeDirect;
+  if (spotifyUri?.startsWith('spotify:track:')) {
+    const id = spotifyUri.slice('spotify:track:'.length);
+    return sanitizeSpotifyEmbedUrl(`https://open.spotify.com/embed/track/${id}`);
+  }
+  return null;
+}
 
 export interface PlayerSnapshot {
   index: number;
@@ -77,21 +95,22 @@ class PreviewAudioEngine {
     return el;
   }
 
-  setPlaylist(tracks: ScoredTrack[]): void {
+  setPlaylist(tracks: ScoredTrack[], opts: { preload?: boolean } = {}): void {
     this.tracks = tracks;
     this.pause();
     this.state.index = 0;
     this.state.progress = 0;
     this.state.currentTimeSec = 0;
     this.state.error = null;
-    if (tracks.length > 0) {
+    this.state.previewUrl = null;
+    this.state.artworkUrl = null;
+    this.state.previewSource = 'none';
+    if (tracks.length > 0 && opts.preload === true) {
       void this.selectTrack(0, false);
     } else {
-      this.state.previewUrl = null;
-      this.state.artworkUrl = null;
-      this.state.previewSource = 'none';
-      this.state.spotifyUri = null;
-      this.state.spotifyEmbedUrl = null;
+      const firstUri = tracks[0]?.track.spotify_uri ?? null;
+      this.state.spotifyUri = firstUri;
+      this.state.spotifyEmbedUrl = safeSpotifyEmbedFromTrack(firstUri, null);
       this.emit();
     }
   }
@@ -119,19 +138,20 @@ class PreviewAudioEngine {
     try {
       const meta = await this.resolveMetadata(item);
       if (this.state.index !== index) return;
-      this.state.previewUrl = meta.preview_url;
-      this.state.artworkUrl = meta.artwork_url;
-      this.state.previewSource = meta.source;
+      const safePreview = sanitizeAudioPreviewUrl(meta.preview_url);
+      const safeArtwork = sanitizeArtworkUrl(meta.artwork_url);
+      this.state.previewUrl = safePreview;
+      this.state.artworkUrl = safeArtwork;
+      this.state.previewSource = safePreview ? meta.source : 'none';
       this.state.spotifyUri = meta.spotify_uri ?? item.track.spotify_uri ?? null;
-      this.state.spotifyEmbedUrl =
-        meta.spotify_embed_url ??
-        (this.state.spotifyUri?.startsWith('spotify:track:')
-          ? `https://open.spotify.com/embed/track/${this.state.spotifyUri.slice('spotify:track:'.length)}`
-          : null);
+      this.state.spotifyEmbedUrl = safeSpotifyEmbedFromTrack(
+        this.state.spotifyUri,
+        meta.spotify_embed_url
+      );
       this.state.loading = false;
 
-      if (autoPlay && meta.preview_url) {
-        await this.playCurrentUrl(meta.preview_url);
+      if (autoPlay && safePreview) {
+        await this.playCurrentUrl(safePreview);
       } else {
         this.emit();
       }
@@ -141,18 +161,22 @@ class PreviewAudioEngine {
       this.state.previewUrl = null;
       this.state.previewSource = 'none';
       this.state.spotifyUri = item.track.spotify_uri ?? null;
-      this.state.spotifyEmbedUrl =
-        this.state.spotifyUri?.startsWith('spotify:track:')
-          ? `https://open.spotify.com/embed/track/${this.state.spotifyUri.slice('spotify:track:'.length)}`
-          : null;
+      this.state.spotifyEmbedUrl = safeSpotifyEmbedFromTrack(this.state.spotifyUri, null);
       this.emit();
     }
   }
 
   private async playCurrentUrl(url: string): Promise<void> {
+    const safeUrl = sanitizeAudioPreviewUrl(url);
+    if (!safeUrl) {
+      this.state.playing = false;
+      this.state.error = 'Blocked unsafe preview URL';
+      this.emit();
+      return;
+    }
     const el = this.ensureAudio();
     if (!el) return;
-    if (el.src !== url) el.src = url;
+    if (el.src !== safeUrl) el.src = safeUrl;
     try {
       await el.play();
       this.state.playing = true;

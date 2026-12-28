@@ -14,19 +14,28 @@ keeping offline test harnesses deterministic while still allowing explicit
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-_PROTECTED_EXACT: frozenset[str] = frozenset({"/api/surfaces/action", "/api/sky/vector"})
-_PROTECTED_PREFIXES: tuple[str, ...] = ("/api/forge",)
+_PROTECTED_EXACT: frozenset[str] = frozenset(
+    {"/api/surfaces/action", "/api/sky/vector", "/api/audio/preview"}
+)
+_PROTECTED_PREFIXES: tuple[str, ...] = (
+    "/api/forge",
+    "/api/advisor",
+    "/api/discover",
+    "/api/dataviz",
+    "/api/almanac",
+)
+_AI_HEAVY_PREFIXES: frozenset[str] = frozenset({"/api/advisor", "/api/discover", "/api/dataviz"})
 
 
 def _route_group(path: str) -> str | None:
@@ -99,17 +108,24 @@ class TokenBucketLimiter:
 
 
 def _client_key(scope: Scope, headers: Headers) -> str:
-    """Derive a per-user or per-IP rate-limit key without logging raw credentials."""
-    auth = (headers.get("authorization") or "").strip()
-    if auth.lower().startswith("bearer ") and len(auth) > 7:
-        digest = hashlib.sha256(auth[7:].strip().encode("utf-8")).hexdigest()[:16]
-        return f"auth:{digest}"
+    """Derive a per-user or per-IP rate-limit key from verified identity or rightmost hop.
+
+    Never trusts raw unverified ``Authorization`` headers (which would let any
+    caller rotate dummy bearer tokens to bypass throttling) or the leftmost
+    client-controlled entry of ``X-Forwarded-For``.
+    """
+    state = scope.get("state")
+    if state is not None:
+        user = state.get("user") if isinstance(state, Mapping) else getattr(state, "user", None)
+        uid = getattr(user, "uid", None)
+        if isinstance(uid, str) and uid.strip():
+            return f"uid:{uid.strip()}"
 
     xff = (headers.get("x-forwarded-for") or "").strip()
     if xff:
-        first_ip = xff.split(",")[0].strip()
-        if first_ip:
-            return f"ip:{first_ip}"
+        parts = [part.strip() for part in xff.split(",") if part.strip()]
+        if parts:
+            return f"ip:{parts[-1]}"
 
     client = scope.get("client")
     if client and isinstance(client, (tuple, list)) and client[0]:
@@ -137,6 +153,14 @@ class RateLimitMiddleware:
             requests_per_minute=requests_per_minute,
             burst=burst,
         )
+        self._ai_limiter = (
+            limiter
+            if limiter is not None
+            else TokenBucketLimiter(
+                requests_per_minute=min(int(requests_per_minute), 30),
+                burst=min(int(burst), 15),
+            )
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self._active or scope["type"] != "http":
@@ -151,7 +175,8 @@ class RateLimitMiddleware:
 
         headers = Headers(scope=scope)
         key = f"{group}|{_client_key(scope, headers)}"
-        allowed, remaining, retry_after = self._limiter.allow(key)
+        active_limiter = self._ai_limiter if group in _AI_HEAVY_PREFIXES else self._limiter
+        allowed, remaining, retry_after = active_limiter.allow(key)
         if allowed:
             await self.app(scope, receive, send)
             return
@@ -171,7 +196,7 @@ class RateLimitMiddleware:
                     (b"content-type", b"application/json"),
                     (b"content-length", str(len(body)).encode("ascii")),
                     (b"retry-after", str(retry_after).encode("ascii")),
-                    (b"x-ratelimit-limit", str(self._limiter.capacity).encode("ascii")),
+                    (b"x-ratelimit-limit", str(active_limiter.capacity).encode("ascii")),
                     (b"x-ratelimit-remaining", str(remaining).encode("ascii")),
                 ],
             }

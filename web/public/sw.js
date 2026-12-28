@@ -5,7 +5,7 @@
 // API, MCP, Auth, OAuth callbacks, analytics, and cross-origin URLs pass straight through.
 
 const CACHE_PREFIX = 'barogroove-pwa-';
-const CACHE_NAME = CACHE_PREFIX + 'v15';
+const CACHE_NAME = CACHE_PREFIX + 'v16';
 const MAX_ENTRIES = 120;
 const PRECACHE_URLS = [
   '/',
@@ -16,6 +16,11 @@ const PRECACHE_URLS = [
   '/icons/Icon-512.png',
 ];
 const PRECACHE_SET = new Set(PRECACHE_URLS);
+
+function isHtmlResponse(res) {
+  const ctype = (res && res.headers && res.headers.get('content-type')) || '';
+  return ctype.toLowerCase().includes('text/html');
+}
 
 function pruneCache(cacheName, maxEntries) {
   return caches.open(cacheName).then((cache) =>
@@ -89,13 +94,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Vite content-hashed assets are immutable: serve cache-first.
+  // Vite content-hashed assets are immutable: serve cache-first,
+  // but never cache HTML SPA fallback responses under /assets/*.
   if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;
         return fetch(req).then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
+          if (res && res.status === 200 && res.type === 'basic' && !isHtmlResponse(res)) {
             const copy = res.clone();
             event.waitUntil(
               caches
@@ -113,8 +119,9 @@ self.addEventListener('fetch', (event) => {
 
   const isNavigation = req.mode === 'navigate';
   const isShellDoc = isNavigation || url.pathname === '/' || url.pathname.endsWith('.html');
+  const shellCacheKey = isNavigation || url.pathname === '/' ? '/index.html' : req;
 
-  // Navigation / HTML shell: network-first with offline cache fallback.
+  // Navigation / HTML shell: network-first with normalized /index.html offline fallback.
   if (isShellDoc) {
     event.respondWith(
       fetch(req, { cache: 'no-cache' })
@@ -124,14 +131,14 @@ self.addEventListener('fetch', (event) => {
             event.waitUntil(
               caches
                 .open(CACHE_NAME)
-                .then((cache) => cache.put(req, copy))
+                .then((cache) => cache.put(shellCacheKey, copy))
                 .then(() => pruneCache(CACHE_NAME, MAX_ENTRIES))
             );
           }
           return res;
         })
         .catch(() =>
-          caches.match(req).then((cached) => {
+          caches.match(shellCacheKey).then((cached) => {
             if (cached) return cached;
             if (isNavigation) return caches.match('/index.html');
             return Response.error();
@@ -146,7 +153,7 @@ self.addEventListener('fetch', (event) => {
     caches.match(req).then((cached) => {
       const networkFetch = fetch(req)
         .then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
+          if (res && res.status === 200 && res.type === 'basic' && !isHtmlResponse(res)) {
             const copy = res.clone();
             event.waitUntil(
               caches

@@ -1,17 +1,82 @@
 <script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
   import { api, getSpotifyScopeState } from '../lib/api';
   import { signInWithGoogle, signOutGoogle } from '../lib/firebaseAuth';
   import { bgStore, type ThemePreference } from '../lib/stores.svelte';
   import type { LocaleCode } from '../lib/l10n';
+  import { sanitizeSpotifyAuthUrl } from '../lib/urlSafety';
 
   const POLL_INTERVAL_MS = 2500;
   const POLL_TIMEOUT_MS = 180_000;
   const VOLUNTARY_RETURN_MIN_MS = 1500;
 
+  let drawerDialog: HTMLDialogElement | undefined = $state();
+  let closeBtn: HTMLButtonElement | undefined = $state();
+  let previousFocus: HTMLElement | null = null;
   let lastfmInput = $state('');
   let busy = $state(false);
   let pairingSpotify = $state(false);
   let statusMsg = $state<string | null>(null);
+
+  function closeDrawer() {
+    stopSpotifyPolling();
+    if (drawerDialog) {
+      if (typeof drawerDialog.close === 'function' && drawerDialog.open) {
+        drawerDialog.close();
+      } else {
+        drawerDialog.removeAttribute('open');
+      }
+    }
+    bgStore.settingsOpen = false;
+    previousFocus?.focus();
+    previousFocus = null;
+  }
+
+  function onDrawerKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeDrawer();
+      return;
+    }
+    if (e.key !== 'Tab' || !drawerDialog) return;
+    const focusables = Array.from(
+      drawerDialog.querySelectorAll<HTMLElement>(
+        'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+      )
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  onMount(() => {
+    if (!bgStore.auth.uid) {
+      (bgStore as { ensureAuthSubscribed?: () => void }).ensureAuthSubscribed?.();
+    }
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (drawerDialog) {
+      if (typeof drawerDialog.showModal === 'function') {
+        if (!drawerDialog.open) drawerDialog.showModal();
+      } else {
+        drawerDialog.setAttribute('open', '');
+      }
+      closeBtn?.focus();
+    }
+  });
+
+  onDestroy(() => {
+    stopSpotifyPolling();
+    if (drawerDialog && typeof drawerDialog.close === 'function' && drawerDialog.open) {
+      drawerDialog.close();
+    }
+  });
 
   const spScope = $derived(getSpotifyScopeState(bgStore.pairStatus));
 
@@ -96,6 +161,7 @@
   }
 
   async function doSignIn() {
+    (bgStore as { ensureAuthSubscribed?: () => void }).ensureAuthSubscribed?.();
     busy = true;
     statusMsg = null;
     try {
@@ -133,12 +199,15 @@
       const res = await api.startSpotifyPair(undefined, {
         showDialog: Boolean(opts?.showDialog || wasConnected),
       });
-      const url = res.authorize_url || res.url;
-      if (url) {
-        window.open(url, '_blank', 'noopener');
+      const rawUrl = res.authorize_url || res.url;
+      const safeUrl = sanitizeSpotifyAuthUrl(rawUrl);
+      if (safeUrl) {
+        window.open(safeUrl, '_blank', 'noopener,noreferrer');
         statusMsg =
           'Finish authorizing in the Spotify tab — this drawer updates automatically when you return.';
         startSpotifyPolling(wasConnected, wasNeedsRepair);
+      } else if (rawUrl) {
+        statusMsg = 'Rejected unexpected Spotify authorize URL.';
       } else {
         statusMsg = 'Spotify pairing did not return an authorize URL.';
       }
@@ -165,16 +234,36 @@
   }
 </script>
 
-<div class="drawer-backdrop" role="dialog" aria-modal="true" aria-label="Studio Setup">
+<dialog
+  bind:this={drawerDialog}
+  class="drawer-dialog"
+  aria-labelledby="settings-drawer-title"
+  oncancel={(e) => {
+    e.preventDefault();
+    closeDrawer();
+  }}
+  onclick={(e) => {
+    if (e.target === drawerDialog) closeDrawer();
+  }}
+  onkeydown={onDrawerKeyDown}
+>
   <aside class="panel drawer-panel">
     <div class="drawer-head">
-      <span class="mono title">STUDIO SETUP & PAIRING</span>
-      <button type="button" class="btn-hw" onclick={() => (bgStore.settingsOpen = false)}>Close</button>
+      <h2 id="settings-drawer-title" class="mono title">{bgStore.t.settingsTitle}</h2>
+      <button
+        bind:this={closeBtn}
+        type="button"
+        class="btn-hw"
+        aria-label="Close Studio Setup"
+        onclick={closeDrawer}
+      >
+        {bgStore.t.closeBtn}
+      </button>
     </div>
 
     <!-- Account -->
     <section class="group">
-      <div class="mono lbl">IDENTITY</div>
+      <h3 class="mono lbl">IDENTITY</h3>
       {#if bgStore.auth.uid}
         <div class="acct-row">
           <div>
@@ -193,7 +282,7 @@
     <!-- Provider Pairing -->
     {#if bgStore.auth.uid}
       <section class="group">
-        <div class="mono lbl">MUSIC PROVIDERS</div>
+        <h3 class="mono lbl">MUSIC PROVIDERS</h3>
         <div class="pair-row">
           <span>
             Last.fm:
@@ -215,7 +304,14 @@
               void connectLastfm();
             }}
           >
-            <input type="text" bind:value={lastfmInput} placeholder="Last.fm username" />
+            <label class="sr-only" for="lastfm-username-input">{bgStore.t.lastfmUsernameLabel}</label>
+            <input
+              id="lastfm-username-input"
+              type="text"
+              bind:value={lastfmInput}
+              placeholder={bgStore.t.lastfmUsernameLabel}
+              aria-label={bgStore.t.lastfmUsernameLabel}
+            />
             <button type="submit" class="btn-hw" disabled={busy}>Bind</button>
           </form>
         {/if}
@@ -284,7 +380,7 @@
 
     <!-- Preferences -->
     <section class="group">
-      <div class="mono lbl">INSTRUMENT PREFERENCES</div>
+      <h3 class="mono lbl">INSTRUMENT PREFERENCES</h3>
       <div class="pref-row palette-pref">
         <span>Studio Palette</span>
         <div class="seg seg-wrap">
@@ -299,6 +395,7 @@
               type="button"
               class="seg-btn"
               class:active={bgStore.themePref === mode.id}
+              aria-pressed={bgStore.themePref === mode.id}
               onclick={() => bgStore.setThemePref(mode.id as ThemePreference)}
             >
               {mode.label}
@@ -314,6 +411,7 @@
               type="button"
               class="seg-btn mono"
               class:active={bgStore.locale === loc}
+              aria-pressed={bgStore.locale === loc}
               onclick={() => bgStore.setLocale(loc as LocaleCode)}
             >
               {loc.toUpperCase()}
@@ -326,6 +424,7 @@
         <button
           type="button"
           class="btn-hw"
+          aria-pressed={bgStore.hapticsEnabled}
           onclick={() => (bgStore.hapticsEnabled = !bgStore.hapticsEnabled)}
         >
           {bgStore.hapticsEnabled ? 'ON' : 'OFF'}
@@ -335,12 +434,12 @@
 
     {#if bgStore.auth.uid}
       <section class="group">
-        <div class="mono lbl">OPERATIONS</div>
+        <h3 class="mono lbl">OPERATIONS</h3>
         <button
           type="button"
           class="btn-hw"
           onclick={() => {
-            bgStore.settingsOpen = false;
+            closeDrawer();
             bgStore.navigate('ops');
           }}
         >
@@ -350,22 +449,29 @@
     {/if}
 
     {#if statusMsg}
-      <div class="mono status-msg">{statusMsg}</div>
+      <div class="mono status-msg" role="status" aria-live="polite">{statusMsg}</div>
     {/if}
   </aside>
-</div>
+</dialog>
 
 <style>
-  .drawer-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 70;
+  .drawer-dialog {
+    margin: 0 0 0 auto;
+    padding: 0;
+    border: none;
+    background: transparent;
+    width: min(420px, 100vw);
+    height: 100dvh;
+    max-height: 100dvh;
+    max-width: 100vw;
+    color: var(--ink-primary);
+  }
+  .drawer-dialog::backdrop {
     background: rgba(2, 6, 23, 0.68);
-    display: flex;
-    justify-content: flex-end;
+    backdrop-filter: blur(4px);
   }
   .drawer-panel {
-    width: min(420px, 100vw);
+    width: 100%;
     height: 100%;
     border-radius: 0;
     padding: 20px;
@@ -373,6 +479,7 @@
     flex-direction: column;
     gap: 18px;
     overflow-y: auto;
+    background: var(--bg-elevated);
   }
   .drawer-head {
     display: flex;
@@ -380,6 +487,7 @@
     justify-content: space-between;
   }
   .title {
+    margin: 0;
     font-size: 12px;
     font-weight: 700;
     color: var(--accent-sky);
@@ -392,6 +500,7 @@
     border-top: 1px solid var(--border-hairline);
   }
   .lbl {
+    margin: 0;
     font-size: 10.5px;
     font-weight: 700;
     color: var(--ink-muted);
@@ -464,14 +573,14 @@
     padding: 0 10px;
     min-height: 38px;
     border-radius: 8px;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-sunken);
     color: var(--ink-primary);
   }
   .seg {
     display: inline-flex;
     flex-wrap: wrap;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     border-radius: 8px;
     overflow: hidden;
   }

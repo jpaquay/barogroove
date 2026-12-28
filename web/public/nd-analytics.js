@@ -34,7 +34,7 @@
       ga4StreamId: '4459211697',
       ga4StreamLabel: 'netdev-ga4',
       cookieDomain: 'netdev.be',
-      stripQuery: false,
+      stripQuery: true,
       allowConsentBanner: true
     },
     paquay: {

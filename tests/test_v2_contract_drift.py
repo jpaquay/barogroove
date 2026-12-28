@@ -472,7 +472,8 @@ def test_discover_capabilities_and_identify_contracts(monkeypatch: pytest.Monkey
         "/api/discover/identify",
         json={
             "mode": "hum",
-            "audio_base64": "ZmFrZS1hdWRpby1ieXRlcw==",
+            # Valid WebM/EBML header (\x1a\x45\xdf\xa3) + synthetic bytes
+            "audio_base64": "GkXfo2Zha2UtYXVkaW8tYnl0ZXM=",
             "audio_mime_type": "audio/webm",
             "auto_forge": False,
         },

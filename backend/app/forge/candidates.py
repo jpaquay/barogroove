@@ -34,6 +34,7 @@ in the ledger.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Iterable, Sequence
 from typing import Any, Literal
@@ -379,22 +380,28 @@ async def gather_candidates(
     chunks = _chunks(seed_plan, int(POOL_TUNING["seed_chunk"]))[: int(POOL_TUNING["max_seed_calls"])]
     per_call = max(8, int(limit * POOL_TUNING["theme_share"] / max(1, len(chunks))))
 
-    theme_failures = 0
-    for idx, chunk in enumerate(chunks):
-        chunk_corridor = corridor if idx == 0 else corridor.model_copy(update={"tags": []})
-        try:
-            tracks = await _call_oracle(
+    chunk_results = await asyncio.gather(
+        *[
+            _call_oracle(
                 oracle,
                 taste=TasteVector.empty(),
                 seed_tags=chunk,
-                corridor=chunk_corridor,
+                corridor=corridor if idx == 0 else corridor.model_copy(update={"tags": []}),
                 limit=per_call,
             )
-        except Exception as exc:  # noqa: BLE001 - one bad chart is not fatal
+            for idx, chunk in enumerate(chunks)
+        ],
+        return_exceptions=True,
+    )
+
+    theme_failures = 0
+    for chunk, result in zip(chunks, chunk_results, strict=True):
+        if isinstance(result, BaseException):
             theme_failures += 1
             if theme_failures == 1 and ledger is not None:
-                ledger.note("candidates", f"tag-chart retrieval failed ({exc})")
+                ledger.note("candidates", f"tag-chart retrieval failed ({result})")
             continue
+        tracks = result
 
         chunk_set = set(chunk)
         for track in tracks:

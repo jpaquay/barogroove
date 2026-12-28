@@ -176,22 +176,26 @@ class OpenMeteoSource:
             self._note("weather_offline set, serving fixture window")
             return await FixtureWeatherSource().window(coords, reference)
 
-        cached = await self._cache.get(coords, reference)
-        if cached is not None:
-            return cached
+        async def _fetch_and_parse() -> WeatherWindow:
+            try:
+                payload = await self._fetch(coords)
+            except UpstreamError as exc:
+                return await self._degrade(coords, exc)
 
-        try:
-            payload = await self._fetch(coords)
-        except UpstreamError as exc:
-            return await self._degrade(coords, exc)
+            try:
+                window = self._parse(payload, coords, reference)
+            except Exception as exc:  # malformed payload is an upstream fault too
+                return await self._degrade(coords, exc)
 
-        try:
-            window = self._parse(payload, coords, reference)
-        except Exception as exc:  # malformed payload is an upstream fault too
-            return await self._degrade(coords, exc)
+            await self._cache.set(coords, window, reference)
+            return window
 
-        await self._cache.set(coords, window, reference)
-        return window
+        return await self._cache.get_or_fetch(
+            coords,
+            reference,
+            _fetch_and_parse,
+            namespace="open_meteo",
+        )
 
     # -- internals -----------------------------------------------------------
 

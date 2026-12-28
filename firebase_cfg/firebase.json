@@ -72,6 +72,10 @@
         }
       },
       {
+        "source": "/assets/**",
+        "destination": "/__asset_missing__.html"
+      },
+      {
         "source": "/favicon.ico",
         "destination": "/favicon.png"
       },
@@ -154,6 +158,42 @@
         ]
       },
       {
+        "source": "/api/themes",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=3600"
+          }
+        ]
+      },
+      {
+        "source": "/api/genres",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=3600"
+          }
+        ]
+      },
+      {
+        "source": "/api/sky/geocaches",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=3600"
+          }
+        ]
+      },
+      {
+        "source": "/404.html",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-store"
+          }
+        ]
+      },
+      {
         "source": "**",
         "headers": [
           {
@@ -170,7 +210,7 @@
           },
           {
             "key": "Permissions-Policy",
-            "value": "geolocation=(self), microphone=(self), camera=(), payment=(), usb=(), interest-cohort=(), browsing-topics=()"
+            "value": "geolocation=(self), microphone=(self), camera=(), payment=(), usb=(), browsing-topics=()"
           },
           {
             "key": "Strict-Transport-Security",
@@ -186,7 +226,7 @@
           },
           {
             "key": "Content-Security-Policy",
-            "value": "default-src 'self'; script-src 'self' https://netdev.be https://www.googletagmanager.com https://*.googletagmanager.com https://www.gstatic.com https://apis.google.com https://accounts.google.com; style-src-elem 'self' https://fonts.googleapis.com; style-src-attr 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://bg.netdev.be https://*.googleusercontent.com https://i.scdn.co https://*.scdn.co https://lastfm.freetls.fastly.net https://*.mzstatic.com https://*.dzcdn.net https://www.gstatic.com https://www.google-analytics.com https://*.google-analytics.com https://www.googletagmanager.com; media-src 'self' blob: https://*.apple.com https://*.mzstatic.com https://*.dzcdn.net https://p.scdn.co; connect-src 'self' https://bg.netdev.be https://netdev.be https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com https://apis.google.com https://accounts.google.com https://*.firebaseapp.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseinstallations.googleapis.com https://firebase.googleapis.com https://fonts.googleapis.com https://fonts.gstatic.com https://www.gstatic.com https://*.googleusercontent.com https://api.spotify.com https://ws.audioscrobbler.com https://itunes.apple.com https://*.mzstatic.com https://i.scdn.co https://lastfm.freetls.fastly.net; frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://open.spotify.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
+            "value": "default-src 'self'; script-src 'self' https://www.googletagmanager.com https://www.gstatic.com https://apis.google.com https://accounts.google.com; style-src-elem 'self' https://fonts.googleapis.com; style-src-attr 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://bg.netdev.be https://*.googleusercontent.com https://i.scdn.co https://*.scdn.co https://lastfm.freetls.fastly.net https://*.mzstatic.com https://*.dzcdn.net https://www.gstatic.com https://www.google-analytics.com https://*.google-analytics.com https://www.googletagmanager.com; media-src 'self' blob: https://*.apple.com https://*.mzstatic.com https://*.dzcdn.net https://p.scdn.co; connect-src 'self' https://bg.netdev.be https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com https://apis.google.com https://accounts.google.com https://*.firebaseapp.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseinstallations.googleapis.com https://firebase.googleapis.com https://fonts.googleapis.com https://fonts.gstatic.com https://www.gstatic.com; frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://open.spotify.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
           }
         ]
       },

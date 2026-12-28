@@ -201,6 +201,11 @@ service cloud.firestore {
         || (resource.data.public is bool && resource.data.public == true);
 
       allow create: if ownsIncoming()
+        && request.resource.data.keys().hasOnly([
+          'id', 'user_id', 'title', 'subtitle', 'theme_id', 'genre_id',
+          'tracks', 'sky', 'sonic_target', 'rationale', 'coordinates',
+          'sink', 'public', 'created_at', 'updated_at'
+        ])
         && request.resource.data.user_id == request.auth.uid
         && boundedString(request.resource.data.id, 200)
         && request.resource.data.id == playlistId

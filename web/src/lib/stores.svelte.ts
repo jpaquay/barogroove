@@ -35,6 +35,26 @@ const SKY_SWR_KEY = 'barogroove.sky_swr.v1';
 const SKY_SWR_TTL_MS = 2 * 60 * 60 * 1000;
 const LOCALE_KEY = 'barogroove.locale.v1';
 const THEME_PREF_KEY = 'barogroove.theme.v1';
+export const AUTH_HINT_KEY = 'bg.auth_hint';
+const SIMULATE_DEBOUNCE_MS = 140;
+
+function readAuthHint(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(AUTH_HINT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeAuthHint(signedIn: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (signedIn) localStorage.setItem(AUTH_HINT_KEY, '1');
+    else localStorage.removeItem(AUTH_HINT_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function resolveInitialRoute(loc: Location): {
   view: ActiveView;
@@ -132,10 +152,35 @@ class BarogrooveStore {
   pairStatus = $state<PairStatusResponse | null>(null);
 
   private simTimer: ReturnType<typeof setTimeout> | null = null;
+  private simAbort: AbortController | null = null;
+  private stageAbort: AbortController | null = null;
+  private authSubPromise: Promise<void> | null = null;
   private lastBucket = 3;
 
   t = $derived<Strings>(LOCALES[this.locale]);
   spotifyNeedsRepair = $derived(getSpotifyScopeState(this.pairStatus).needsRepair);
+
+  ensureAuthSubscribed(): Promise<void> {
+    if (typeof window === 'undefined') return Promise.resolve();
+    if (this.authSubPromise) return this.authSubPromise;
+    api.setTokenGetter(getIdTokenOrNull);
+    this.authSubPromise = subscribeAuth((snap) => {
+      const wasSignedIn = Boolean(this.auth.uid);
+      this.auth = snap;
+      if (snap.uid) {
+        writeAuthHint(true);
+        if (!wasSignedIn) {
+          void this.refreshPairStatus();
+        }
+      } else {
+        if (wasSignedIn || snap.configured) {
+          writeAuthHint(false);
+        }
+        this.pairStatus = null;
+      }
+    }).then(() => undefined);
+    return this.authSubPromise;
+  }
 
   init(): void {
     if (typeof window === 'undefined') return;
@@ -166,15 +211,9 @@ class BarogrooveStore {
     }
 
     api.setTokenGetter(getIdTokenOrNull);
-    void subscribeAuth((snap) => {
-      const wasSignedIn = Boolean(this.auth.uid);
-      this.auth = snap;
-      if (snap.uid && !wasSignedIn) {
-        void this.refreshPairStatus();
-      } else if (!snap.uid) {
-        this.pairStatus = null;
-      }
-    });
+    if (this.settingsOpen || this.view !== 'stage' || readAuthHint()) {
+      void this.ensureAuthSubscribed();
+    }
 
     void this.bootstrapStage({
       geocacheId: route.geocacheId,
@@ -246,6 +285,9 @@ class BarogrooveStore {
 
   navigate(next: ActiveView): void {
     this.view = next;
+    if (next !== 'stage') {
+      void this.ensureAuthSubscribed();
+    }
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       if (next === 'ops') {
@@ -265,6 +307,9 @@ class BarogrooveStore {
     genreId?: string | null;
     scenario?: string | null;
   } = {}): Promise<void> {
+    this.stageAbort?.abort();
+    const ac = new AbortController();
+    this.stageAbort = ac;
     this.loadingStage = true;
     this.errorBanner = null;
     if (!opts.scenario && !this.sky) {
@@ -291,13 +336,17 @@ class BarogrooveStore {
       }
     }
     try {
-      const data = await api.stageInit({
-        geocacheId: opts.geocacheId,
-        themeId: opts.themeId,
-        genreId: opts.genreId || this.selectedGenreId,
-        scenario: opts.scenario,
-        length: 12,
-      });
+      const data = await api.stageInit(
+        {
+          geocacheId: opts.geocacheId,
+          themeId: opts.themeId,
+          genreId: opts.genreId || this.selectedGenreId,
+          scenario: opts.scenario,
+          length: 12,
+        },
+        ac.signal
+      );
+      if (this.stageAbort !== ac) return;
       this.sky = data.sky;
       this.forecast = data.forecast;
       this.geocache = data.geocache;
@@ -330,9 +379,12 @@ class BarogrooveStore {
         }
       }
     } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
       this.errorBanner = err instanceof Error ? err.message : 'Unable to reach stage service';
     } finally {
-      this.loadingStage = false;
+      if (this.stageAbort === ac) {
+        this.loadingStage = false;
+      }
     }
   }
 
@@ -392,46 +444,71 @@ class BarogrooveStore {
   async applyScenario(scenario: string): Promise<void> {
     this.activeScenario = scenario;
     this.isSimulated = true;
+    if (this.simTimer) {
+      clearTimeout(this.simTimer);
+      this.simTimer = null;
+    }
+    this.simAbort?.abort();
+    const ac = new AbortController();
+    this.simAbort = ac;
     this.simulating = true;
     try {
-      const sim = await api.simulateSky({
-        scenario,
-        theme_id: this.selectedThemeId,
-        genre_id: this.selectedGenreId,
-        length: 12,
-      });
+      const sim = await api.simulateSky(
+        {
+          scenario,
+          theme_id: this.selectedThemeId,
+          genre_id: this.selectedGenreId,
+          length: 12,
+        },
+        ac.signal
+      );
+      if (this.simAbort !== ac) return;
       this.simResult = sim;
       this.skySliders = { ...sim.sky };
       this.lastBucket = barometerDetentBucket(trendNormToHpa(sim.sky.pressure_trend_6h ?? 0));
       skySynth.updateSky(this.skySliders);
     } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
       this.errorBanner = err instanceof Error ? err.message : 'Simulation failed';
     } finally {
-      this.simulating = false;
+      if (this.simAbort === ac) {
+        this.simulating = false;
+      }
     }
   }
 
   private scheduleSimulate(): void {
     if (this.simTimer) clearTimeout(this.simTimer);
     this.simTimer = setTimeout(() => {
+      this.simTimer = null;
       void this.runSimulateNow();
-    }, 60);
+    }, SIMULATE_DEBOUNCE_MS);
   }
 
   async runSimulateNow(): Promise<void> {
+    this.simAbort?.abort();
+    const ac = new AbortController();
+    this.simAbort = ac;
     this.simulating = true;
     try {
-      const sim = await api.simulateSky({
-        sky: this.skySliders,
-        theme_id: this.selectedThemeId,
-        genre_id: this.selectedGenreId,
-        length: 12,
-      });
+      const sim = await api.simulateSky(
+        {
+          sky: this.skySliders,
+          theme_id: this.selectedThemeId,
+          genre_id: this.selectedGenreId,
+          length: 12,
+        },
+        ac.signal
+      );
+      if (this.simAbort !== ac) return;
       this.simResult = sim;
-    } catch {
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
       // keep existing readings on transient simulation hiccup
     } finally {
-      this.simulating = false;
+      if (this.simAbort === ac) {
+        this.simulating = false;
+      }
     }
   }
 

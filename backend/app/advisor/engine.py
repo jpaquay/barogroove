@@ -23,6 +23,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from backend.app.almanac.scrobbles import ScrobbleEntry, search_scrobbles
+from backend.app.almanac.seed_corpus import SEED_CORPUS_HANDLE
 from backend.app.container import get_container
 from backend.app.contracts import (
     Coordinates,
@@ -34,12 +35,14 @@ from backend.app.gcp_auth import get_gcp_adc_token
 from backend.app.gemini_client import (
     ADVISOR_RESPONSE_SCHEMA,
     GEMINI_FAST_MODEL_DEFAULT,
+    MAX_AUDIO_BASE64_CHARS,
     ModelRoute,
     call_vertex_gemini4_json,
     sanitize_untrusted_text,
     select_advisor_route,
     validate_advisor_inputs,
 )
+from backend.app.identity import ANONYMOUS_USER_ID
 from backend.app.routes.surfaces import record_recent_playlist
 from backend.app.sky.geocaches import (
     STREET_ART_GEOCACHES,
@@ -70,6 +73,7 @@ class AdvisorLiveRequest(BaseModel):
     )
     audio_base64: str | None = Field(
         default=None,
+        max_length=MAX_AUDIO_BASE64_CHARS + 256,
         description="Optional raw microphone audio encoded as base64 (e.g. audio/webm or audio/wav).",
     )
     audio_mime_type: str | None = Field(
@@ -564,7 +568,7 @@ def get_advisor_suggestions(user_id: str = "demo") -> list[AdvisorSuggestionItem
             trajectory_id=f"traj_sugg_{uuid.uuid4().hex[:12]}",
             session_id=f"sess_sugg_{uuid.uuid4().hex[:8]}",
             conversation_id=f"conv_sugg_{uuid.uuid4().hex[:8]}",
-            user_id=user_id or "demo",
+            user_id=(user_id or "").strip() or ANONYMOUS_USER_ID,
             surface="advisor",
             endpoint="GET /api/advisor/suggestions",
             trace_id=get_trace_id(),
@@ -601,7 +605,7 @@ class AdvisorEngine:
     async def execute_turn(
         self,
         req: AdvisorLiveRequest,
-        user_id: str = "demo",
+        user_id: str = ANONYMOUS_USER_ID,
     ) -> AdvisorLiveResponse:
         """Process a voice/text turn, execute tools, and return the forged Daylist."""
         import time
@@ -623,7 +627,7 @@ class AdvisorEngine:
                 "audio_mime_type": clean_mime,
             }
         )
-        uid = req.user_id or user_id or "demo"
+        uid = (user_id or "").strip() or ANONYMOUS_USER_ID
         store = get_telemetry_store()
 
         sess = store.resolve_or_create_session(
@@ -766,8 +770,17 @@ class AdvisorEngine:
         forge_res: ForgeResult | None = None
         should_forge = bool(plan.get("should_forge", True)) and req.auto_forge
         if should_forge:
+            paired_lastfm: str | None = None
+            if uid != ANONYMOUS_USER_ID:
+                try:
+                    from backend.app.routes.pairing import _get_paired_account
+
+                    paired_lastfm = await _get_paired_account(uid, "lastfm")
+                except Exception:
+                    paired_lastfm = None
+
             forge_req = ForgeRequest(
-                coords=Coordinates(
+                coordinates=Coordinates(
                     latitude=selected_geo.lat,
                     longitude=selected_geo.lon,
                     label=selected_geo.label,
@@ -775,7 +788,7 @@ class AdvisorEngine:
                 user_id=uid,
                 session_id=sess.session_id,
                 conversation_id=conv.conversation_id,
-                lastfm_user="jpaquay",
+                lastfm_user=(str(paired_lastfm).strip() if paired_lastfm else None) or SEED_CORPUS_HANDLE,
                 theme_id=theme_id,
                 genre_id=genre_id,
                 geocache_id=selected_geo.id,

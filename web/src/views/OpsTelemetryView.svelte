@@ -28,7 +28,7 @@
 
 <section class="panel ops-panel">
   <div class="ops-head">
-    <span class="mono title">AI OBSERVABILITY INSPECTOR (/ops)</span>
+    <h2 class="mono title">AI OBSERVABILITY INSPECTOR (/ops)</h2>
     <div class="ops-actions">
       <button type="button" class="btn-hw" onclick={loadOps}>Refresh</button>
       <button type="button" class="btn-hw" onclick={() => bgStore.navigate('stage')}>Back to Stage</button>
@@ -36,9 +36,9 @@
   </div>
 
   {#if loading}
-    <div class="mono muted">LOADING A2UI TELEMETRY STREAM...</div>
+    <div class="mono muted" role="status" aria-live="polite">LOADING A2UI TELEMETRY STREAM...</div>
   {:else if errorMsg}
-    <div class="err">{errorMsg}</div>
+    <div class="err" role="alert">{errorMsg}</div>
   {:else if envelopes}
     <A2uiCardRenderer {envelopes} />
   {/if}
@@ -58,6 +58,7 @@
     gap: 10px;
   }
   .title {
+    margin: 0;
     font-size: 12px;
     font-weight: 700;
     color: var(--accent-sky);

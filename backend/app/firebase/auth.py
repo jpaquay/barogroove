@@ -74,6 +74,9 @@ _CLOCK_SKEW_S: Final[int] = 60
 
 DEV_TOKEN_PREFIX: Final[str] = "dev:"
 
+_LOCAL_ENVIRONMENTS: Final[frozenset[str]] = frozenset({"local", "test"})
+_PLACEHOLDER_ALLOWLIST_DOMAIN: Final[str] = "@example.com"
+
 ALLOWED_IAM_USERS: Final[frozenset[str]] = frozenset(
     {
         "operator@example.com",
@@ -153,15 +156,43 @@ class _StrictDefaults:
     allowed_iam_users = ""
 
 
+def _is_placeholder_allowlist(emails: frozenset[str]) -> bool:
+    """True when the allowlist contains only example/placeholder addresses."""
+    if not emails:
+        return True
+    return all(email.endswith(_PLACEHOLDER_ALLOWLIST_DOMAIN) for email in emails) or (
+        emails <= ALLOWED_IAM_USERS
+    )
+
+
 def get_allowed_iam_users(settings: Any | None = None) -> frozenset[str]:
-    """Return the normalized email allowlist from settings (or default fallback)."""
+    """Return the normalized email allowlist from settings.
+
+    Outside ``local`` / ``test`` environments, never silently fall back to the
+    ``@example.com`` placeholder list: if ``BG_ALLOWED_IAM_USERS`` is unset or
+    contains only placeholder entries, fail closed with an empty allowlist.
+    """
     cfg = settings if settings is not None else _settings()
+    env = str(getattr(cfg, "environment", "local") or "local").strip().lower()
     raw = str(getattr(cfg, "allowed_iam_users", "") or "").strip()
     if raw:
         parsed = frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
         if parsed:
+            if env not in _LOCAL_ENVIRONMENTS and _is_placeholder_allowlist(parsed):
+                logger.error(
+                    "BG_ALLOWED_IAM_USERS contains only placeholder addresses in environment=%r; "
+                    "failing closed with empty allowlist",
+                    env,
+                )
+                return frozenset()
             return parsed
-    return ALLOWED_IAM_USERS
+    if env in _LOCAL_ENVIRONMENTS:
+        return ALLOWED_IAM_USERS
+    logger.error(
+        "BG_ALLOWED_IAM_USERS is unset in non-local environment=%r; failing closed with empty allowlist",
+        env,
+    )
+    return frozenset()
 
 
 def dev_tokens_enabled(settings: Any) -> bool:
@@ -366,7 +397,7 @@ async def verify_bearer_token(token: str, settings: Any | None = None) -> AuthUs
         claims = await _verify_with_jwt_library(token, project_id)
     user = _user_from_claims(claims)
     env = str(getattr(settings, "environment", "local") or "local").strip().lower()
-    if not user.is_dev and env != "local":
+    if not user.is_dev and env not in _LOCAL_ENVIRONMENTS:
         email = (user.email or "").strip().lower()
         allowed_users = get_allowed_iam_users(settings)
         if email not in allowed_users:

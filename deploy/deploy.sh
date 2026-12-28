@@ -93,6 +93,7 @@ SKIP_BUILD="false"
 SKIP_HOSTING="false"
 BUILD_WEB="false"
 FAST_DEPLOY="false"
+ALLOW_EMPTY_IAM_ALLOWLIST="${BG_ALLOW_EMPTY_IAM_ALLOWLIST:-false}"
 FLUTTER_BUILD_PID=""
 
 usage() {
@@ -115,6 +116,9 @@ Options:
                    or rules-only push.
   --skip-hosting   Skip Firebase Hosting, rules and indexes. For a backend-only
                    push.
+  --allow-empty-iam-allowlist
+                   Explicitly permit deploying non-local BG_ENVIRONMENT without
+                   a non-placeholder BG_ALLOWED_IAM_USERS list.
   -h, --help       This.
 
 Region is europe-west1 and there is no flag to change it.
@@ -130,6 +134,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run)      DRY_RUN="true"; shift ;;
     --skip-build)   SKIP_BUILD="true"; shift ;;
     --skip-hosting) SKIP_HOSTING="true"; shift ;;
+    --allow-empty-iam-allowlist) ALLOW_EMPTY_IAM_ALLOWLIST="true"; shift ;;
     -h|--help)      usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -604,15 +609,57 @@ build_and_deploy() {
   fi
 
   step "Cloud Build -> Cloud Run (${REGION})"
+  local allowed_users="${BG_ALLOWED_IAM_USERS:-}"
+  local iam_check_ok="true"
+  if ! python3 - "${REPO_ROOT}/deploy/cloudrun.yaml" "${allowed_users}" "${ALLOW_EMPTY_IAM_ALLOWLIST}" <<'PY'
+import re, sys
+from pathlib import Path
+
+yaml_text = Path(sys.argv[1]).read_text(encoding="utf-8")
+env_override = sys.argv[2].strip()
+allow_empty = sys.argv[3].strip().lower() in ("1", "true", "yes")
+
+def extract_env(src: str, name: str) -> str | None:
+    m = re.search(
+        rf'^\s*-\s*name:\s*{re.escape(name)}\s*\n\s*value:\s*"?([^"\n]*)"?',
+        src,
+        re.MULTILINE,
+    )
+    return m.group(1).strip() if m else None
+
+bg_env = (extract_env(yaml_text, "BG_ENVIRONMENT") or "prod").lower()
+manifest_allowed = extract_env(yaml_text, "BG_ALLOWED_IAM_USERS") or ""
+effective = env_override or manifest_allowed
+emails = [e.strip().lower() for e in effective.split(",") if e.strip()]
+is_placeholder = (not emails) or all(e.endswith("@example.com") for e in emails)
+if bg_env not in ("local", "test") and is_placeholder and not allow_empty:
+    sys.exit(1)
+PY
+  then
+    iam_check_ok="false"
+  fi
+  if [[ "${iam_check_ok}" != "true" ]]; then
+    if [[ "${DRY_RUN}" == "true" ]]; then
+      warn "BG_ENVIRONMENT is non-local and BG_ALLOWED_IAM_USERS is unset/placeholder; live deploy would refuse without BG_ALLOWED_IAM_USERS or --allow-empty-iam-allowlist"
+    else
+      die "Refusing to deploy non-local BG_ENVIRONMENT without non-placeholder BG_ALLOWED_IAM_USERS in deploy/cloudrun.yaml or \$BG_ALLOWED_IAM_USERS (or pass --allow-empty-iam-allowlist)."
+    fi
+  fi
+
   local tag
   tag="$(git rev-parse --short HEAD 2>/dev/null || echo 'local')-$(date +%Y%m%d%H%M%S)"
   info "submitting build with tag ${tag}; this typically takes 3-6 minutes"
+
+  local substitutions="_REGION=${REGION},_REPOSITORY=${REPOSITORY},_SERVICE=${SERVICE},_PROJECT_NUMBER=${PROJECT_NUMBER},_TAG=${tag},_ALLOW_EMPTY_IAM_ALLOWLIST=${ALLOW_EMPTY_IAM_ALLOWLIST}"
+  if [[ -n "${allowed_users}" ]]; then
+    substitutions="^|^_REGION=${REGION}|_REPOSITORY=${REPOSITORY}|_SERVICE=${SERVICE}|_PROJECT_NUMBER=${PROJECT_NUMBER}|_TAG=${tag}|_ALLOW_EMPTY_IAM_ALLOWLIST=${ALLOW_EMPTY_IAM_ALLOWLIST}|_ALLOWED_IAM_USERS=${allowed_users}"
+  fi
 
   run gcloud builds submit \
     --config deploy/cloudbuild.yaml \
     --region "${REGION}" \
     --project "${PROJECT_ID}" \
-    --substitutions="_REGION=${REGION},_REPOSITORY=${REPOSITORY},_SERVICE=${SERVICE},_PROJECT_NUMBER=${PROJECT_NUMBER},_TAG=${tag}" \
+    --substitutions="${substitutions}" \
     .
 
   ok "build and deploy submitted"

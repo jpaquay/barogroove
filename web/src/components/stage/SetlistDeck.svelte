@@ -3,6 +3,11 @@
   import { api } from '../../lib/api';
   import { previewPlayer, type PlayerSnapshot } from '../../lib/audio/player';
   import { bgStore } from '../../lib/stores.svelte';
+  import {
+    sanitizeArtworkUrl,
+    sanitizeExternalUrl,
+    sanitizeSpotifyEmbedUrl,
+  } from '../../lib/urlSafety';
 
   let snap = $state<PlayerSnapshot>({
     index: 0,
@@ -20,6 +25,10 @@
   });
 
   let postcardSvg = $state<string | null>(null);
+  let postcardBlobUrl = $state<string | null>(null);
+  let postcardDialog: HTMLDialogElement | undefined = $state();
+  let postcardCloseBtn: HTMLButtonElement | undefined = $state();
+  let postcardTrigger: HTMLElement | null = null;
   let postcardOpen = $state(false);
   let postcardBusy = $state(false);
   let playerPreference = $state<'auto' | 'spotify' | 'sample'>('auto');
@@ -29,18 +38,41 @@
   let voteToast = $state<string | null>(null);
   let voteToastTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function revokePostcardUrl() {
+    if (postcardBlobUrl) {
+      try {
+        URL.revokeObjectURL(postcardBlobUrl);
+      } catch {
+        // ignore in non-browser/jsdom environments
+      }
+      postcardBlobUrl = null;
+    }
+  }
+
   const unsub = previewPlayer.subscribe((next) => {
     snap = next;
   });
 
   onDestroy(() => {
     unsub();
+    revokePostcardUrl();
+    if (voteToastTimer) clearTimeout(voteToastTimer);
   });
 
   onMount(() => {
     const onKey = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
-      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (
+        target &&
+        target.closest(
+          'input, textarea, select, button, a, summary, [role="slider"], [role="button"], [contenteditable="true"]'
+        )
+      ) {
+        return;
+      }
+      if (bgStore.discoverOpen || bgStore.settingsOpen || postcardOpen || bgStore.advisorOpen) {
+        return;
+      }
       if (ev.code === 'Space') {
         ev.preventDefault();
         void previewPlayer.togglePlay();
@@ -91,11 +123,13 @@
   const isLightTheme = $derived(bgStore.activePaletteLabel() === 'daylight');
 
   const playlistEmbedUrl = $derived.by(() => {
-    const plUrl = bgStore.playlist?.sink?.external_url;
+    const plUrl = sanitizeExternalUrl(bgStore.playlist?.sink?.external_url, ['open.spotify.com']);
     if (plUrl && plUrl.includes('open.spotify.com/playlist/')) {
       const id = plUrl.split('open.spotify.com/playlist/')[1]?.split('?')[0];
-      if (id) {
-        return `https://open.spotify.com/embed/playlist/${id}${isLightTheme ? '' : '?theme=0'}`;
+      if (id && /^[A-Za-z0-9]+$/.test(id)) {
+        return sanitizeSpotifyEmbedUrl(
+          `https://open.spotify.com/embed/playlist/${id}${isLightTheme ? '' : '?theme=0'}`
+        );
       }
     }
     return null;
@@ -105,13 +139,25 @@
     const uri = activeTrack?.track.spotify_uri || snap.spotifyUri;
     if (uri?.startsWith('spotify:track:')) {
       const id = uri.slice('spotify:track:'.length);
-      return `https://open.spotify.com/embed/track/${id}${isLightTheme ? '' : '?theme=0'}`;
+      if (/^[A-Za-z0-9]+$/.test(id)) {
+        return sanitizeSpotifyEmbedUrl(
+          `https://open.spotify.com/embed/track/${id}${isLightTheme ? '' : '?theme=0'}`
+        );
+      }
     }
     if (snap.spotifyEmbedUrl) {
-      return isLightTheme ? snap.spotifyEmbedUrl : `${snap.spotifyEmbedUrl}?theme=0`;
+      const base = sanitizeSpotifyEmbedUrl(snap.spotifyEmbedUrl);
+      if (!base) return null;
+      return isLightTheme ? base : `${base}${base.includes('?') ? '&' : '?'}theme=0`;
     }
     return null;
   });
+
+  const safeSpotifyExternalUrl = $derived(
+    sanitizeExternalUrl(bgStore.playlist?.sink?.external_url, ['open.spotify.com'])
+  );
+
+  const safeArtworkUrl = $derived(sanitizeArtworkUrl(snap.artworkUrl));
 
   const activeSpotifyEmbedUrl = $derived.by(() => {
     if (embedScope === 'track' && trackEmbedUrl) return trackEmbedUrl;
@@ -132,10 +178,60 @@
     }, 2800);
   }
 
+  function closePostcard() {
+    if (postcardDialog) {
+      if (typeof postcardDialog.close === 'function' && postcardDialog.open) {
+        postcardDialog.close();
+      } else {
+        postcardDialog.removeAttribute('open');
+      }
+    }
+    postcardOpen = false;
+    postcardTrigger?.focus();
+    postcardTrigger = null;
+  }
+
+  function onPostcardKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closePostcard();
+      return;
+    }
+    if (e.key !== 'Tab' || !postcardDialog) return;
+    const focusables = Array.from(
+      postcardDialog.querySelectorAll<HTMLElement>(
+        'a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])'
+      )
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  $effect(() => {
+    if (postcardOpen && postcardDialog) {
+      if (typeof postcardDialog.showModal === 'function') {
+        if (!postcardDialog.open) postcardDialog.showModal();
+      } else {
+        postcardDialog.setAttribute('open', '');
+      }
+      postcardCloseBtn?.focus();
+    }
+  });
+
   async function openPostcard() {
     if (!bgStore.playlist) return;
+    postcardTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     postcardOpen = true;
     postcardBusy = true;
+    revokePostcardUrl();
     try {
       const pts = (bgStore.forecast?.trajectory ?? []).map((p) => p.pressure_hpa);
       postcardSvg = await api.postcardSvg({
@@ -147,6 +243,11 @@
         location_label: bgStore.geocache?.label || 'Brussels',
         pressure_series: pts.length >= 2 ? pts : undefined,
       });
+      if (postcardSvg && typeof URL.createObjectURL === 'function') {
+        postcardBlobUrl = URL.createObjectURL(
+          new Blob([postcardSvg], { type: 'image/svg+xml;charset=utf-8' })
+        );
+      }
     } catch {
       postcardSvg = null;
     } finally {
@@ -207,7 +308,7 @@
   }
 </script>
 
-<section class="panel deck-card" aria-label="Setlist Audio Deck">
+<section class="panel deck-card" aria-label={bgStore.t.deckSectionLabel}>
   {#if bgStore.loadingStage && !bgStore.playlist}
     <div class="deck-skeleton" role="status" aria-live="polite" aria-label="Syncing Brussels sky and setlist">
       <div class="deck-skel-head">
@@ -222,7 +323,7 @@
   {:else if bgStore.playlist}
     <header class="deck-header" data-pad-theme={bgStore.playlist.theme_id}>
       <div class="title-block">
-        <span class="mono tag" style:color="var(--theme-accent)">
+        <span class="mono tag" style:color="var(--theme-ink, var(--theme-accent))">
           {bgStore.playlist.theme_id.replaceAll('_', ' ').toUpperCase()} · {bgStore.playlist.tracks.length} TRACKS
           {#if targetBpm}· ~{targetBpm} BPM{/if}
         </span>
@@ -263,6 +364,7 @@
             type="button"
             class="mode-btn mono"
             class:active={useSpotifyDefault}
+            aria-pressed={useSpotifyDefault}
             onclick={() => {
               playerPreference = 'spotify';
               previewPlayer.pause();
@@ -274,6 +376,7 @@
             type="button"
             class="mode-btn mono"
             class:active={!useSpotifyDefault}
+            aria-pressed={!useSpotifyDefault}
             onclick={() => (playerPreference = 'sample')}
           >
             30s Sample
@@ -282,6 +385,7 @@
             <button
               type="button"
               class="mode-btn mono"
+              aria-pressed={embedScope === 'track'}
               onclick={() => (embedScope = embedScope === 'playlist' ? 'track' : 'playlist')}
             >
               {embedScope === 'playlist' ? 'Switch to Active Track' : 'Switch to Full Playlist'}
@@ -291,10 +395,10 @@
           <span class="mono mode-fallback-badge">30s Sample Fallback</span>
         {/if}
       </div>
-      {#if bgStore.playlist.sink?.external_url}
+      {#if safeSpotifyExternalUrl}
         <a
           class="chip-link mono"
-          href={bgStore.playlist.sink.external_url}
+          href={safeSpotifyExternalUrl}
           target="_blank"
           rel="noopener noreferrer"
         >
@@ -303,67 +407,79 @@
       {/if}
     </div>
 
-    {#if useSpotifyDefault && activeSpotifyEmbedUrl}
-      <iframe
-        title="Spotify Player"
-        src={activeSpotifyEmbedUrl}
-        width="100%"
-        height={embedScope === 'playlist' && playlistEmbedUrl ? 352 : 152}
-        frameborder="0"
-        allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
-        loading="lazy"
-        style="border-radius: 10px;"
-      ></iframe>
-    {:else if activeTrack}
-      <div class="now-playing">
-        <div class="art-box">
-          {#if snap.artworkUrl}
-            <img src={snap.artworkUrl} alt={`${activeTrack.track.title} artwork`} />
-          {:else}
-            <span class="mono art-fallback">♪</span>
-          {/if}
-        </div>
-        <div class="np-meta">
-          <div class="np-title-row">
-            <span class="np-title">{activeTrack.track.title}</span>
-            <span class="eq-bars" class:paused={!snap.playing} aria-hidden="true">
-              <span></span><span></span><span></span><span></span>
-            </span>
+    <div class="player-slot">
+      {#if useSpotifyDefault && activeSpotifyEmbedUrl}
+        <iframe
+          title="Spotify Player"
+          src={activeSpotifyEmbedUrl}
+          width="100%"
+          height={embedScope === 'playlist' && playlistEmbedUrl ? 352 : 152}
+          frameborder="0"
+          referrerpolicy="no-referrer"
+          sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
+          allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
+          loading="lazy"
+          style="border-radius: 10px;"
+        ></iframe>
+      {:else if activeTrack}
+        <div class="now-playing">
+          <div class="art-box">
+            {#if safeArtworkUrl}
+              <img
+                src={safeArtworkUrl}
+                alt={`${activeTrack.track.title} artwork`}
+                width="64"
+                height="64"
+                loading="lazy"
+                decoding="async"
+              />
+            {:else}
+              <span class="mono art-fallback" aria-hidden="true">♪</span>
+            {/if}
           </div>
-          <div class="np-artist">{activeTrack.track.artist}</div>
-          <div class="np-why">{activeTrack.why}</div>
-          <div class="progress-bar">
-            <div class="progress-fill" style:width={`${Math.round(snap.progress * 100)}%`}></div>
+          <div class="np-meta">
+            <div class="np-title-row">
+              <span class="np-title">{activeTrack.track.title}</span>
+              <span class="eq-bars" class:paused={!snap.playing} aria-hidden="true">
+                <span></span><span></span><span></span><span></span>
+              </span>
+            </div>
+            <div class="np-artist">{activeTrack.track.artist}</div>
+            <div class="np-why">{activeTrack.why}</div>
+            <div class="progress-bar">
+              <div class="progress-fill" style:width={`${Math.round(snap.progress * 100)}%`}></div>
+            </div>
+            <div class="np-sub mono">
+              <span>
+                {snap.loading
+                  ? 'Resolving preview...'
+                  : snap.previewUrl
+                    ? `30s Preview (${snap.previewSource})`
+                    : 'No 30s preview · try Spotify / Last.fm'}
+              </span>
+              {#if snap.error}<span class="err">{snap.error}</span>{/if}
+            </div>
           </div>
-          <div class="np-sub mono">
-            <span>
-              {snap.loading
-                ? 'Resolving preview...'
-                : snap.previewUrl
-                  ? `30s Preview (${snap.previewSource})`
-                  : 'No 30s preview · try Spotify / Last.fm'}
-            </span>
-            {#if snap.error}<span class="err">{snap.error}</span>{/if}
+          <div class="transport">
+            <button type="button" class="btn-hw t-btn" aria-label={bgStore.t.prevTrack} onclick={() => previewPlayer.prev()}>
+              ⏮
+            </button>
+            <button
+              type="button"
+              class="btn-hw btn-primary t-btn"
+              aria-label={snap.playing ? bgStore.t.pausePreview : bgStore.t.playPreview}
+              aria-pressed={snap.playing}
+              onclick={() => previewPlayer.togglePlay()}
+            >
+              {snap.playing ? '⏸' : '▶'}
+            </button>
+            <button type="button" class="btn-hw t-btn" aria-label={bgStore.t.nextTrack} onclick={() => previewPlayer.next()}>
+              ⏭
+            </button>
           </div>
         </div>
-        <div class="transport">
-          <button type="button" class="btn-hw t-btn" aria-label="Previous track" onclick={() => previewPlayer.prev()}>
-            ⏮
-          </button>
-          <button
-            type="button"
-            class="btn-hw btn-primary t-btn"
-            aria-label={snap.playing ? 'Pause preview' : 'Play preview'}
-            onclick={() => previewPlayer.togglePlay()}
-          >
-            {snap.playing ? '⏸' : '▶'}
-          </button>
-          <button type="button" class="btn-hw t-btn" aria-label="Next track" onclick={() => previewPlayer.next()}>
-            ⏭
-          </button>
-        </div>
-      </div>
-    {/if}
+      {/if}
+    </div>
 
     {#if voteToast}
       <div class="vote-toast mono" role="status">{voteToast}</div>
@@ -400,19 +516,23 @@
               type="button"
               class="vote-btn"
               class:loved={vote === 'loved'}
-              title="Love track"
+              title={bgStore.t.loveTrack}
+              aria-label={`${bgStore.t.loveTrack}: ${st.track.title}`}
+              aria-pressed={vote === 'loved'}
               onclick={() => handleVote(st.track.key, 'loved')}
             >
-              ♥
+              <span aria-hidden="true">♥</span>
             </button>
             <button
               type="button"
               class="vote-btn"
               class:skipped={vote === 'skipped'}
-              title="Skip track"
+              title={bgStore.t.skipTrack}
+              aria-label={`${bgStore.t.skipTrack}: ${st.track.title}`}
+              aria-pressed={vote === 'skipped'}
               onclick={() => handleVote(st.track.key, 'skipped')}
             >
-              ✕
+              <span aria-hidden="true">✕</span>
             </button>
           </div>
         </li>
@@ -422,16 +542,44 @@
 </section>
 
 {#if postcardOpen}
-  <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Barograph Postcard">
-    <div class="panel modal-card">
+  <dialog
+    bind:this={postcardDialog}
+    class="modal-dialog panel"
+    aria-labelledby="postcard-modal-title"
+    oncancel={(e) => {
+      e.preventDefault();
+      closePostcard();
+    }}
+    onclick={(e) => {
+      if (e.target === postcardDialog) closePostcard();
+    }}
+    onkeydown={onPostcardKeyDown}
+  >
+    <div class="modal-card">
       <div class="modal-head">
-        <span class="mono tag">BAROGRAPH POSTCARD (1200×630 SVG)</span>
-        <button type="button" class="btn-hw" onclick={() => (postcardOpen = false)}>Close</button>
+        <h2 id="postcard-modal-title" class="mono tag modal-title">{bgStore.t.postcardTitle}</h2>
+        <button
+          bind:this={postcardCloseBtn}
+          type="button"
+          class="btn-hw"
+          aria-label="Close barograph postcard"
+          onclick={closePostcard}
+        >
+          {bgStore.t.closeBtn}
+        </button>
       </div>
       {#if postcardBusy}
-        <div class="empty-state mono">RENDERING SVG POSTCARD...</div>
+        <div class="empty-state mono" role="status" aria-live="polite">RENDERING SVG POSTCARD...</div>
+      {:else if postcardBlobUrl}
+        <div class="svg-preview">
+          <img
+            src={postcardBlobUrl}
+            alt={`Barograph postcard for ${bgStore.playlist?.title || 'current setlist'}`}
+            class="svg-preview-img"
+          />
+        </div>
       {:else if postcardSvg}
-        <div class="svg-preview">{@html postcardSvg}</div>
+        <div class="empty-state mono">SVG rendered and ready to download.</div>
       {:else}
         <div class="empty-state mono">Could not generate postcard SVG.</div>
       {/if}
@@ -442,10 +590,10 @@
         <button type="button" class="btn-hw" disabled={shareBusy} onclick={copyShareUrl}>
           {shareBusy ? 'Publishing...' : 'Copy Share Link'}
         </button>
-        {#if copyNotice}<span class="mono copy-note">{copyNotice}</span>{/if}
+        {#if copyNotice}<span class="mono copy-note" role="status" aria-live="polite">{copyNotice}</span>{/if}
       </div>
     </div>
-  </div>
+  </dialog>
 {/if}
 
 <style>
@@ -486,11 +634,15 @@
     gap: 8px;
     align-items: flex-start;
   }
+  .player-slot {
+    min-height: 122px;
+  }
   .now-playing {
     display: grid;
     grid-template-columns: 64px 1fr auto;
     gap: 14px;
     align-items: center;
+    min-height: 122px;
     padding: 12px;
     border-radius: var(--radius-module);
     background: var(--bg-sunken);
@@ -644,9 +796,10 @@
     align-items: center;
   }
   .mode-btn {
+    min-height: 28px;
     padding: 4px 10px;
     border-radius: var(--radius-pill);
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-sunken);
     color: var(--ink-secondary);
     font-size: 11px;
@@ -748,10 +901,10 @@
     flex-shrink: 0;
   }
   .vote-btn {
-    width: 32px;
-    height: 32px;
+    width: 34px;
+    height: 34px;
     border-radius: 6px;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-surface);
     color: var(--ink-muted);
     cursor: pointer;
@@ -789,8 +942,8 @@
     font-size: 10px;
     padding: 2px 8px;
     border-radius: 5px;
-    background: var(--accent-teal-soft, rgba(0, 212, 170, 0.14));
-    color: var(--accent-teal, #00d4aa);
+    background: var(--accent-sky-soft);
+    color: var(--accent-sky);
   }
   .deck-skel-bar {
     height: 12px;
@@ -818,22 +971,27 @@
       animation: none !important;
     }
   }
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 60;
+  .modal-dialog {
+    width: min(760px, calc(100% - 2rem));
+    margin: auto;
+    padding: 0;
+    color: var(--ink-primary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-chassis);
+  }
+  .modal-dialog::backdrop {
     background: rgba(2, 6, 23, 0.72);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
+    backdrop-filter: blur(4px);
   }
   .modal-card {
-    width: min(760px, 100%);
     padding: 16px;
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+  .modal-title {
+    margin: 0;
   }
   .modal-head,
   .modal-foot {
@@ -845,7 +1003,8 @@
   .modal-foot {
     justify-content: flex-start;
   }
-  .svg-preview :global(svg) {
+  .svg-preview-img {
+    display: block;
     width: 100%;
     height: auto;
     border-radius: 8px;

@@ -6,6 +6,9 @@
   import { isVoiceSupported, startVoiceCapture } from '../../lib/voice';
   import A2uiCardRenderer from '../a2ui/A2uiCardRenderer.svelte';
 
+  let sheetEl: HTMLDivElement | undefined = $state();
+  let pillBtn: HTMLButtonElement | undefined = $state();
+  let promptInput: HTMLInputElement | undefined = $state();
   let prompt = $state('');
   let busy = $state(false);
   let listening = $state(false);
@@ -14,11 +17,19 @@
   let lastReply = $state<AdvisorLiveResponse | null>(null);
   let errMsg = $state<string | null>(null);
 
+  function closeSheet() {
+    bgStore.advisorOpen = false;
+    pillBtn?.focus();
+  }
+
   onMount(() => {
     const onKey = (ev: KeyboardEvent) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
         ev.preventDefault();
         void openSheet();
+      } else if (ev.key === 'Escape' && bgStore.advisorOpen) {
+        ev.preventDefault();
+        closeSheet();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -27,12 +38,20 @@
 
   async function openSheet() {
     bgStore.advisorOpen = !bgStore.advisorOpen;
-    if (bgStore.advisorOpen && suggestions.length === 0) {
-      try {
-        suggestions = await api.advisorSuggestions();
-      } catch {
-        suggestions = [];
+    if (bgStore.advisorOpen) {
+      setTimeout(() => {
+        sheetEl?.scrollIntoView?.({ block: 'nearest' });
+        promptInput?.focus();
+      }, 0);
+      if (suggestions.length === 0) {
+        try {
+          suggestions = await api.advisorSuggestions();
+        } catch {
+          suggestions = [];
+        }
       }
+    } else {
+      pillBtn?.focus();
     }
   }
 
@@ -93,13 +112,25 @@
   }
 </script>
 
-<div class="advisor-anchor">
+<aside class="advisor-anchor" aria-label={bgStore.t.advisorTitle}>
   {#if bgStore.advisorOpen}
-    <div class="panel advisor-sheet" role="dialog" aria-label="Gemini Live Advisor">
+    <div
+      bind:this={sheetEl}
+      id="advisor-sheet"
+      class="panel advisor-sheet"
+      role="dialog"
+      aria-modal="false"
+      aria-labelledby="advisor-sheet-title"
+    >
       <div class="sheet-head">
-        <span class="mono title">GEMINI HELIUM ADVISOR</span>
-        <button type="button" class="close-btn" onclick={() => (bgStore.advisorOpen = false)}>
-          ✕
+        <h2 id="advisor-sheet-title" class="mono title">{bgStore.t.advisorTitle}</h2>
+        <button
+          type="button"
+          class="close-btn"
+          aria-label={bgStore.t.advisorCloseLabel}
+          onclick={closeSheet}
+        >
+          <span aria-hidden="true">✕</span>
         </button>
       </div>
 
@@ -122,7 +153,7 @@
       {/if}
 
       {#if lastReply}
-        <div class="reply-box">
+        <div class="reply-box" role="status" aria-live="polite">
           <div class="mono meta">{lastReply.model_used} · {Math.round(lastReply.latency_ms)} ms</div>
           <p>{lastReply.reply_text}</p>
           {#if lastReply.actions_executed.length > 0}
@@ -158,7 +189,7 @@
       {/if}
 
       {#if errMsg}
-        <div class="err-box">{errMsg}</div>
+        <div class="err-box" role="alert">{errMsg}</div>
       {/if}
 
       <form
@@ -168,14 +199,24 @@
           void sendPrompt();
         }}
       >
+        <label class="sr-only" for="advisor-prompt-input">{bgStore.t.advisorInputLabel}</label>
         <input
+          bind:this={promptInput}
+          id="advisor-prompt-input"
           type="text"
           bind:value={prompt}
           placeholder="Teleport to Tokyo night, storm front..."
-          aria-label="Ask BAROGROOVE advisor"
+          aria-label={bgStore.t.advisorInputLabel}
         />
         {#if isVoiceSupported()}
-          <button type="button" class="btn-hw" class:listening onclick={toggleVoice}>
+          <button
+            type="button"
+            class="btn-hw"
+            class:listening
+            aria-pressed={listening}
+            aria-label={listening ? 'Stop voice input' : 'Start voice input'}
+            onclick={toggleVoice}
+          >
             {listening ? '●' : 'Mic'}
           </button>
         {/if}
@@ -186,22 +227,27 @@
     </div>
   {/if}
 
-  <button type="button" class="btn-hw advisor-pill" onclick={openSheet}>
-    <span class="led"></span>
+  <button
+    bind:this={pillBtn}
+    type="button"
+    class="btn-hw advisor-pill"
+    aria-haspopup="dialog"
+    aria-expanded={bgStore.advisorOpen}
+    aria-controls="advisor-sheet"
+    onclick={openSheet}
+  >
+    <span class="led" aria-hidden="true"></span>
     <span class="mono">{bgStore.t.askAdvisor}</span>
   </button>
-</div>
+</aside>
 
 <style>
   .advisor-anchor {
-    position: fixed;
-    right: 18px;
-    bottom: 18px;
-    z-index: 45;
     display: flex;
     flex-direction: column;
     align-items: flex-end;
     gap: 10px;
+    width: 100%;
   }
   .advisor-pill {
     border-radius: 999px;
@@ -220,13 +266,20 @@
     align-items: center;
   }
   .title {
+    margin: 0;
     font-size: 11px;
     font-weight: 700;
     color: var(--accent-sky);
   }
   .close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 8px;
     background: none;
-    border: none;
+    border: 1px solid transparent;
     color: var(--ink-secondary);
     cursor: pointer;
     font-size: 15px;
@@ -300,7 +353,7 @@
     padding: 0 10px;
     min-height: 38px;
     border-radius: 8px;
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-input);
     background: var(--bg-sunken);
     color: var(--ink-primary);
     font-size: 13px;
