@@ -79,6 +79,12 @@
   }
 
   function onPointerDown(ev: PointerEvent) {
+    if (ev.pointerType === 'touch') {
+      const target = ev.target as Element | null;
+      if (!target?.closest?.('.dial-knob-hit')) {
+        return;
+      }
+    }
     dragging = true;
     (ev.currentTarget as Element).setPointerCapture(ev.pointerId);
     updateFromPointer(ev.clientX, ev.clientY);
@@ -255,7 +261,7 @@
         />
       {/each}
 
-      <!-- Needle -->
+      <!-- Needle + touch-friendly drag knob -->
       <line
         x1="120"
         y1="114"
@@ -264,14 +270,31 @@
         stroke="var(--accent-orange)"
         stroke-width="3.5"
         stroke-linecap="round"
+        pointer-events="none"
       />
-      <circle cx="120" cy="114" r="9" fill="var(--bg-elevated)" stroke="var(--accent-orange)" stroke-width="2.5" />
+      <circle
+        cx={needleTip.x}
+        cy={needleTip.y}
+        r="5.5"
+        fill="var(--accent-orange)"
+        stroke="var(--bg-elevated)"
+        stroke-width="1.5"
+        pointer-events="none"
+      />
+      <circle
+        class="dial-knob-hit"
+        cx={needleTip.x}
+        cy={needleTip.y}
+        r="26"
+        fill="transparent"
+      />
+      <circle cx="120" cy="114" r="9" fill="var(--bg-elevated)" stroke="var(--accent-orange)" stroke-width="2.5" pointer-events="none" />
 
       <text x="120" y="186" text-anchor="middle" class="dial-readout">
         {isHydrating ? '— hPa/6h' : `${hpaDelta >= 0 ? '+' : ''}${hpaDelta.toFixed(1)} hPa/6h`}
       </text>
       <text x="120" y="204" text-anchor="middle" class="dial-sub">
-        {isHydrating ? 'SYNCING BRUSSELS SKY' : 'DRAG DIAL OR SCRUB BELOW'}
+        {isHydrating ? 'SYNCING BRUSSELS SKY' : 'DRAG KNOB OR SCRUB BELOW'}
       </text>
     </svg>
 
@@ -516,8 +539,12 @@
     max-width: 220px;
     margin: 0 auto;
     cursor: grab;
-    touch-action: none;
+    touch-action: pan-y;
     user-select: none;
+  }
+  .dial-knob-hit {
+    touch-action: none;
+    cursor: grab;
   }
   .dial-svg:active {
     cursor: grabbing;

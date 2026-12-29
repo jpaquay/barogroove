@@ -11,6 +11,7 @@
   let privacyDialog: HTMLDialogElement | null = $state(null);
   let privacyTrigger: HTMLElement | null = null;
   let liveAnnouncement = $state('');
+  let showBackToTop = $state(false);
   let prevGeocacheId: string | null = null;
   let prevPlaylistId: string | null = null;
   let prevScenario: string | null = null;
@@ -45,6 +46,13 @@
   function openSettings(): void {
     (bgStore as { ensureAuthSubscribed?: () => void }).ensureAuthSubscribed?.();
     bgStore.settingsOpen = true;
+  }
+
+  function scrollToTop(): void {
+    if (typeof window === 'undefined') return;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
+    document.querySelector<HTMLElement>('.topbar .nav-pill')?.focus();
   }
 
   $effect(() => {
@@ -88,6 +96,13 @@
 
   onMount(() => {
     bgStore.init();
+    if (typeof window === 'undefined') return;
+    const onScroll = () => {
+      showBackToTop = window.scrollY > 420;
+    };
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
   });
 </script>
 
@@ -167,6 +182,18 @@
       </button>
       <button
         type="button"
+        class="btn-hw mono ask-ai-btn"
+        aria-haspopup="dialog"
+        aria-expanded={bgStore.advisorOpen}
+        aria-controls="advisor-dialog"
+        title={bgStore.t.askAdvisor}
+        onclick={() => (bgStore.advisorOpen = true)}
+      >
+        <span class="led" aria-hidden="true"></span>
+        <span>{bgStore.t.askAiShort}</span>
+      </button>
+      <button
+        type="button"
         class="btn-hw mono"
         aria-haspopup="dialog"
         aria-expanded={bgStore.settingsOpen}
@@ -196,6 +223,13 @@
     {/if}
 
     {#if bgStore.view === 'stage'}
+      <nav class="stage-jump-bar panel" aria-label={bgStore.t.jumpNavLabel}>
+        <a class="jump-link mono" href="#section-sky">{bgStore.t.jumpSky}</a>
+        <a class="jump-link mono" href="#section-theme">{bgStore.t.jumpTheme}</a>
+        <a class="jump-link mono" href="#section-setlist">
+          {bgStore.t.jumpSetlist}{#if bgStore.playlist?.tracks?.length} ({bgStore.playlist.tracks.length}){/if}
+        </a>
+      </nav>
       <div class="stage-grid">
         <div class="left-rack">
           <GeocacheRoulette />
@@ -226,6 +260,18 @@
   </main>
 
   <AdvisorBar />
+
+  {#if showBackToTop}
+    <button
+      type="button"
+      class="btn-hw mono back-to-top"
+      aria-label={bgStore.t.backToTop}
+      onclick={scrollToTop}
+    >
+      <span aria-hidden="true">↑</span>
+      <span>{bgStore.t.backToTop}</span>
+    </button>
+  {/if}
 
   <footer class="studio-footer">
     <a href="https://github.com/jpaquay/barogroove" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -316,6 +362,22 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+  }
+  @media (min-width: 961px) {
+    .topbar {
+      position: sticky;
+      top: 8px;
+      z-index: 40;
+    }
+  }
+  @media (max-width: 640px) {
+    .topbar {
+      padding: 8px 10px;
+      gap: 8px;
+    }
+    .brand-purpose {
+      display: none;
+    }
   }
   .brand {
     display: flex;
@@ -420,6 +482,52 @@
     color: var(--ink-secondary);
     padding: 0 4px;
   }
+  .stage-jump-bar {
+    display: none;
+  }
+  @media (max-width: 960px) {
+    .stage-jump-bar {
+      display: flex;
+      position: sticky;
+      top: 8px;
+      z-index: 40;
+      padding: 6px 8px;
+      gap: 6px;
+      justify-content: space-between;
+      overflow-x: auto;
+    }
+  }
+  .jump-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 1 1 auto;
+    min-height: 36px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-input);
+    color: var(--ink-primary);
+    font-size: 11px;
+    font-weight: 700;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .jump-link:hover {
+    border-color: var(--accent-primary);
+    background: var(--bg-elevated);
+  }
+  .back-to-top {
+    position: fixed;
+    left: 16px;
+    bottom: max(16px, env(safe-area-inset-bottom));
+    z-index: 35;
+    min-height: 36px;
+    padding: 0 12px;
+    border-radius: var(--radius-pill);
+    box-shadow: var(--shadow-chassis);
+    font-size: 11px;
+  }
   .stage-grid {
     display: grid;
     grid-template-columns: minmax(min(340px, 100%), 520px) minmax(0, 1fr);
@@ -480,6 +588,9 @@
   .privacy-dialog {
     max-width: 520px;
     width: calc(100% - 2rem);
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     margin: auto;
     padding: 20px;
     color: var(--ink-primary);

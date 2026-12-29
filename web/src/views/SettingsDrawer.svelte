@@ -479,6 +479,7 @@
     flex-direction: column;
     gap: 18px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     background: var(--bg-elevated);
   }
   .drawer-head {

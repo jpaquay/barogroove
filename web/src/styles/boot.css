@@ -46,7 +46,6 @@ body {
   color: var(--boot-ink);
   font-family: 'Space Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased;
-  overscroll-behavior-y: none;
 }
 #bg-noscript {
   max-width: 460px;

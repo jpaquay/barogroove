@@ -1,14 +1,16 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { api, type AdvisorLiveResponse, type AdvisorSuggestion } from '../../lib/api';
   import { previewPlayer } from '../../lib/audio/player';
   import { bgStore } from '../../lib/stores.svelte';
   import { isVoiceSupported, startVoiceCapture } from '../../lib/voice';
   import A2uiCardRenderer from '../a2ui/A2uiCardRenderer.svelte';
 
-  let sheetEl: HTMLDivElement | undefined = $state();
+  let dialogEl: HTMLDialogElement | undefined = $state();
+  let closeBtn: HTMLButtonElement | undefined = $state();
   let pillBtn: HTMLButtonElement | undefined = $state();
   let promptInput: HTMLInputElement | undefined = $state();
+  let previousFocus: HTMLElement | null = null;
   let prompt = $state('');
   let busy = $state(false);
   let listening = $state(false);
@@ -18,40 +20,98 @@
   let errMsg = $state<string | null>(null);
 
   function closeSheet() {
+    if (dialogEl) {
+      if (typeof dialogEl.close === 'function' && dialogEl.open) {
+        dialogEl.close();
+      } else {
+        dialogEl.removeAttribute('open');
+      }
+    }
     bgStore.advisorOpen = false;
-    pillBtn?.focus();
+    (previousFocus ?? pillBtn)?.focus();
+    previousFocus = null;
+  }
+
+  function onDialogKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeSheet();
+      return;
+    }
+    if (e.key !== 'Tab' || !dialogEl) return;
+    const focusables = Array.from(
+      dialogEl.querySelectorAll<HTMLElement>(
+        'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+      )
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   }
 
   onMount(() => {
     const onKey = (ev: KeyboardEvent) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
         ev.preventDefault();
-        void openSheet();
-      } else if (ev.key === 'Escape' && bgStore.advisorOpen) {
-        ev.preventDefault();
-        closeSheet();
+        if (bgStore.advisorOpen) {
+          closeSheet();
+        } else {
+          bgStore.advisorOpen = true;
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  async function openSheet() {
-    bgStore.advisorOpen = !bgStore.advisorOpen;
-    if (bgStore.advisorOpen) {
-      setTimeout(() => {
-        sheetEl?.scrollIntoView?.({ block: 'nearest' });
-        promptInput?.focus();
-      }, 0);
-      if (suggestions.length === 0) {
-        try {
-          suggestions = await api.advisorSuggestions();
-        } catch {
-          suggestions = [];
+  $effect(() => {
+    const isOpen = bgStore.advisorOpen;
+    const dlg = dialogEl;
+    untrack(() => {
+      if (isOpen && dlg) {
+        if (!previousFocus && typeof document !== 'undefined') {
+          previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }
+        if (typeof dlg.showModal === 'function') {
+          if (!dlg.open) dlg.showModal();
+        } else {
+          dlg.setAttribute('open', '');
+        }
+        setTimeout(() => {
+          (promptInput ?? closeBtn)?.focus();
+        }, 0);
+        if (suggestions.length === 0) {
+          void api
+            .advisorSuggestions()
+            .then((res) => {
+              suggestions = res;
+            })
+            .catch(() => {
+              suggestions = [];
+            });
+        }
+      } else if (!isOpen && dlg) {
+        if (typeof dlg.close === 'function' && dlg.open) {
+          dlg.close();
+        } else {
+          dlg.removeAttribute('open');
         }
       }
+    });
+  });
+
+  function openSheet() {
+    if (bgStore.advisorOpen) {
+      closeSheet();
     } else {
-      pillBtn?.focus();
+      bgStore.advisorOpen = true;
     }
   }
 
@@ -112,128 +172,135 @@
   }
 </script>
 
-<aside class="advisor-anchor" aria-label={bgStore.t.advisorTitle}>
-  {#if bgStore.advisorOpen}
-    <div
-      bind:this={sheetEl}
-      id="advisor-sheet"
-      class="panel advisor-sheet"
-      role="dialog"
-      aria-modal="false"
-      aria-labelledby="advisor-sheet-title"
-    >
-      <div class="sheet-head">
-        <h2 id="advisor-sheet-title" class="mono title">{bgStore.t.advisorTitle}</h2>
-        <button
-          type="button"
-          class="close-btn"
-          aria-label={bgStore.t.advisorCloseLabel}
-          onclick={closeSheet}
-        >
-          <span aria-hidden="true">✕</span>
-        </button>
-      </div>
-
-      {#if suggestions.length > 0 && !lastReply}
-        <div class="sug-list">
-          {#each suggestions as s}
-            <button
-              type="button"
-              class="sug-btn"
-              onclick={() => {
-                prompt = s.prompt;
-                void sendPrompt(s.prompt);
-              }}
-            >
-              <span class="mono badge">{s.badge}</span>
-              <span>{s.title}</span>
-            </button>
-          {/each}
-        </div>
-      {/if}
-
-      {#if lastReply}
-        <div class="reply-box" role="status" aria-live="polite">
-          <div class="mono meta">{lastReply.model_used} · {Math.round(lastReply.latency_ms)} ms</div>
-          <p>{lastReply.reply_text}</p>
-          {#if lastReply.actions_executed.length > 0}
-            <div class="actions">
-              {#each lastReply.actions_executed as act}
-                <span class="mono act-pill">{act.label}</span>
-              {/each}
-            </div>
-          {/if}
-          {#if lastReply.forge_result?.playlist}
-            <A2uiCardRenderer
-              envelopes={[
-                {
-                  createSurface: { surfaceId: 'advisor-forge' },
-                },
-                {
-                  updateComponents: {
-                    surfaceId: 'advisor-forge',
-                    components: [
-                      {
-                        id: 'root',
-                        component: 'RationaleCard',
-                        headline: lastReply.forge_result.playlist.title,
-                        body: `${lastReply.forge_result.playlist.tracks.length} tracks forged`,
-                      },
-                    ],
-                  },
-                },
-              ]}
-            />
-          {/if}
-        </div>
-      {/if}
-
-      {#if errMsg}
-        <div class="err-box" role="alert">{errMsg}</div>
-      {/if}
-
-      <form
-        class="prompt-row"
-        onsubmit={(e) => {
-          e.preventDefault();
-          void sendPrompt();
-        }}
+<dialog
+  bind:this={dialogEl}
+  id="advisor-dialog"
+  class="panel advisor-dialog"
+  aria-labelledby="advisor-sheet-title"
+  oncancel={(e) => {
+    e.preventDefault();
+    closeSheet();
+  }}
+  onclick={(e) => {
+    if (e.target === dialogEl) closeSheet();
+  }}
+  onkeydown={onDialogKeyDown}
+>
+  <div id="advisor-sheet" class="advisor-sheet">
+    <div class="sheet-head">
+      <h2 id="advisor-sheet-title" class="mono title">{bgStore.t.advisorTitle}</h2>
+      <button
+        bind:this={closeBtn}
+        type="button"
+        class="close-btn"
+        aria-label={bgStore.t.advisorCloseLabel}
+        onclick={closeSheet}
       >
-        <label class="sr-only" for="advisor-prompt-input">{bgStore.t.advisorInputLabel}</label>
-        <input
-          bind:this={promptInput}
-          id="advisor-prompt-input"
-          type="text"
-          bind:value={prompt}
-          placeholder="Teleport to Tokyo night, storm front..."
-          aria-label={bgStore.t.advisorInputLabel}
-        />
-        {#if isVoiceSupported()}
+        <span aria-hidden="true">✕</span>
+      </button>
+    </div>
+
+    {#if suggestions.length > 0 && !lastReply}
+      <div class="sug-list">
+        {#each suggestions as s}
           <button
             type="button"
-            class="btn-hw"
-            class:listening
-            aria-pressed={listening}
-            aria-label={listening ? 'Stop voice input' : 'Start voice input'}
-            onclick={toggleVoice}
+            class="sug-btn"
+            onclick={() => {
+              prompt = s.prompt;
+              void sendPrompt(s.prompt);
+            }}
           >
-            {listening ? '●' : 'Mic'}
+            <span class="mono badge">{s.badge}</span>
+            <span>{s.title}</span>
           </button>
-        {/if}
-        <button type="submit" class="btn-hw btn-primary" disabled={busy}>
-          {busy ? '...' : 'Go'}
-        </button>
-      </form>
-    </div>
-  {/if}
+        {/each}
+      </div>
+    {/if}
 
+    {#if lastReply}
+      <div class="reply-box" role="status" aria-live="polite">
+        <div class="mono meta">{lastReply.model_used} · {Math.round(lastReply.latency_ms)} ms</div>
+        <p>{lastReply.reply_text}</p>
+        {#if lastReply.actions_executed.length > 0}
+          <div class="actions">
+            {#each lastReply.actions_executed as act}
+              <span class="mono act-pill">{act.label}</span>
+            {/each}
+          </div>
+        {/if}
+        {#if lastReply.forge_result?.playlist}
+          <A2uiCardRenderer
+            envelopes={[
+              {
+                createSurface: { surfaceId: 'advisor-forge' },
+              },
+              {
+                updateComponents: {
+                  surfaceId: 'advisor-forge',
+                  components: [
+                    {
+                      id: 'root',
+                      component: 'RationaleCard',
+                      headline: lastReply.forge_result.playlist.title,
+                      body: `${lastReply.forge_result.playlist.tracks.length} tracks forged`,
+                    },
+                  ],
+                },
+              },
+            ]}
+          />
+        {/if}
+      </div>
+    {/if}
+
+    {#if errMsg}
+      <div class="err-box" role="alert">{errMsg}</div>
+    {/if}
+
+    <form
+      class="prompt-row"
+      onsubmit={(e) => {
+        e.preventDefault();
+        void sendPrompt();
+      }}
+    >
+      <label class="sr-only" for="advisor-prompt-input">{bgStore.t.advisorInputLabel}</label>
+      <input
+        bind:this={promptInput}
+        id="advisor-prompt-input"
+        type="text"
+        bind:value={prompt}
+        placeholder="Teleport to Tokyo night, storm front..."
+        aria-label={bgStore.t.advisorInputLabel}
+      />
+      {#if isVoiceSupported()}
+        <button
+          type="button"
+          class="btn-hw"
+          class:listening
+          aria-pressed={listening}
+          aria-label={listening ? 'Stop voice input' : 'Start voice input'}
+          onclick={toggleVoice}
+        >
+          {listening ? '●' : 'Mic'}
+        </button>
+      {/if}
+      <button type="submit" class="btn-hw btn-primary" disabled={busy}>
+        {busy ? '...' : 'Go'}
+      </button>
+    </form>
+  </div>
+</dialog>
+
+<aside class="advisor-anchor" aria-label={bgStore.t.advisorTitle}>
   <button
     bind:this={pillBtn}
     type="button"
     class="btn-hw advisor-pill"
     aria-haspopup="dialog"
     aria-expanded={bgStore.advisorOpen}
-    aria-controls="advisor-sheet"
+    aria-controls="advisor-dialog"
     onclick={openSheet}
   >
     <span class="led" aria-hidden="true"></span>
@@ -253,12 +320,27 @@
     border-radius: 999px;
     box-shadow: var(--shadow-chassis);
   }
+  .advisor-dialog {
+    width: min(440px, calc(100vw - 2rem));
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin: auto;
+    padding: 0;
+    color: var(--ink-primary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-chassis);
+  }
+  .advisor-dialog::backdrop {
+    background: rgba(2, 6, 23, 0.72);
+    backdrop-filter: blur(4px);
+  }
   .advisor-sheet {
-    width: min(400px, calc(100vw - 32px));
-    padding: 14px;
+    padding: 16px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
   }
   .sheet-head {
     display: flex;

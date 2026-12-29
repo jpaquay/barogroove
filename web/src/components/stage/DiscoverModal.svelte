@@ -417,6 +417,9 @@
 <style>
   .modal-dialog {
     width: min(560px, calc(100% - 2rem));
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     margin: auto;
     padding: 0;
     color: var(--ink-primary);

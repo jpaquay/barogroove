@@ -239,4 +239,31 @@ describe('BAROGROOVE WCAG 2.2 AA/AAA & DOM Security Hardening', () => {
     expect(advisor).toContain('<aside class="advisor-anchor"');
     expect(advisor).not.toContain('position: fixed');
   });
+
+  it('keeps html/body natively scrollable, BarometerDial pan-y safe, and Space scroll unblocked on body', () => {
+    const webRoot = path.resolve(__dirname, '../..');
+    const tokens = fs.readFileSync(path.join(webRoot, 'src/styles/tokens.css'), 'utf-8');
+    const boot = fs.readFileSync(path.join(webRoot, 'src/styles/boot.css'), 'utf-8');
+    const dial = fs.readFileSync(
+      path.join(webRoot, 'src/components/stage/BarometerDial.svelte'),
+      'utf-8'
+    );
+    const appSrc = fs.readFileSync(path.join(webRoot, 'src/App.svelte'), 'utf-8');
+
+    expect(boot).not.toContain('overscroll-behavior-y: none');
+    expect(tokens).toContain('overflow-x: clip;');
+    expect(tokens).toContain('overflow: visible;');
+    expect(tokens).not.toMatch(/html,\s*html body\s*\{[^}]*overflow-x:\s*hidden/s);
+    expect(dial).toContain('touch-action: pan-y;');
+    expect(appSrc).toContain('stage-jump-bar');
+    expect(appSrc).toContain('#section-sky');
+    expect(appSrc).toContain('#section-theme');
+    expect(appSrc).toContain('#section-setlist');
+    expect(appSrc).toContain('ask-ai-btn');
+
+    render(SetlistDeck);
+    const bodySpace = new KeyboardEvent('keydown', { code: 'Space', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(bodySpace);
+    expect(bodySpace.defaultPrevented).toBe(false);
+  });
 });

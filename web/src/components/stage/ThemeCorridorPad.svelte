@@ -2,7 +2,7 @@
   import { bgStore } from '../../lib/stores.svelte';
 </script>
 
-<section class="panel pad-card" aria-label={bgStore.t.themePadSectionLabel}>
+<section id="section-theme" class="panel pad-card" aria-label={bgStore.t.themePadSectionLabel}>
   <div class="pad-header">
     <span class="mono section-title">THEME LENS</span>
     <span class="mono suggest-note">SKY SUGGESTS: {bgStore.suggestedThemeId.replaceAll('_', ' ').toUpperCase()}</span>
@@ -61,7 +61,16 @@
     type="button"
     class="btn-hw btn-primary forge-cta"
     disabled={bgStore.forging}
-    onclick={() => bgStore.forgeCurrent()}
+    onclick={async () => {
+      await bgStore.forgeCurrent();
+      if (typeof window !== 'undefined' && window.innerWidth <= 960) {
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+        document.getElementById('section-setlist')?.scrollIntoView({
+          behavior: reduced ? 'auto' : 'smooth',
+          block: 'start',
+        });
+      }
+    }}
   >
     <span>{bgStore.forging ? bgStore.t.forgingBtn : bgStore.t.forgeBtn}</span>
     <span class="mono arrow">→</span>
@@ -70,6 +79,7 @@
 
 <style>
   .pad-card {
+    scroll-margin-top: 96px;
     padding: 16px;
     display: flex;
     flex-direction: column;

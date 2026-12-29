@@ -73,7 +73,14 @@
       if (bgStore.discoverOpen || bgStore.settingsOpen || postcardOpen || bgStore.advisorOpen) {
         return;
       }
-      if (ev.code === 'Space') {
+      const noMods = !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+      if (ev.code === 'Space' && noMods) {
+        // Only toggle deck playback when focus lives inside the Setlist Deck; never hijack page Spacebar scrolling.
+        if (target?.closest('#section-setlist') || document.activeElement?.closest('#section-setlist')) {
+          ev.preventDefault();
+          void previewPlayer.togglePlay();
+        }
+      } else if ((ev.code === 'KeyK' || ev.code === 'KeyP') && noMods) {
         ev.preventDefault();
         void previewPlayer.togglePlay();
       } else if (ev.code === 'ArrowLeft' && ev.shiftKey) {
@@ -308,7 +315,7 @@
   }
 </script>
 
-<section class="panel deck-card" aria-label={bgStore.t.deckSectionLabel}>
+<section id="section-setlist" class="panel deck-card" aria-label={bgStore.t.deckSectionLabel}>
   {#if bgStore.loadingStage && !bgStore.playlist}
     <div class="deck-skeleton" role="status" aria-live="polite" aria-label="Syncing Brussels sky and setlist">
       <div class="deck-skel-head">
@@ -598,6 +605,7 @@
 
 <style>
   .deck-card {
+    scroll-margin-top: 96px;
     padding: 18px;
     display: flex;
     flex-direction: column;
@@ -973,6 +981,9 @@
   }
   .modal-dialog {
     width: min(760px, calc(100% - 2rem));
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     margin: auto;
     padding: 0;
     color: var(--ink-primary);

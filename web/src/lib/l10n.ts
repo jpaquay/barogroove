@@ -53,6 +53,12 @@ export interface Strings {
   advisorCloseLabel: string;
   almanacQnaLabel: string;
   postcardTitle: string;
+  askAiShort: string;
+  jumpNavLabel: string;
+  jumpSky: string;
+  jumpTheme: string;
+  jumpSetlist: string;
+  backToTop: string;
 }
 
 const EN: Strings = {
@@ -108,6 +114,12 @@ const EN: Strings = {
   advisorCloseLabel: 'Close advisor',
   almanacQnaLabel: 'Ask BigQuery Data QnA about your listening history',
   postcardTitle: 'BAROGRAPH POSTCARD (1200×630 SVG)',
+  askAiShort: 'ASK AI',
+  jumpNavLabel: 'Jump to Stage section',
+  jumpSky: 'Sky & Dial',
+  jumpTheme: 'Theme & Forge',
+  jumpSetlist: 'Setlist',
+  backToTop: 'Back to top',
 };
 
 const FR: Strings = {
@@ -163,6 +175,12 @@ const FR: Strings = {
   advisorCloseLabel: 'Fermer le conseiller',
   almanacQnaLabel: 'Interroger BigQuery Data QnA sur votre historique',
   postcardTitle: 'CARTE POSTALE BAROGRAPHE (SVG 1200×630)',
+  askAiShort: 'IA',
+  jumpNavLabel: 'Aller à une section de la scène',
+  jumpSky: 'Ciel & Cadran',
+  jumpTheme: 'Thème & Forge',
+  jumpSetlist: 'Setlist',
+  backToTop: 'Haut de page',
 };
 
 const NL: Strings = {
@@ -218,6 +236,12 @@ const NL: Strings = {
   advisorCloseLabel: 'Sluit adviseur',
   almanacQnaLabel: 'Vraag BigQuery Data QnA over je luistergeschiedenis',
   postcardTitle: 'BAROGRAAF ANSICHTKAART (1200×630 SVG)',
+  askAiShort: 'AI',
+  jumpNavLabel: 'Ga naar podiumsectie',
+  jumpSky: 'Hemel & Wijzer',
+  jumpTheme: 'Thema & Forge',
+  jumpSetlist: 'Setlist',
+  backToTop: 'Naar boven',
 };
 
 export const LOCALES: Record<LocaleCode, Strings> = { en: EN, fr: FR, nl: NL };

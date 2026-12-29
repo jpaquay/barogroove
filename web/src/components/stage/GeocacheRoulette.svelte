@@ -2,7 +2,7 @@
   import { bgStore } from '../../lib/stores.svelte';
 </script>
 
-<section class="panel geocache-card" aria-label={bgStore.t.geocacheSectionLabel}>
+<section id="section-sky" class="panel geocache-card" aria-label={bgStore.t.geocacheSectionLabel}>
   <div class="top-row">
     <div class="loc-meta">
       <span class="mono label">WORLD STREET-ART GEO-CACHE</span>
@@ -52,6 +52,7 @@
 
 <style>
   .geocache-card {
+    scroll-margin-top: 96px;
     padding: 14px 16px;
     display: flex;
     flex-direction: column;

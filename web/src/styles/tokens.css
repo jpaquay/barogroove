@@ -322,10 +322,20 @@
 }
 
 html {
+  overflow-x: clip;
+  overflow-y: visible;
+  overscroll-behavior-y: auto;
+  scroll-padding-top: 96px;
   scroll-padding-bottom: 84px;
+  background-color: var(--bg-canvas);
 }
 
-html,
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
 html body {
   font-family: var(--font-sans);
   background-color: var(--bg-canvas);
@@ -334,10 +344,11 @@ html body {
     radial-gradient(ellipse 65% 42% at 88% 4%, var(--mesh-glow-a), transparent 65%),
     radial-gradient(ellipse 55% 42% at 10% 96%, var(--mesh-glow-b), transparent 65%);
   background-size: 24px 24px, 100% 100%, 100% 100%;
-  background-attachment: fixed;
+  background-attachment: scroll;
   color: var(--ink-primary);
   line-height: 1.45;
-  overflow-x: hidden;
+  overflow: visible;
+  overscroll-behavior-y: auto;
   transition: background-color 260ms ease, color 260ms ease;
 }
 
