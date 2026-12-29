@@ -116,8 +116,8 @@ const EN: Strings = {
   postcardTitle: 'BAROGRAPH POSTCARD (1200×630 SVG)',
   askAiShort: 'ASK AI',
   jumpNavLabel: 'Jump to Stage section',
-  jumpSky: 'Sky & Dial',
-  jumpTheme: 'Theme & Forge',
+  jumpSky: 'Sky',
+  jumpTheme: 'Theme',
   jumpSetlist: 'Setlist',
   backToTop: 'Back to top',
 };
@@ -177,8 +177,8 @@ const FR: Strings = {
   postcardTitle: 'CARTE POSTALE BAROGRAPHE (SVG 1200×630)',
   askAiShort: 'IA',
   jumpNavLabel: 'Aller à une section de la scène',
-  jumpSky: 'Ciel & Cadran',
-  jumpTheme: 'Thème & Forge',
+  jumpSky: 'Ciel',
+  jumpTheme: 'Thème',
   jumpSetlist: 'Setlist',
   backToTop: 'Haut de page',
 };
@@ -238,8 +238,8 @@ const NL: Strings = {
   postcardTitle: 'BAROGRAAF ANSICHTKAART (1200×630 SVG)',
   askAiShort: 'AI',
   jumpNavLabel: 'Ga naar podiumsectie',
-  jumpSky: 'Hemel & Wijzer',
-  jumpTheme: 'Thema & Forge',
+  jumpSky: 'Hemel',
+  jumpTheme: 'Thema',
   jumpSetlist: 'Setlist',
   backToTop: 'Naar boven',
 };

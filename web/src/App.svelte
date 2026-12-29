@@ -513,10 +513,11 @@
       top: 0;
       z-index: 40;
       background: var(--bg-elevated);
-      padding: 6px 8px;
-      gap: 6px;
+      padding: 5px 6px;
+      gap: 5px;
       justify-content: space-between;
       overflow-x: auto;
+      scrollbar-width: none;
     }
   }
   .jump-link {
@@ -524,8 +525,9 @@
     align-items: center;
     justify-content: center;
     flex: 1 1 auto;
+    min-width: 0;
     min-height: 36px;
-    padding: 4px 10px;
+    padding: 4px 8px;
     border-radius: 8px;
     background: var(--bg-surface);
     border: 1px solid var(--border-input);
@@ -541,8 +543,8 @@
   }
   .jump-top {
     flex: 0 0 auto;
-    min-width: 38px;
-    padding: 4px 10px;
+    min-width: 36px;
+    padding: 4px 8px;
     cursor: pointer;
   }
   .stage-grid {
