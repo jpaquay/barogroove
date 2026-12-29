@@ -50,6 +50,6 @@ describe('main boot mount', () => {
     expect(indexHtml).toContain('rel="preload"');
     expect(bootCss).toContain('prefers-color-scheme: light');
     expect(bootCss).toContain('prefers-reduced-motion: reduce');
-    expect(swJs).toContain("CACHE_PREFIX + 'v17'");
+    expect(swJs).toContain("CACHE_PREFIX + 'v18'");
   });
 });

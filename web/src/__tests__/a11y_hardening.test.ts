@@ -260,6 +260,10 @@ describe('BAROGROOVE WCAG 2.2 AA/AAA & DOM Security Hardening', () => {
     expect(appSrc).toContain('#section-theme');
     expect(appSrc).toContain('#section-setlist');
     expect(appSrc).toContain('ask-ai-btn');
+    expect(appSrc).toContain('jump-top');
+    expect(appSrc).toContain('topbar-top-btn');
+    expect(appSrc).toContain('preventScroll: true');
+    expect(appSrc).not.toContain('position: fixed');
 
     render(SetlistDeck);
     const bodySpace = new KeyboardEvent('keydown', { code: 'Space', bubbles: true, cancelable: true });

@@ -182,9 +182,9 @@ describe('firebase.json edge security & cache invariants', () => {
 });
 
 describe('sw.js & nd-analytics.js invariants', () => {
-  it('sw.js ignores excluded paths, guards against HTML cache poisoning, and bumps to v17', () => {
+  it('sw.js ignores excluded paths, guards against HTML cache poisoning, and bumps to v18', () => {
     const sw = fs.readFileSync(SW_JS_PATH, 'utf-8');
-    expect(sw).toContain("CACHE_PREFIX + 'v17'");
+    expect(sw).toContain("CACHE_PREFIX + 'v18'");
     expect(sw).toContain('isHtmlResponse');
     expect(sw).toContain("url.origin !== self.location.origin");
     for (const excluded of [

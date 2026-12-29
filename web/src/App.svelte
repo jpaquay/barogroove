@@ -52,7 +52,7 @@
     if (typeof window === 'undefined') return;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
     window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
-    document.querySelector<HTMLElement>('.topbar .nav-pill')?.focus();
+    document.querySelector<HTMLElement>('.topbar .nav-pill')?.focus({ preventScroll: true });
   }
 
   $effect(() => {
@@ -120,6 +120,17 @@
       <div class="brand-title-row">
         <h1 class="mono wordmark">BAROGROOVE</h1>
         <span class="mono version">v2 STUDIO</span>
+        {#if showBackToTop}
+          <button
+            type="button"
+            class="btn-hw mono topbar-top-btn"
+            aria-label={bgStore.t.backToTop}
+            title={bgStore.t.backToTop}
+            onclick={scrollToTop}
+          >
+            <span aria-hidden="true">↑</span>
+          </button>
+        {/if}
       </div>
       <p class="brand-purpose">Barometric pressure &amp; local sky telemetry turned into weather-driven setlists.</p>
     </div>
@@ -227,8 +238,19 @@
         <a class="jump-link mono" href="#section-sky">{bgStore.t.jumpSky}</a>
         <a class="jump-link mono" href="#section-theme">{bgStore.t.jumpTheme}</a>
         <a class="jump-link mono" href="#section-setlist">
-          {bgStore.t.jumpSetlist}{#if bgStore.playlist?.tracks?.length} ({bgStore.playlist.tracks.length}){/if}
+          <span>{bgStore.t.jumpSetlist}{#if bgStore.playlist?.tracks?.length}&nbsp;({bgStore.playlist.tracks.length}){/if}</span>
         </a>
+        {#if showBackToTop}
+          <button
+            type="button"
+            class="jump-link jump-top mono"
+            aria-label={bgStore.t.backToTop}
+            title={bgStore.t.backToTop}
+            onclick={scrollToTop}
+          >
+            <span aria-hidden="true">↑</span>
+          </button>
+        {/if}
       </nav>
       <div class="stage-grid">
         <div class="left-rack">
@@ -260,18 +282,6 @@
   </main>
 
   <AdvisorBar />
-
-  {#if showBackToTop}
-    <button
-      type="button"
-      class="btn-hw mono back-to-top"
-      aria-label={bgStore.t.backToTop}
-      onclick={scrollToTop}
-    >
-      <span aria-hidden="true">↑</span>
-      <span>{bgStore.t.backToTop}</span>
-    </button>
-  {/if}
 
   <footer class="studio-footer">
     <a href="https://github.com/jpaquay/barogroove" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -363,11 +373,22 @@
     justify-content: space-between;
     gap: 10px;
   }
+  .topbar-top-btn {
+    display: none;
+  }
   @media (min-width: 961px) {
     .topbar {
       position: sticky;
-      top: 8px;
+      top: 0;
       z-index: 40;
+      background: var(--bg-elevated);
+    }
+    .topbar-top-btn {
+      display: inline-flex;
+      min-height: 28px;
+      min-width: 30px;
+      padding: 0 8px;
+      font-size: 11px;
     }
   }
   @media (max-width: 640px) {
@@ -489,8 +510,9 @@
     .stage-jump-bar {
       display: flex;
       position: sticky;
-      top: 8px;
+      top: 0;
       z-index: 40;
+      background: var(--bg-elevated);
       padding: 6px 8px;
       gap: 6px;
       justify-content: space-between;
@@ -517,16 +539,11 @@
     border-color: var(--accent-primary);
     background: var(--bg-elevated);
   }
-  .back-to-top {
-    position: fixed;
-    left: 16px;
-    bottom: max(16px, env(safe-area-inset-bottom));
-    z-index: 35;
-    min-height: 36px;
-    padding: 0 12px;
-    border-radius: var(--radius-pill);
-    box-shadow: var(--shadow-chassis);
-    font-size: 11px;
+  .jump-top {
+    flex: 0 0 auto;
+    min-width: 38px;
+    padding: 4px 10px;
+    cursor: pointer;
   }
   .stage-grid {
     display: grid;
