@@ -1,10 +1,10 @@
-# BAROGROOVE — Agentic Engineering Guide (`Apps/bgwork/BGgroove`)
+# BAROGROOVE — Agentic Engineering Guide
 
 | Field | Value |
 | :--- | :--- |
 | **Service / Domain** | `barogroove-api` · `https://bg.netdev.be` |
 | **GCP Project / Region** | `barogroove-project` · `europe-west1` (Belgium) |
-| **Git Author Identity** | `jpaquay+github@gmail.com` (`~/.gitconfig-personal`) |
+| **Git Author Identity** | Use your public GitHub author identity — never commit corporate or personal allowlist emails |
 | **Preferred AI Models** | `gemini-helium` (Fast Forge) · `gemini-4-neon` (Deep Analytics) |
 
 ## 1. Security & Operational Guardrails

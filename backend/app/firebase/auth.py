@@ -371,6 +371,15 @@ def _parse_max_age(cache_control: str | None) -> float:
 # --------------------------------------------------------------------------
 
 
+def _redact_email(email: str | None) -> str:
+    raw = (email or "").strip()
+    if not raw or "@" not in raw:
+        return "<redacted>"
+    local, domain = raw.rsplit("@", 1)
+    prefix = local[:1] if local else "*"
+    return f"{prefix}***@{domain}"
+
+
 async def verify_bearer_token(token: str, settings: Any | None = None) -> AuthUser:
     """Verify a Firebase ID token and return the caller's identity.
 
@@ -396,14 +405,17 @@ async def verify_bearer_token(token: str, settings: Any | None = None) -> AuthUs
     if claims is None:
         claims = await _verify_with_jwt_library(token, project_id)
     user = _user_from_claims(claims)
-    env = str(getattr(settings, "environment", "local") or "local").strip().lower()
+    env = str(getattr(settings, "environment", "prod") or "prod").strip().lower()
     if not user.is_dev and env not in _LOCAL_ENVIRONMENTS:
+        if claims.get("email_verified") is False:
+            logger.warning("IAM allowlist rejected unverified email=%s", _redact_email(user.email))
+            raise AuthError("Access denied: email is not verified.", status_code=403)
         email = (user.email or "").strip().lower()
         allowed_users = get_allowed_iam_users(settings)
         if email not in allowed_users:
-            logger.warning("IAM allowlist rejected unauthorized email=%r", user.email)
+            logger.warning("IAM allowlist rejected unauthorized email=%s", _redact_email(user.email))
             raise AuthError(
-                f"Access denied: {user.email or 'unknown account'} is not authorized.",
+                "Access denied: account is not authorized.",
                 status_code=403,
             )
     return user

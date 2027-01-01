@@ -490,7 +490,7 @@ cards 2-up. Suggestion chips move inline to the right of the field.
 │ Settings                             │ 26
 ├──────────────────────────────────────┤
 │ ACCOUNT                              │ 20  eyebrow (not a disclosure)
-│  jerome@… · Signed in       Sign out │ 56
+│  listener@… · Signed in     Sign out │ 56
 ├──────────────────────────────────────┤
 │ APPEARANCE                           │ 20
 │ ┌──────┬──────┬─────────┐            │ 40  SegmentedButton<BgThemeChoice>

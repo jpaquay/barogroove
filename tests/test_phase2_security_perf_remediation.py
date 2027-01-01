@@ -454,3 +454,112 @@ class TestTenancyAudioCryptoStoreAndRules:
     def test_firestore_rules_forges_create_enforces_field_allowlist(self) -> None:
         rules = (REPO_ROOT / "firebase_cfg/firestore.rules").read_text(encoding="utf-8")
         assert "request.resource.data.keys().hasOnly(" in rules
+
+
+class TestPublicOssSecurityPosture:
+    def test_no_private_repo_gcp_ids_or_personal_emails_in_oss_tree(self) -> None:
+        import hashlib
+        import re
+
+        # Compare lowercase tokens/substrings via SHA-256 digests so this public
+        # regression test never embeds private identifiers, project IDs, or PII.
+        forbidden_digests = {
+            "aa877e0d0352408b13bc4fcb32706c4f4fcb7e889ccedcd3085b08a81aecb1c7",
+            "87708fe7e1cb603f6332241c773b763ed0deb079d5fddb425b2d96dae098786a",
+            "7cd7090a111aaca0ab7ecf89c5432ba4f525535ab46620377664b9ae34c0a817",
+            "04164d46b77cbf8be3d7b4b4c0c4023693843bfe3af823a5529072cdf2b5742e",
+            "7e048d72593374471741f04929146cb70117f9619dc13aff4ef4dfd1a816efa8",
+            "cf8e76c9ce08e8b5d1f5167b7653b6b24fd9cce0f2babca6b4bb28ca30f6d0d8",
+            "ace67aa1c388a7b9114aedb523e96380cb9845328fa90e519193d03ad1accfd6",
+            "32a5e385586a5a0034d8b37c1313a4ccc59fb83cd2de311a5cdecd94d09f043c",
+            "e2ab443797babcac8d513ee59251d73ba052df9e726b75246760baafbeee4539",
+            "c1a55d250771126ef5995c77d3d1920078be5052ebd843a24a70281c5d19638e",
+            "ddfa5a04ba1c9cd96a86f345e3bb91f77f13f30a5aa1eae9af783d377750919f",
+            "d270d4fbd886f6a28f348f17bba26cfb6864c6890d101868bf3a43bbfecfeff9",
+            "aa12dc4c57a20aed6f2b14866fc9fb964e30657042c5ed95b3b7cea409a90e77",
+        }
+        token_re = re.compile(r"[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+)?")
+        email_domain_re = re.compile(r"@[A-Za-z0-9.-]+\.(?:com|be)\b", re.IGNORECASE)
+        allowed_public_emails = {"security@netdev.be"}
+        allowed_example_domains = ("@example.com", "@example.net", "@example.org", "@dev.invalid", "@users.noreply.github.com")
+
+        roots = ("backend", "web/src", "deploy", "docs", ".github")
+        files: list[Path] = [REPO_ROOT / "AGENTS.md"]
+        for rel in roots:
+            base = REPO_ROOT / rel
+            if base.is_dir():
+                files.extend(p for p in base.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+        for fp in files:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+            for tok in token_re.findall(text):
+                digest = hashlib.sha256(tok.lower().encode("utf-8")).hexdigest()
+                assert digest not in forbidden_digests, (
+                    f"Forbidden private/PII token (sha256={digest[:12]}) in {fp.relative_to(REPO_ROOT)}"
+                )
+            for match in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text):
+                low = match.lower()
+                if low in allowed_public_emails or low.endswith(allowed_example_domains):
+                    continue
+                if email_domain_re.search(low) and ("google.com" in low or "altostrat.com" in low or "gmail.com" in low):
+                    raise AssertionError(f"Non-public email address found in {fp.relative_to(REPO_ROOT)}")
+
+    def test_github_workflows_pin_shas_persist_creds_false_and_scope_oidc(self) -> None:
+        import re
+
+        wf_dir = REPO_ROOT / ".github/workflows"
+        for wf in sorted(wf_dir.glob("*.yml")):
+            text = wf.read_text(encoding="utf-8")
+            uses_refs = re.findall(r"uses:\s*([^\s#]+)", text)
+            assert uses_refs, f"Expected uses: entries in {wf.name}"
+            for ref in uses_refs:
+                assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref), f"Unpinned action {ref!r} in {wf.name}"
+            checkout_count = len(re.findall(r"uses:\s*actions/checkout@[0-9a-f]{40}", text))
+            persist_count = len(re.findall(r"persist-credentials:\s*false", text))
+            assert persist_count >= checkout_count, f"Missing persist-credentials: false in {wf.name}"
+
+        deploy_text = (wf_dir / "deploy.yml").read_text(encoding="utf-8")
+        top_code = "\n".join(
+            ln for ln in deploy_text.split("\nenv:\n", 1)[0].splitlines() if not ln.lstrip().startswith("#")
+        )
+        assert "id-token: write" not in top_code
+
+    @pytest.mark.asyncio
+    async def test_verify_bearer_token_rejects_unverified_email_and_redacts_403(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            auth_mod,
+            "_verify_with_admin_sdk",
+            AsyncMock(
+                return_value={
+                    "sub": "u-unverified",
+                    "email": "attacker@example.net",
+                    "email_verified": False,
+                }
+            ),
+        )
+        prod_settings = Settings(
+            environment="prod",
+            firebase_project_id="barogroove-test",
+            allowed_iam_users="owner@example.net",
+        )
+        with pytest.raises(auth_mod.AuthError) as exc_info:
+            await auth_mod.verify_bearer_token("valid.jwt.token", settings=prod_settings)
+        assert exc_info.value.status_code == 403
+        assert "attacker@example.net" not in str(exc_info.value)
+
+        monkeypatch.setattr(
+            auth_mod,
+            "_verify_with_admin_sdk",
+            AsyncMock(
+                return_value={
+                    "sub": "u-other",
+                    "email": "stranger@example.net",
+                    "email_verified": True,
+                }
+            ),
+        )
+        with pytest.raises(auth_mod.AuthError) as exc_info2:
+            await auth_mod.verify_bearer_token("valid.jwt.token", settings=prod_settings)
+        assert exc_info2.value.status_code == 403
+        assert "stranger@example.net" not in str(exc_info2.value)

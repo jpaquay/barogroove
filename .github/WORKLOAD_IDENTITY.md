@@ -27,7 +27,7 @@ Scope it to this repository, and re-read that line before you run it.
 
 ```bash
 export PROJECT_ID=barogroove-prod
-export GITHUB_REPO=jpaquay/myshippedpy          # owner/repo — check this
+export GITHUB_REPO=jpaquay/barogroove          # owner/repo — check this
 export REGION=europe-west1
 
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"

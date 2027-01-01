@@ -82,8 +82,8 @@
 - **Gotcha**: `pyproject.toml` targets `py313` with `E, F, I, UP, B, SIM, ANN`, which flagged 380 lint violations (`UP017`, `UP035`, `UP037`, `UP047`, `B905`, `SIM105`, `ANN*`) and 89 unformatted files across `backend/`, `scripts/`, and `tests/`.
 - **Pattern**: Run `ruff check` + `ruff format --check` cleanly with explicit `strict=` on every `zip()` call (`strict=False` for sliding windows like `zip(points, points[1:])` and external API responses; `strict=True` for fixed-length domain vectors) and PEP 695 generic type parameters (`def run[T](...)`).
 
-### 6.3 Isolating Public Mirror `deploy.yml` from Live Production
-- **Gotcha**: `jpaquay/myshippedpy` is the public open-source mirror, whereas live `bg.netdev.be` / `barogroove-api` in `barogroove-project` runs the private `jpaquay/barogroove` image (`bridge.py`, private IAM allowlist) and `myshippedpy` intentionally lacks WIF secrets and production approval reviewers.
+### 6.3 Isolating Public OSS `deploy.yml` from Live Production
+- **Gotcha**: This public OSS repository (`jpaquay/barogroove`) intentionally lacks WIF secrets, private IAM allowlists, and production approval reviewers, whereas live `bg.netdev.be` / `barogroove-api` deploys from a separate private deployment repository.
 - **Pattern**: Keep `.github/workflows/deploy.yml` restricted to `workflow_dispatch:` (with `barogroove-project` default and `hosting:barogroove` multisite scoping in `deploy/deploy.sh`) so `push` events never overwrite live production or fail on missing credentials.
 
 ---

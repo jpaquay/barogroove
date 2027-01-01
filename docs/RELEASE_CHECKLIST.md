@@ -51,7 +51,7 @@ The audit verifies:
 
 ## 3. Trigger the Private Production Deployment
 
-- In the public mirror (`jpaquay/myshippedpy`), `.github/workflows/deploy.yml` is **`workflow_dispatch`-only** — pushes to `master` never auto-deploy or overwrite production.
+- In this public repository (`jpaquay/barogroove`), `.github/workflows/deploy.yml` is **`workflow_dispatch`-only** — pushes to `main` never auto-deploy or overwrite production.
 - Trigger production rollout from the **separate private upstream repository** (which holds the private IAM allowlist, Workload Identity Federation provider, and `production` GitHub Environment gate):
   1. Ensure the target commit from `master` is synced into the private upstream repository.
   2. Trigger the `Deploy` workflow (leave `skip_hosting: false` when Hosting, `firebase.json`, Firestore rules, or indexes changed; set `skip_hosting: true` for backend-only deploys).

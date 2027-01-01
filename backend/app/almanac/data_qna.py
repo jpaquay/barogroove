@@ -474,7 +474,12 @@ def _get_cached_qna(
         candidate_user = seed_corpus.user_cache_dir(uid) / _QNA_CACHE_SUBDIR / f"{key}.json"
         if candidate_user.is_file():
             disk_path = candidate_user
-    if disk_path is None and seed_fallback_key and not _has_personal_corpus(uid):
+    if (
+        disk_path is None
+        and seed_fallback_key
+        and not _has_personal_corpus(uid)
+        and re.fullmatch(r"[0-9a-f]{1,64}", seed_fallback_key)
+    ):
         candidate = _QNA_SEED_DIR / f"{seed_fallback_key}.json"
         if candidate.is_file():
             disk_path = candidate
