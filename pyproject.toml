@@ -23,7 +23,7 @@ dependencies = [
 cloud = [
     "google-cloud-firestore>=2.19,<3.0",
     "google-cloud-secret-manager>=2.21,<3.0",
-    "firebase-admin>=6.6,<7.0",
+    "firebase-admin>=6.6,<8.0",
     "cryptography>=43.0",
     "PyJWT[crypto]>=2.9",
 ]
