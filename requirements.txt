@@ -15,7 +15,7 @@ python-multipart>=0.0.12
 
 # --- agent surface -----------------------------------------------------
 # MCP server, mounted on the same FastAPI app over streamable HTTP.
-mcp>=1.2,<2.0
+mcp>=1.2,<3.0
 
 # --- google cloud ------------------------------------------------------
 # All imported lazily; the app boots without them in local mode.
